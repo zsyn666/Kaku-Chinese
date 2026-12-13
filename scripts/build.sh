@@ -19,6 +19,7 @@ PROFILE="${PROFILE:-release}"
 OUT_DIR="${OUT_DIR:-dist}"
 OPEN_APP="${OPEN_APP:-0}"
 APP_ONLY="${APP_ONLY:-0}"
+PACKAGE_ONLY=0
 BUILD_ARCH="${BUILD_ARCH:-}"
 KAKU_REQUIRE_SIGNED_RELEASE="${KAKU_REQUIRE_SIGNED_RELEASE:-0}"
 
@@ -171,12 +172,15 @@ for arg in "$@"; do
 	case "$arg" in
 	--open) OPEN_APP=1 ;;
 	--app-only) APP_ONLY=1 ;;
+	--package-only) PACKAGE_ONLY=1 ;;
 	--native-arch) BUILD_ARCH="native" ;;
 	esac
 done
 
-require_command cargo
-require_command rustup
+if [[ "$PACKAGE_ONLY" == 0 ]]; then
+	require_command cargo
+	require_command rustup
+fi
 
 APP_BUNDLE_SRC="assets/macos/Kaku.app"
 APP_BUNDLE_OUT="$OUT_DIR/$APP_NAME.app"
@@ -210,17 +214,26 @@ if [[ ${#BUILD_TARGETS[@]} -eq 0 ]]; then
 	exit 1
 fi
 
-ensure_rust_targets "${BUILD_TARGETS[@]}"
+if [[ "$PACKAGE_ONLY" == 1 ]]; then
+	# Release downloads both binaries from this run's Build Validation jobs.
+	for target in "${BUILD_TARGETS[@]}"; do
+		binary="$TARGET_DIR/$target/$PROFILE_DIR/kaku-gui"
+		test -s "$binary"
+		chmod +x "$binary"
+	done
+else
+	ensure_rust_targets "${BUILD_TARGETS[@]}"
 
-# One cargo invocation for every target, so one architecture keeps compiling
-# while the other sits in its single-threaded fat-LTO link.
-CARGO_TARGET_ARGS=()
-for target in "${BUILD_TARGETS[@]}"; do
-	CARGO_TARGET_ARGS+=(--target "$target")
-done
-echo "Building targets: ${BUILD_TARGETS[*]}"
-./scripts/prune_target.sh "$TARGET_DIR"
-CARGO_TERM_PROGRESS_WHEN=auto cargo build --locked ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"} ${CARGO_FEATURE_ARGS[@]+"${CARGO_FEATURE_ARGS[@]}"} "${CARGO_TARGET_ARGS[@]}" --target-dir "$TARGET_DIR" -p kaku-gui --bin kaku-gui
+	# One cargo invocation for every target, so one architecture keeps compiling
+	# while the other sits in its single-threaded fat-LTO link.
+	CARGO_TARGET_ARGS=()
+	for target in "${BUILD_TARGETS[@]}"; do
+		CARGO_TARGET_ARGS+=(--target "$target")
+	done
+	echo "Building targets: ${BUILD_TARGETS[*]}"
+	./scripts/prune_target.sh "$TARGET_DIR"
+	CARGO_TERM_PROGRESS_WHEN=auto cargo build --locked ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"} ${CARGO_FEATURE_ARGS[@]+"${CARGO_FEATURE_ARGS[@]}"} "${CARGO_TARGET_ARGS[@]}" --target-dir "$TARGET_DIR" -p kaku-gui --bin kaku-gui
+fi
 
 if [[ "$BUILD_ARCH" == "universal" ]]; then
 	BIN_DIR="$TARGET_DIR/universal/$PROFILE_DIR"

@@ -6,7 +6,6 @@ cd "$REPO_ROOT"
 
 VERSION_FILE="assets/shell-integration/config_version.txt"
 HIGHLIGHTS_FILE="assets/shell-integration/config_update_highlights.tsv"
-TAG_PATTERN='^[Vv][0-9]+\.[0-9]+\.[0-9]+$'
 current_release_version=$(grep '^version =' "$REPO_ROOT/kaku/Cargo.toml" | head -n1 | cut -d'"' -f2)
 
 echo "=== Config Version Check ==="
@@ -15,12 +14,7 @@ echo ""
 current_config_version=$(cat "$VERSION_FILE" | tr -d '[:space:]')
 echo "Current config version: $current_config_version"
 
-previous_tag=$(
-    git tag --sort=-version:refname \
-        | grep -E "$TAG_PATTERN" \
-        | grep -Eiv "^v${current_release_version}$" \
-        | head -n 1
-)
+previous_tag=$(python3 scripts/previous_release_tag.py "$current_release_version")
 
 if [[ -z "$previous_tag" ]]; then
     echo "Warning: no previous release tag found, skipping previous release comparison"

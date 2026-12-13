@@ -33,14 +33,15 @@
 - **自动合并上游**：定时工作流（`.github/workflows/sync-upstream.yml`，每日 03:00 UTC）
   拉取 `tw93/Kaku@main` 并以 `--no-ff` 合并。保留本仓库的工作流、同步脚本和中英文 README。
   已知元数据冲突会自动处理，其余冲突会中止合并并列在运行摘要中。
-  macOS 验证通过后才会推送到 `main`。定时运行会同步对应的版本标签，手动运行可勾选 `mirror_tag`。
+  macOS 验证通过后才会推送到 `main`。上游标签与当前版本一致时，定时和手动运行默认都会在中文版提交上打标签，并从该标签启动 Release。只同步代码时取消勾选 `mirror_tag`。
+  Release 并行运行测试和两种架构的编译，校验三个 DMG、三个更新包及其 SHA-256 后再发布。重试时复用原标签，不覆盖现有发布或草稿。
 
 | 维度 | 上游 `tw93/Kaku` | 本分支 `zsyn666/Kaku-Chinese` |
 |---|---|---|
 | 默认语言 | 英文 | 简体中文（`config.language = "en"` 可切回） |
 | 发布产物 | 单一 Universal `Kaku.dmg` | `Kaku.dmg`（Universal）+ `Kaku-arm64.dmg` + `Kaku-x64.dmg`，并附各架构更新 zip |
 | 本地构建 | `make app` = 本机单架构 | `make app` = Universal；另提供 `make app-native` / `app-arm64` / `app-x64` |
-| CI 构建 | 串行 Universal（约 30 分钟） | 3 Runner 并行矩阵（universal、arm64、x64，约 12 分钟） |
+| CI 构建 | 串行 Universal（约 30 分钟） | 两种架构并行编译，三个版本并行打包 |
 | 上游同步 | 无 | 每日 03:00 UTC 自动合并，白名单自动解决冲突 |
 | 维护者 | `tw93` | `zsyn666`（仅限本分支；`vercel` 文档站仍归属上游） |
 
@@ -74,7 +75,7 @@ Kaku 是父亲，Waza 是姐姐，Kami 是妹妹。
 1. [下载 Kaku DMG](https://github.com/zsyn666/Kaku-Chinese/releases/latest)
    （提供 Universal、arm64、x64 三种选择），拖拽到"应用程序"文件夹。
 2. 或通过包管理器安装：`brew install tw93/tap/kakuku`（上游 cask 可能需要该 tap）。
-3. 打开 Kaku。所有版本均经 Apple 公证，不会出现安全警告。
+3. 本仓库自动构建的安装包未经 Apple 公证。打开安装包前，请核对发布页中的 SHA-256 校验值。
 4. 首次启动时，Kaku 自动配置 shell 环境。默认 UI 为简体中文，
    如需英文请在 `~/.config/kaku/kaku.lua` 中设置 `config.language = "en"`。
 

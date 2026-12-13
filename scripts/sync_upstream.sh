@@ -305,10 +305,7 @@ resolve_config_version() {
 
   local release_version previous_tag previous_version minimum_version
   release_version=$(grep '^version =' "$REPO_ROOT/kaku/Cargo.toml" | head -n1 | cut -d'"' -f2)
-  previous_tag=$(git tag --sort=-version:refname \
-    | grep -E '^[Vv][0-9]+\.[0-9]+\.[0-9]+$' \
-    | grep -Eiv "^v${release_version}$" \
-    | head -n1 || true)
+  previous_tag=$(python3 scripts/previous_release_tag.py "$release_version")
   if [ -n "$previous_tag" ]; then
     previous_version=$(git show "${previous_tag}:assets/shell-integration/config_version.txt" 2>/dev/null | tr -d '[:space:]' || true)
     if [[ "$previous_version" =~ ^[0-9]+$ ]]; then

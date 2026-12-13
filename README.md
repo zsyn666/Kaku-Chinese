@@ -38,14 +38,18 @@ while providing three enhancements:
   sync scripts and READMEs. Known metadata conflicts are resolved automatically.
   Other conflicts stop the merge and appear in the run summary. The workflow
   validates the merged code on macOS before pushing to `main`. Scheduled runs
-  mirror matching release tags. Manual runs can opt in with `mirror_tag`.
+  and manual runs tag the localized commit when the upstream version matches
+  and start Release on that tag. Clear `mirror_tag` for a code-only sync.
+  Release runs tests and builds the two architectures in parallel. It verifies
+  the three DMGs, three update archives and SHA-256 digests before publishing.
+  A retry reuses the original tag. Existing releases and drafts are left alone.
 
 | Aspect | Upstream `tw93/Kaku` | This fork `zsyn666/Kaku-Chinese` |
 |---|---|---|
 | Default language | English | Simplified Chinese (`config.language = "en"` to switch back) |
 | Release artifacts | Single universal `Kaku.dmg` | `Kaku.dmg` (universal) + `Kaku-arm64.dmg` + `Kaku-x64.dmg`, with per-arch update zips |
 | Local builds | `make app` = native single-arch | `make app` = universal; `make app-native` / `app-arm64` / `app-x64` available |
-| CI runtime | Sequential universal build (~30 min) | Parallel 3-runner matrix (universal / arm64 / x64, ~12 min) |
+| CI runtime | Sequential universal build (~30 min) | Two architecture builds, then three parallel packaging jobs |
 | Upstream sync | n/a | Daily 03:00 UTC auto-merge with whitelisted resolution |
 | Maintainer | `tw93` | `zsyn666` (this fork only; the `vercel` docs site still belongs to upstream) |
 
@@ -72,7 +76,7 @@ Part of a trilogy: [Kaku](https://github.com/tw93/Kaku) (書く) writes code, [W
 
 1. [Download Kaku DMG](https://github.com/zsyn666/Kaku-Chinese/releases/latest) (universal, arm64, or x64 variant) and drag it to Applications.
 2. Or install a package manager: `brew install tw93/tap/kakuku` (upstream cask may require the tap).
-3. Open Kaku. Releases are notarized by Apple and open without security warnings.
+3. The automated builds of this fork are not notarized by Apple. Check the SHA-256 digest on the release page before opening the installer.
 4. On first launch, Kaku sets up your shell environment automatically. The default UI is Simplified Chinese; set `config.language = "en"` in `~/.config/kaku/kaku.lua` for English.
 
 ## Usage Guide

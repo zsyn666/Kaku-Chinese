@@ -8,6 +8,7 @@ cd "$tmp"
 export GIT_AUTHOR_NAME=sync-test GIT_COMMITTER_NAME=sync-test
 export GIT_AUTHOR_EMAIL=sync@example.invalid GIT_COMMITTER_EMAIL=sync@example.invalid
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+export GITHUB_OUTPUT="$tmp/outputs"
 export GITHUB_STEP_SUMMARY="$tmp/summary"
 
 git init -q -b main upstream
@@ -17,6 +18,9 @@ echo original > .github/workflows/checks.yml
 echo original > README.md
 echo original > code.rs
 echo 'version = "1.0.0"' > kaku/Cargo.toml
+mkdir kaku-gui
+cp kaku/Cargo.toml kaku-gui/
+echo '# V1.0.0 Test' > .github/RELEASE_NOTES.md
 echo 1 > assets/shell-integration/config_version.txt
 printf '1\tHello\n1\t你好\n' > assets/shell-integration/config_update_highlights.tsv
 echo '| v1 | initial |' > docs/config-versions.md
@@ -28,7 +32,9 @@ git clone -q ../origin ../fork
 cd ../fork
 git remote add upstream ../upstream
 mkdir scripts
-cp "$scripts/sync_upstream.sh" "$scripts/push_upstream_sync.sh" scripts/
+cp "$scripts/previous_release_tag.py" "$scripts/sync_upstream.sh" "$scripts/push_upstream_sync.sh" scripts/
+# This fixture exercises git only. Metadata checks run on the real repository.
+touch scripts/check_release_config.sh scripts/check_config_release_readiness.sh
 echo localized > README.md
 echo localized > README.zh-CN.md
 echo localized > code.rs
@@ -57,10 +63,27 @@ MIRROR_TAG=true bash scripts/push_upstream_sync.sh
 [[ $(git -C ../origin rev-parse main) == "$EXPECTED_HEAD" ]]
 [[ $(git -C ../origin rev-parse 'V1.0.0^{}') == "$EXPECTED_HEAD" ]]
 
+grep -Fxq 'tag=V1.0.0' "$GITHUB_OUTPUT"
+grep -Fxq "commit=$EXPECTED_HEAD" "$GITHUB_OUTPUT"
+tagged=$EXPECTED_HEAD
 GITHUB_SHA=$EXPECTED_HEAD
+: > "$GITHUB_OUTPUT"
 bash scripts/sync_upstream.sh
 MIRROR_TAG=true bash scripts/push_upstream_sync.sh
 [[ $(git rev-parse HEAD) == "$GITHUB_SHA" ]]
+
+# Retry the original tag, even after a fork-only commit. Opting out emits nothing.
+git commit --allow-empty -qm followup
+EXPECTED_HEAD=$(git rev-parse HEAD)
+: > "$GITHUB_OUTPUT"
+MIRROR_TAG=true bash scripts/push_upstream_sync.sh
+grep -Fxq 'tag=V1.0.0' "$GITHUB_OUTPUT"
+grep -Fxq "commit=$tagged" "$GITHUB_OUTPUT"
+[[ $(git -C ../origin rev-parse 'V1.0.0^{}') == "$tagged" ]]
+GITHUB_SHA=$EXPECTED_HEAD
+: > "$GITHUB_OUTPUT"
+MIRROR_TAG=false bash scripts/push_upstream_sync.sh
+[[ ! -s "$GITHUB_OUTPUT" ]]
 
 # A source conflict must be actionable and leave no merge in progress.
 echo upstream > ../upstream/code.rs
@@ -79,4 +102,8 @@ git commit -qm candidate --allow-empty
 EXPECTED_HEAD=$(git rev-parse HEAD)
 if bash scripts/push_upstream_sync.sh; then exit 1; fi
 [[ $(git -C ../origin rev-parse main) == $(git -C ../concurrent rev-parse HEAD) ]]
+git tag v0.19.0
+git tag V0.33.0
+[[ $(python3 scripts/previous_release_tag.py 0.34.0) == V0.33.0 ]]
+[[ $(python3 scripts/previous_release_tag.py 0.33.0) == v0.19.0 ]]
 echo "Sync regression tests passed"

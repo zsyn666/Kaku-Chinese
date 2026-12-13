@@ -24,12 +24,13 @@ on:
     # Daily backstop at 18:30 UTC (02:30 Beijing), outside working hours.
     - cron: '30 18 * * *'
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: build-validation-${{ github.ref }}
+  group: build-validation-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:

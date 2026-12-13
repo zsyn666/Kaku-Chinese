@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       mirror_tag:
-        description: Mirror the matching upstream release tag (automatic on schedule)
+        description: Tag and publish the matching upstream version (automatic on schedule)
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: write
@@ -22,6 +22,9 @@ jobs:
     name: Merge upstream/main
     if: github.ref == 'refs/heads/main'
     runs-on: macos-latest
+    outputs:
+      tag: ${{ steps.push.outputs.tag }}
+      commit: ${{ steps.push.outputs.commit }}
     steps:
       - name: Checkout (full history)
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -61,6 +64,7 @@ jobs:
           cargo check --locked -p kaku -p kaku-gui
 
       - name: Push validated main and optional release tag
+        id: push
         env:
           GH_TOKEN: ${{ github.token }}
           EXPECTED_HEAD: ${{ steps.merge.outputs.head }}
@@ -68,3 +72,37 @@ jobs:
         run: |
           gh auth setup-git --hostname github.com
           bash scripts/push_upstream_sync.sh
+
+  release:
+    name: Dispatch Release for ${{ needs.sync.outputs.tag }}
+    needs: sync
+    if: needs.sync.outputs.tag != ''
+    runs-on: ubuntu-latest
+    # No checkout or build commands in this job. Only the dispatch needs actions:write.
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Start Release from the immutable tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.sync.outputs.tag }}
+          COMMIT: ${{ needs.sync.outputs.commit }}
+        run: |
+          set -euo pipefail
+          [[ $TAG =~ ^[vV][0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ $COMMIT =~ ^[0-9a-f]{40}$ ]]
+          releases=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[].tag_name')
+          if grep -Fxq "$TAG" <<< "$releases"; then
+            echo "$TAG already has a release or a draft. Leaving it unchanged."
+            exit 0
+          fi
+          active=$(gh run list -w release.yml --commit "$COMMIT" --json status --jq '[.[] | select(.status != "completed")] | length')
+          if [[ $active != 0 ]]; then
+            echo "Release is already running for $COMMIT."
+            exit 0
+          fi
+          # GITHUB_TOKEN tag pushes do not start other workflows. Dispatch explicitly.
+          gh workflow run release.yml --ref "$TAG" -f tag_name="$TAG"
+          echo "Requested [Release](https://github.com/$GH_REPO/actions/workflows/release.yml) for $TAG at $COMMIT." >> "$GITHUB_STEP_SUMMARY"
