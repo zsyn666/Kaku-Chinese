@@ -34,11 +34,11 @@ while providing three enhancements:
   `kaku_for_update*.zip` archives, each verified with `lipo -verify_arch`.
 - **Automatic upstream merge**: A scheduled GitHub Actions workflow
   (`.github/workflows/sync-upstream.yml`, daily at 03:00 UTC) fetches
-  `tw93/Kaku@main` and merges it with `--no-ff`. Whitelisted files
-  (`Cargo.lock`, `config_version.txt`, release-guide docs, `locales/*.yml`,
-  `audit.yml`) are auto-resolved; any other conflict aborts the merge for
-  manual triage. The workflow can also be triggered manually via
-  `workflow_dispatch`.
+  `tw93/Kaku@main` and merges it with `--no-ff`. The fork keeps its workflows,
+  sync scripts and READMEs. Known metadata conflicts are resolved automatically.
+  Other conflicts stop the merge and appear in the run summary. The workflow
+  validates the merged code on macOS before pushing to `main`. Scheduled runs
+  mirror matching release tags. Manual runs can opt in with `mirror_tag`.
 
 | Aspect | Upstream `tw93/Kaku` | This fork `zsyn666/Kaku-Chinese` |
 |---|---|---|

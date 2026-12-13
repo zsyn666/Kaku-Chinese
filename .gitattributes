@@ -8,4 +8,3 @@ Cargo.lock merge=binary
 assets/shell-integration/config_version.txt merge=binary
 assets/shell-integration/config_update_highlights.tsv merge=binary
 docs/config-versions.md merge=binary
-.github/workflows/audit.yml merge=binary

@@ -6,8 +6,10 @@ cd "$REPO_ROOT"
 
 echo "=== Sync upstream tw93/Kaku -> Kaku-Chinese ==="
 
-git config user.name "github-actions[bot]"
-git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+if ! git diff --quiet || ! git diff --cached --quiet || git rev-parse -q --verify MERGE_HEAD >/dev/null; then
+  echo "Start synchronization from a clean checkout." >&2
+  exit 1
+fi
 
 if ! git remote get-url upstream >/dev/null 2>&1; then
   echo "Adding upstream remote tw93/Kaku"
@@ -15,7 +17,7 @@ if ! git remote get-url upstream >/dev/null 2>&1; then
 fi
 
 echo "Fetching upstream/main..."
-git fetch upstream main --prune
+git fetch --no-tags upstream main
 
 if git merge-base --is-ancestor upstream/main HEAD; then
   echo "Already up to date with upstream/main, nothing to do."
@@ -27,11 +29,11 @@ echo "Upstream : $(git rev-parse --short upstream/main)"
 echo "Merge-base: $(git rev-parse --short "$(git merge-base HEAD upstream/main)")"
 echo ""
 echo "Commits in upstream not in local:"
-git log --oneline HEAD..upstream/main | head -20 || true
+git log -20 --oneline HEAD..upstream/main
 echo ""
 
 is_conflicted() {
-  git diff --name-only --diff-filter=U | grep -Fxq -- "$1"
+  [[ -n $(git ls-files -u -- "$1") ]]
 }
 
 resolve_release_metadata() {
@@ -172,7 +174,7 @@ refresh_cargo_lock() {
   # rust-i18n. Generate the minimal resolver update before the locked check;
   # otherwise the check would modify the worktree after the merge commit and
   # the workflow would push a commit that cannot reproduce its own build.
-  cargo generate-lockfile
+  cargo tree --depth 0 -p kaku -p kaku-gui
   git add Cargo.lock
 }
 
@@ -251,8 +253,8 @@ resolve_highlights() {
     return 0
   fi
   echo "Adding automatic config highlights for version $version"
-  printf '%s\tSecurity Audit maintenance: update h2 to 0.4.16 and preserve cross-architecture release support\n' "$version" >>"$file"
-  printf '%s\t安全审计维护：更新 h2 至 0.4.16 并保持双架构发布支持\n' "$version" >>"$file"
+  printf '%s\tRefresh bundled configuration after upstream synchronization\n' "$version" >>"$file"
+  printf '%s\t同步上游后刷新内置配置\n' "$version" >>"$file"
   git add "$file"
 }
 
@@ -326,37 +328,6 @@ resolve_config_version() {
   resolve_docs "$current_version"
 }
 
-ensure_audit_step() {
-  local file=".github/workflows/audit.yml"
-  if is_conflicted "$file"; then
-    git checkout --theirs -- "$file"
-    git add "$file"
-  fi
-  if grep -q "Prepare Homebrew tap trust" "$file"; then
-    return 0
-  fi
-  echo "Preserving Homebrew tap trust step in $file"
-  python3 - "$file" <<'PY'
-import pathlib
-import sys
-
-path = pathlib.Path(sys.argv[1])
-text = path.read_text(encoding="utf-8")
-needle = "      - name: Install cargo-audit"
-step = '''      - name: Prepare Homebrew tap trust
-        run: |
-          # macos-latest may ship with aws/tap pre-tapped but untrusted.
-          if brew tap | grep -q '^aws/tap'; then
-            brew trust aws/tap || true
-          fi
-
-'''
-if needle in text:
-    path.write_text(text.replace(needle, step + needle, 1), encoding="utf-8")
-PY
-  git add "$file"
-}
-
 resolve_locales() {
   local file base ours theirs merged merge_status
   while read -r file; do
@@ -411,48 +382,46 @@ PY
   done < <(git diff --name-only --diff-filter=U | grep '^locales/' || true)
 }
 
-echo "Attempting git merge --no-ff upstream/main..."
-set +e
-git merge --no-ff --no-edit upstream/main
-merge_status=$?
-set -e
+# Keep clean merges uncommitted too. A workflow edit can merge without
+# textual conflicts, but must still be reviewed separately on the fork.
+if ! git merge --no-ff --no-commit upstream/main; then
+  git rev-parse -q --verify MERGE_HEAD >/dev/null || exit 1
+fi
+trap 'git merge --abort' EXIT
 
-if [ "$merge_status" -ne 0 ]; then
-  echo "Auto-resolving whitelisted conflicts..."
-  resolve_release_metadata
-  resolve_manifest kaku/Cargo.toml
-  resolve_manifest kaku-gui/Cargo.toml
-  resolve_cargo_lock
-  refresh_cargo_lock
-  resolve_config_version
-  ensure_audit_step
-  resolve_locales
+fork_files=(.github/workflows README.md README.zh-CN.md scripts/sync_upstream.sh scripts/push_upstream_sync.sh)
+if ! git diff --quiet HEAD -- "${fork_files[@]}"; then
+  echo "Keeping fork-owned files. Review upstream changes separately:"
+  git diff --name-only HEAD -- "${fork_files[@]}"
+fi
+git restore --source=HEAD --staged --worktree -- "${fork_files[@]}"
 
-  remaining=$(git diff --name-only --diff-filter=U || true)
-  if [ -n "$remaining" ]; then
-    echo ""
-    echo "ERROR: Remaining conflicts require manual resolution:"
-    echo "$remaining"
-    git merge --abort || true
-    exit 2
+resolve_release_metadata
+resolve_manifest kaku/Cargo.toml
+resolve_manifest kaku-gui/Cargo.toml
+resolve_cargo_lock
+resolve_config_version
+resolve_locales
+
+remaining=$(git diff --name-only --diff-filter=U)
+if [[ -n $remaining ]]; then
+  echo "ERROR: Remaining conflicts require manual resolution:" >&2
+  echo "$remaining" >&2
+  if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
+    {
+      echo '### Manual merge required'
+      echo 'Resolve these files on main, then rerun Sync Upstream:'
+      echo '~~~'
+      echo "$remaining"
+      echo '~~~'
+    } >> "$GITHUB_STEP_SUMMARY"
   fi
-
-  git commit --no-edit
-else
-  # A clean merge is already committed. Apply invariant repairs, if any, as a
-  # small follow-up commit rather than silently dropping them.
-  resolve_cargo_lock
-  refresh_cargo_lock
-  resolve_config_version
-  ensure_audit_step
-  if ! git diff --quiet || ! git diff --cached --quiet; then
-    git add -A
-    git commit -m "chore(sync): preserve fork invariants after upstream merge"
-  fi
+  exit 2
 fi
 
-echo ""
-echo "=== Merge result ==="
-git log --oneline -5
-git status --short
-echo "Sync upstream done."
+if ! git diff --cached --quiet HEAD -- Cargo.lock Cargo.toml '*/Cargo.toml'; then
+  refresh_cargo_lock
+fi
+git commit -m "Merge tw93/Kaku main at $(git rev-parse --short upstream/main)"
+trap - EXIT
+git log -1 --oneline

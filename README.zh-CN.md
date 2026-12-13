@@ -31,9 +31,9 @@
   （Apple Silicon）、`Kaku-x64.dmg`（Intel），并同步提供对应架构的
   `kaku_for_update*.zip` 更新包，均经 `lipo -verify_arch` 校验。
 - **自动合并上游**：定时工作流（`.github/workflows/sync-upstream.yml`，每日 03:00 UTC）
-  拉取 `tw93/Kaku@main` 并以 `--no-ff` 合并。白名单文件（`Cargo.lock`、
-  `config_version.txt`、发布文档、`locales/*.yml`、`audit.yml`）自动解决冲突；
-  其余冲突将中止合并并转人工处理。该工作流亦可通过 `workflow_dispatch` 手动触发。
+  拉取 `tw93/Kaku@main` 并以 `--no-ff` 合并。保留本仓库的工作流、同步脚本和中英文 README。
+  已知元数据冲突会自动处理，其余冲突会中止合并并列在运行摘要中。
+  macOS 验证通过后才会推送到 `main`。定时运行会同步对应的版本标签，手动运行可勾选 `mirror_tag`。
 
 | 维度 | 上游 `tw93/Kaku` | 本分支 `zsyn666/Kaku-Chinese` |
 |---|---|---|
