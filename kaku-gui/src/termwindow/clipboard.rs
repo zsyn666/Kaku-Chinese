@@ -1,7 +1,8 @@
+use crate::ssh_image_paste::{SshTarget, LATE_FALLBACK, SLOW_TOAST_MS};
 use crate::termwindow::TermWindowNotif;
 use crate::TermWindow;
 use config::keyassignment::{ClipboardCopyDestination, ClipboardPasteSource};
-use mux::pane::Pane;
+use mux::pane::{CachePolicy, Pane};
 use smol::Timer;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -194,7 +195,18 @@ impl TermWindow {
             match future.await {
                 Ok(data) => {
                     window.notify(TermWindowNotif::Apply(Box::new(move |myself| {
-                        if let window::ClipboardData::Image(_) = &data {
+                        if let window::ClipboardData::Image(image) = &data {
+                            // ssh has no clipboard on the far side for Ctrl+V
+                            // to read, so copy the image there instead (#634).
+                            if let Some(ssh) = target_pane
+                                .get_foreground_process_info(CachePolicy::FetchImmediate)
+                                .and_then(|p| {
+                                    SshTarget::from_process(&p.executable, &p.argv, p.pid, &p.cwd)
+                                })
+                            {
+                                myself.paste_image_over_ssh(&target_pane, ssh, image.clone());
+                                return;
+                            }
                             // Clipboard holds an image, not text.  Instead of
                             // pasting the temp-file path (which confuses TUI
                             // apps), forward a Ctrl+V byte so the TUI app can
@@ -229,6 +241,118 @@ impl TermWindow {
         .detach();
         self.maybe_scroll_to_bottom_for_input(&pane);
     }
+
+    /// Uploads `image` to the host the pane's `ssh` is connected to, then
+    /// pastes its remote path. If the upload fails, a toast says why and the
+    /// pane gets the Ctrl+V a local image paste sends, unless the failure
+    /// came so late that the Ctrl+V would land in whatever the user is doing
+    /// by then.
+    fn paste_image_over_ssh(&mut self, pane: &Arc<dyn Pane>, ssh: SshTarget, image: PathBuf) {
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        let pane = pane.clone();
+        self.ssh_pastes_in_flight += 1;
+        crate::thread_util::spawn_with_pool(move || {
+            // One toast for a slow paste, whether the configuration check or
+            // the upload is what takes long.
+            let noticed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let on_slow = || {
+                let window = window.clone();
+                let host = ssh.host.clone();
+                let noticed = noticed.clone();
+                move || {
+                    if noticed.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    window.notify(TermWindowNotif::Apply(Box::new(move |myself| {
+                        // Past show_toast_for's 15s cap: an upload may run
+                        // 30s, and the result clears the toast itself.
+                        myself.show_toast_internal(
+                            format!("{SSH_UPLOAD_TOAST} {host}…"),
+                            Duration::from_millis(SLOW_TOAST_MS),
+                        );
+                    })));
+                }
+            };
+            // ssh_config can start another program first (`RemoteCommand
+            // tmux attach`, a further ssh); the image would not land where
+            // the TUI reads it, so keep the plain Ctrl+V. It is the paste the
+            // user asked for, so it is sent even when the check was slow; the
+            // toast said it was still coming.
+            let outcome = if ssh.configured_remote_command(on_slow()) {
+                SshPasteOutcome::CtrlV
+            } else {
+                let started = Instant::now();
+                let result = ssh.upload(&image, on_slow());
+                match result {
+                    Ok(remote_path) => SshPasteOutcome::Path(remote_path),
+                    Err(err) => SshPasteOutcome::Failed {
+                        err,
+                        late: started.elapsed() > LATE_FALLBACK,
+                    },
+                }
+            };
+            window.notify(TermWindowNotif::Apply(Box::new(move |myself| {
+                let pane_id = pane.pane_id();
+                myself.ssh_pastes_in_flight = myself.ssh_pastes_in_flight.saturating_sub(1);
+                let uploading = myself.toast.as_ref().map_or(false, |(_, message, _)| {
+                    message.starts_with(SSH_UPLOAD_TOAST)
+                });
+                if uploading && myself.ssh_pastes_in_flight == 0 {
+                    myself.toast = None;
+                    if let Some(window) = myself.window.as_ref() {
+                        window.invalidate();
+                    }
+                }
+                // The upload can take seconds; if that ssh has exited or another
+                // program took over the pane, typing there is wrong.
+                let same_session = pane
+                    .get_foreground_process_info(CachePolicy::FetchImmediate)
+                    .map_or(false, |p| p.pid == ssh.pid);
+                if !same_session {
+                    log::warn!(
+                        "image paste to {} finished after its ssh session left pane {pane_id}",
+                        ssh.host
+                    );
+                    return;
+                }
+                let written: anyhow::Result<()> = match outcome {
+                    SshPasteOutcome::Path(remote_path) => pane.send_paste(&remote_path),
+                    SshPasteOutcome::CtrlV => pane.writer().write_all(b"\x16").map_err(Into::into),
+                    SshPasteOutcome::Failed { err, late } => {
+                        log::warn!("image paste over ssh to {} failed: {err:#}", ssh.host);
+                        myself
+                            .show_toast(format!("Couldn't copy the image to {}: {err}", ssh.host));
+                        if late {
+                            Ok(())
+                        } else {
+                            pane.writer().write_all(b"\x16").map_err(Into::into)
+                        }
+                    }
+                };
+                if let Err(err) = myself.finish_terminal_input(&pane, written) {
+                    log::warn!("failed to paste image into pane {pane_id}: {err:#}");
+                }
+            })));
+        });
+    }
+}
+
+/// The start of the toast shown while a slow image upload runs; the result
+/// clears it.
+const SSH_UPLOAD_TOAST: &str = "Copying the image to";
+
+enum SshPasteOutcome {
+    /// The image is on the remote host at this path.
+    Path(String),
+    /// Send the Ctrl+V a local image paste sends.
+    CtrlV,
+    Failed {
+        err: anyhow::Error,
+        /// The failure took longer than `LATE_FALLBACK`.
+        late: bool,
+    },
 }
 
 fn data_to_paste_string(

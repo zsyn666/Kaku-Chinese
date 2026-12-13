@@ -16,6 +16,14 @@ pub struct Menu {
     menu: StrongPtr,
 }
 
+/// A fixed paragraph line height puts the extra space above the text, so
+/// the baseline moves up by half of it to center the title in its row.
+/// Measured on macOS 26 at 36pt and 44pt rows: the gaps above and below
+/// the text then differ by under 1pt.
+fn row_baseline_offset(row: f64, ascender: f64, descender: f64) -> f64 {
+    ((row - (ascender - descender)) / 2.).max(0.)
+}
+
 impl Menu {
     pub fn new_with_title(title: &str) -> Self {
         unsafe {
@@ -27,6 +35,25 @@ impl Menu {
 
     pub fn autorelease(self) -> *mut Object {
         self.menu.autorelease()
+    }
+
+    /// Makes every titled item `points` tall while keeping the system menu
+    /// font. NSMenu sizes a row from its title's line height, not from an
+    /// item image, and a larger font mostly grows the text, so a fixed
+    /// paragraph line height is the native way to a larger tap target.
+    pub fn set_row_height(&self, points: f64) {
+        for item in self.items() {
+            item.set_row_height(points);
+        }
+    }
+
+    /// Display this menu at a point in global screen coordinates.
+    pub fn pop_up_at_screen_point(&self, x: isize, y: isize) {
+        unsafe {
+            let point = cocoa::foundation::NSPoint::new(x as f64, y as f64);
+            let _: () =
+                msg_send![*self.menu, popUpMenuPositioningItem: nil atLocation: point inView: nil];
+        }
     }
 
     pub fn item_at_index(&self, index: usize) -> Option<MenuItem> {
@@ -69,13 +96,6 @@ impl Menu {
         }
     }
 
-    pub fn assign_as_windows_menu(&self) {
-        unsafe {
-            let ns_app = NSApp();
-            ns_app.setWindowsMenu_(*self.menu);
-        }
-    }
-
     pub fn assign_as_services_menu(&self) {
         unsafe {
             let ns_app = NSApp();
@@ -93,6 +113,12 @@ impl Menu {
     pub fn add_item(&self, item: &MenuItem) {
         unsafe {
             self.menu.addItem_(*item.item);
+        }
+    }
+
+    pub fn insert_item(&self, item: &MenuItem, index: usize) {
+        unsafe {
+            let () = msg_send![*self.menu, insertItem:*item.item atIndex:index as NSInteger];
         }
     }
 
@@ -179,6 +205,10 @@ pub struct MenuItem {
 #[derive(Clone, Debug, PartialEq)]
 pub enum RepresentedItem {
     KeyAssignment(KeyAssignment),
+    KeyAssignmentForPane {
+        action: KeyAssignment,
+        pane_id: usize,
+    },
 }
 
 impl RepresentedItem {
@@ -212,7 +242,11 @@ impl MenuItem {
     }
 
     pub fn new_separator() -> Self {
-        let item = unsafe { StrongPtr::new(NSMenuItem::separatorItem(nil)) };
+        // +separatorItem returns an autoreleased (+0) object, unlike alloc/init.
+        // Taking it with StrongPtr::new over-released it: the menu kept a
+        // dangling item and the next autorelease pool drain crashed in
+        // objc_release.
+        let item = unsafe { StrongPtr::retain(NSMenuItem::separatorItem(nil)) };
         Self { item }
     }
 
@@ -327,6 +361,50 @@ impl MenuItem {
         }
     }
 
+    /// See `Menu::set_row_height`. Separators keep their own height.
+    pub fn set_row_height(&self, points: f64) {
+        unsafe {
+            let is_separator: BOOL = msg_send![*self.item, isSeparatorItem];
+            if is_separator == YES {
+                return;
+            }
+            let font: id = msg_send![class!(NSFont), menuFontOfSize: 0.0f64];
+            let style: id = msg_send![class!(NSMutableParagraphStyle), new];
+            let style = StrongPtr::new(style);
+            let () = msg_send![*style, setMinimumLineHeight: points];
+            let () = msg_send![*style, setMaximumLineHeight: points];
+            let ascender: f64 = msg_send![font, ascender];
+            let descender: f64 = msg_send![font, descender];
+            let offset: id = msg_send![class!(NSNumber), alloc];
+            let offset = StrongPtr::new(msg_send![
+                offset,
+                initWithDouble: row_baseline_offset(points, ascender, descender)
+            ]);
+            let keys = [
+                nsstring("NSFont"),
+                nsstring("NSParagraphStyle"),
+                nsstring("NSBaselineOffset"),
+            ];
+            let keys = [*keys[0], *keys[1], *keys[2]];
+            let values = [font, *style, *offset];
+            let attributes: id = msg_send![class!(NSDictionary), alloc];
+            let attributes = StrongPtr::new(msg_send![
+                attributes,
+                initWithObjects: values.as_ptr()
+                forKeys: keys.as_ptr()
+                count: values.len()
+            ]);
+            let title: id = msg_send![*self.item, title];
+            let attributed: id = msg_send![class!(NSAttributedString), alloc];
+            let attributed = StrongPtr::new(msg_send![
+                attributed,
+                initWithString: title
+                attributes: *attributes
+            ]);
+            let () = msg_send![*self.item, setAttributedTitle: *attributed];
+        }
+    }
+
     pub fn set_key_equivalent(&self, equiv: &str) {
         unsafe {
             let () = msg_send![*self.item, setKeyEquivalent:*nsstring(equiv)];
@@ -414,4 +492,62 @@ fn get_wrapper_class() -> &'static Class {
         }
         cls.register()
     })
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use cocoa::foundation::NSAutoreleasePool;
+
+    #[test]
+    fn separator_item_owns_a_reference_beyond_the_autorelease_pool() {
+        unsafe {
+            let pool = NSAutoreleasePool::new(nil);
+            let separator = MenuItem::new_separator();
+            let retain_count: usize = msg_send![*separator.item, retainCount];
+            // One reference belongs to the pool, the other to the wrapper.
+            assert_eq!(retain_count, 2);
+            pool.drain();
+            let retain_count: usize = msg_send![*separator.item, retainCount];
+            assert_eq!(retain_count, 1);
+        }
+    }
+
+    #[test]
+    fn row_baseline_offset_centers_the_title() {
+        // 13pt menu font on macOS 26: ascender 12.57, descender -2.74.
+        assert!((row_baseline_offset(36., 12.57, -2.74) - 10.345).abs() < 0.01);
+        assert_eq!(row_baseline_offset(10., 12.57, -2.74), 0.);
+    }
+
+    #[test]
+    fn row_height_grows_titled_rows_and_keeps_titles() {
+        unsafe {
+            let size = |menu: &Menu| -> f64 {
+                let size: cocoa::foundation::NSSize = msg_send![*menu.menu, size];
+                size.height
+            };
+            let build = || {
+                let menu = Menu::new_with_title("");
+                menu.add_item(&MenuItem::new_with("New Tab", None, ""));
+                menu.add_item(&MenuItem::new_separator());
+                menu.add_item(&MenuItem::new_with("Close Tab", None, ""));
+                menu
+            };
+            let plain = build();
+            let tall = build();
+            let pool = NSAutoreleasePool::new(nil);
+            tall.set_row_height(36.);
+            pool.drain();
+            // Two titled rows grow; the separator keeps its height.
+            assert!(size(&tall) - size(&plain) > 2. * 10.);
+            let titles: Vec<String> = tall.items().iter().map(MenuItem::get_title).collect();
+            assert_eq!(titles, ["New Tab", "", "Close Tab"]);
+            for item in tall.items() {
+                let attributed: id = msg_send![*item.item, attributedTitle];
+                let is_separator: BOOL = msg_send![*item.item, isSeparatorItem];
+                assert_eq!(attributed.is_null(), is_separator == YES);
+            }
+        }
+    }
 }

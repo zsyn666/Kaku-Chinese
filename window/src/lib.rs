@@ -43,8 +43,6 @@ pub use raw_window_handle;
 
 #[cfg(target_os = "macos")]
 pub(crate) const DEFAULT_DPI: f64 = 72.0;
-#[cfg(not(target_os = "macos"))]
-pub(crate) const DEFAULT_DPI: f64 = 96.0;
 
 pub fn default_dpi() -> f64 {
     match Connection::get() {
@@ -56,6 +54,9 @@ pub fn default_dpi() -> f64 {
 pub fn drain_spawn_queue_burst(max_funcs: usize) -> bool {
     spawn::run_spawn_queue_burst(max_funcs)
 }
+
+#[cfg(target_os = "macos")]
+pub use spawn::{main_thread_queue_state, rescue_main_thread_queue};
 
 mod egl;
 
@@ -154,12 +155,14 @@ bitflags! {
         const ALWAYS_ON_TOP = 1<<4;
         /// Always on bottom (docked) window
         const ALWAYS_ON_BOTTOM = 1<<5;
+        /// A hotkey drawer, not a transient fullscreen resize.
+        const HOTKEY_WINDOW = 1<<6;
     }
 }
 
 impl WindowState {
     pub fn can_resize(self) -> bool {
-        !self.intersects(Self::FULL_SCREEN | Self::MAXIMIZED)
+        !self.intersects(Self::FULL_SCREEN | Self::MAXIMIZED | Self::HOTKEY_WINDOW)
     }
 
     pub fn can_paint(self) -> bool {
@@ -258,6 +261,13 @@ pub enum WindowEvent {
 
     /// Called by menubar dispatching stuff on some systems
     PerformKeyAssignment(config::keyassignment::KeyAssignment),
+
+    /// Called by a pane context menu. The stable pane id prevents an action
+    /// from falling through to a different active pane while the menu is open.
+    PerformKeyAssignmentForPane {
+        action: config::keyassignment::KeyAssignment,
+        pane_id: usize,
+    },
 
     AdviseModifiersLedStatus(Modifiers, KeyboardLedStatus),
 }
@@ -382,6 +392,9 @@ pub trait WindowOps {
     /// Change the titlebar text for the window
     fn set_title(&self, title: &str);
 
+    #[cfg(target_os = "macos")]
+    fn show_context_menu(&self, menu: crate::os::macos::menu::Menu, point: ScreenPoint);
+
     /// Resize the inner or client area of the window
     fn set_inner_size(&self, width: usize, height: usize);
 
@@ -420,6 +433,11 @@ pub trait WindowOps {
     /// cursor input location.  This is used primarily for
     /// the platform specific input method editor
     fn set_text_cursor_position(&self, _cursor: Rect) {}
+
+    /// The text input target moved to another pane or tab while the same
+    /// window keeps focus, so input tools should read the focused element
+    /// again.
+    fn notify_text_input_target_changed(&self) {}
 
     /// Initiate textual transfer from the clipboard
     fn get_clipboard(&self, clipboard: Clipboard) -> Future<String>;
@@ -517,6 +535,21 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::rc::Rc;
+
+    #[test]
+    fn hotkey_drawer_font_scaling_keeps_fixed_window_geometry() {
+        assert!(WindowState::default().can_resize());
+        assert!(WindowState::ALWAYS_ON_TOP.can_resize());
+        for extra in [
+            WindowState::default(),
+            WindowState::ALWAYS_ON_TOP,
+            WindowState::HIDDEN,
+        ] {
+            assert!(!(WindowState::HOTKEY_WINDOW | extra).can_resize());
+        }
+        assert!(!WindowState::FULL_SCREEN.can_resize());
+        assert!(!WindowState::MAXIMIZED.can_resize());
+    }
 
     #[test]
     fn window_event_sender_queues_reentrant_dispatch() {

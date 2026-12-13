@@ -1,6 +1,6 @@
 # Keybindings
 
-All keybindings use macOS-native modifier keys. `Opt` = Option/Alt, `Ctrl` = Control.
+`Opt` = Option/Alt, `Ctrl` = Control.
 
 ## Window
 
@@ -8,10 +8,10 @@ All keybindings use macOS-native modifier keys. `Opt` = Option/Alt, `Ctrl` = Con
 | :--- | :--- |
 | New window | `Cmd + N` |
 | Close pane / tab / hide | `Cmd + W` |
-| Close current tab | `Cmd + Shift + W` |
 | Hide application | `Cmd + H` |
 | Minimize window | `Cmd + M` |
 | Toggle fullscreen | `Cmd + Ctrl + F` |
+| Toggle always on top | `Cmd + Shift + Up` |
 | Quit | `Cmd + Q` |
 | Toggle global window | `Cmd + Opt + Ctrl + K` |
 
@@ -25,10 +25,13 @@ All keybindings use macOS-native modifier keys. `Opt` = Option/Alt, `Ctrl` = Con
 | Switch to tab 1–9 | `Cmd + 1` – `Cmd + 9` |
 | Previous tab | `Cmd + Shift + [` |
 | Next tab | `Cmd + Shift + ]` |
+| Next tab needing you (dot lit) | `Cmd + J` |
 | Open Tab Navigator | `Cmd + Shift + O` |
 | Close tab | `Cmd + Shift + W` |
 | Reopen closed tab | `Cmd + Shift + T` |
-| Rename tab | Double-click tab title |
+| Rename tab | `Cmd + Shift + I` or double-click tab title |
+
+> Turn on **Tab Numbers** in Settings (`Cmd + ,`) to show each tab's number, as in `1:dirname`.
 
 ## Panes
 
@@ -66,7 +69,7 @@ All keybindings use macOS-native modifier keys. `Opt` = Option/Alt, `Ctrl` = Con
 | Clear screen + scrollback | `Cmd + K` |
 | Open Settings panel | `Cmd + ,` (type to filter model lists inside the panel) |
 | Open Command Palette | `Cmd + Shift + P` |
-| Open AI panel | `Cmd + Shift + A` |
+| Open AI settings | `Cmd + Shift + A` |
 | Open AI Chat | `Cmd + L` |
 | Apply Kaku Assistant suggestion | `Cmd + Shift + E` |
 | Restore previous window snapshot | `Cmd + Opt + Shift + T` |
@@ -75,8 +78,6 @@ All keybindings use macOS-native modifier keys. `Opt` = Option/Alt, `Ctrl` = Con
 | Browse remote files (SSH) | `Cmd + Shift + R` |
 | Open Doctor panel | `Ctrl + Shift + L` |
 
-> The Command Palette is the quickest way to find built-in commands when you do not remember a shortcut.
-
 ## Mouse
 
 | Action | Trigger |
@@ -84,6 +85,8 @@ All keybindings use macOS-native modifier keys. `Opt` = Option/Alt, `Ctrl` = Con
 | Copy selection to clipboard | Release left mouse button after selecting |
 | Open link | `Cmd + Click` |
 | Move cursor to clicked column | `Opt + Click` (same row, shell prompt only) |
+
+> The emoji and Nerd Font picker has no default shortcut. Open it from the Command Palette by searching `emoji`, or bind `CharSelect` as in the example below.
 
 ## Custom Keybindings
 
@@ -102,6 +105,25 @@ table.insert(config.keys, {
   key = 'Space',
   mods = 'CMD|SHIFT',
   action = wezterm.action.EmitEvent('kaku-ai-chat'),
+})
+
+-- Example: open the emoji and Nerd Font picker with Cmd+Shift+U:
+table.insert(config.keys, {
+  key = 'u',
+  mods = 'CMD|SHIFT',
+  action = wezterm.action.CharSelect {},
+})
+
+-- Example: copy and paste with Ctrl+Shift+C / Ctrl+Shift+V as on Linux:
+table.insert(config.keys, {
+  key = 'c',
+  mods = 'CTRL|SHIFT',
+  action = wezterm.action.CopyTo('Clipboard'),
+})
+table.insert(config.keys, {
+  key = 'v',
+  mods = 'CTRL|SHIFT',
+  action = wezterm.action.PasteFrom('Clipboard'),
 })
 ```
 

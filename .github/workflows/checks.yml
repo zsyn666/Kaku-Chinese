@@ -4,25 +4,50 @@ on:
   push:
     branches:
       - main
-    paths-ignore:
-      - '**.md'
-      - 'CONTRIBUTORS.svg'
-      - 'assets/screenshots/**'
-      - 'assets/logo.*'
-      - '.github/ISSUE_TEMPLATE/**'
+    # paths, not paths-ignore: a later positive pattern brings a path back.
+    # Each one is a skipped-class file a check reads or the build embeds;
+    # scripts/test_ci_paths.py fails when one is missing.
+    paths:
+      - '**'
+      - '!**.md'
+      - '!CONTRIBUTORS.svg'
+      - '!assets/screenshots/**'
+      - '!assets/logo.*'
+      - '!.github/ISSUE_TEMPLATE/**'
+      - 'docs/incidents.md'
+      - '.github/RELEASE_NOTES.md'
+      - 'assets/logo.png'
+      - 'AGENTS.md'
+      - '**/AGENTS.md'
+      - '.claude/rules/**'
+      - '.claude/references/**'
+      - '.agents/skills/**/SKILL.md'
   pull_request:
-    paths-ignore:
-      - '**.md'
-      - 'CONTRIBUTORS.svg'
-      - 'assets/screenshots/**'
-      - 'assets/logo.*'
-      - '.github/ISSUE_TEMPLATE/**'
+    # paths, not paths-ignore: a later positive pattern brings a path back.
+    # Each one is a skipped-class file a check reads or the build embeds;
+    # scripts/test_ci_paths.py fails when one is missing.
+    paths:
+      - '**'
+      - '!**.md'
+      - '!CONTRIBUTORS.svg'
+      - '!assets/screenshots/**'
+      - '!assets/logo.*'
+      - '!.github/ISSUE_TEMPLATE/**'
+      - 'docs/incidents.md'
+      - '.github/RELEASE_NOTES.md'
+      - 'assets/logo.png'
+      - 'AGENTS.md'
+      - '**/AGENTS.md'
+      - '.claude/rules/**'
+      - '.claude/references/**'
+      - '.agents/skills/**/SKILL.md'
 
 permissions:
   contents: read
 
 concurrency:
-  group: checks-${{ github.workflow }}-${{ github.ref }}
+  # Cancel superseded PR runs; never cancel main pushes so every commit keeps its run.
+  group: checks-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 
 # Fast correctness gates that run on every push. Release-shaped build
@@ -32,7 +57,9 @@ concurrency:
 jobs:
   fmt:
     name: Format
-    runs-on: macos-latest
+    # rustfmt follows mod declarations without evaluating cfg, so Linux
+    # formats the macOS-only modules too and leaves a macOS slot free.
+    runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
@@ -81,6 +108,10 @@ jobs:
   test:
     name: Unit Tests
     runs-on: macos-latest
+    env:
+      # Line tables keep file:line in panics and backtraces while cutting most
+      # of the debuginfo the test binaries would otherwise compile and link.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -96,101 +127,20 @@ jobs:
       - name: Install cargo-nextest
         uses: taiki-e/install-action@f092c064826410a38929a5791d2c0225b94432fe # nextest
 
+      # The second run is not a repeat: the workspace run builds
+      # wezterm-escape-parser with the std feature its dependents turn on, and
+      # alone it builds with none, which is the only no_std build of its
+      # parser and tests anywhere in CI (`make test` runs the same pair).
       - name: Run tests
         run: |
           cargo nextest run --locked -E 'not test(shapecache::test::ligatures_jetbrains)'
           cargo nextest run --locked -p wezterm-escape-parser
 
-      - name: Download vendor dependencies
-        run: bash scripts/download_vendor.sh
-
-      - name: Shell integration smoke tests
-        run: |
-          set -euo pipefail
-          tests=(
-            assets/shell-integration/tests/normalize_kaku_source_line_smoke.sh
-            assets/shell-integration/tests/cleanup_legacy_inline_block_smoke.sh
-            assets/shell-integration/tests/z_jump_provider_smoke.sh
-            assets/shell-integration/tests/yazi_theme_smoke.sh
-            assets/shell-integration/tests/starship_rprompt_smoke.sh
-            assets/shell-integration/tests/setup_zsh_update_only_smoke.sh
-            assets/shell-integration/tests/ssh_snapshot_wrapper_smoke.sh
-            assets/shell-integration/tests/kiro_autosuggest_compat_smoke.sh
-            assets/shell-integration/tests/cmd_backspace_binding_smoke.sh
-            assets/shell-integration/tests/ai_query_mode_smoke.sh
-            assets/shell-integration/tests/fish_ai_query_clear_smoke.sh
-            assets/shell-integration/tests/install_cli_tools_mise_smoke.sh
-            assets/shell-integration/tests/tmux_integration_smoke.sh
-            assets/shell-integration/tests/config_update_highlights_smoke.sh
-            assets/shell-integration/tests/first_run_state_smoke.sh
-          )
-          for test_script in "${tests[@]}"; do
-            echo "::group::Running ${test_script}"
-            if ! bash "$test_script"; then
-              echo "Smoke test failed: ${test_script}" >&2
-              exit 1
-            fi
-            echo "::endgroup::"
-          done
-
-      - name: Shell script lint (shellcheck)
-        run: |
-          set -euo pipefail
-          if ! command -v shellcheck >/dev/null 2>&1; then
-            brew install shellcheck
-          fi
-          # Lint the bundled bash integration scripts. kaku.sh is zsh and
-          # state_common.sh is a sourced fragment, so scope to files with a bash
-          # shebang (shellcheck cannot parse zsh). --severity=error catches the
-          # recurring class such as SC2168 (`local` outside a function, #432/#441)
-          # without failing on style nits.
-          status=0
-          for f in assets/shell-integration/*.sh; do
-            if head -1 "$f" | grep -qE '^#!/(bin/bash|usr/bin/env bash)'; then
-              echo "::group::shellcheck ${f}"
-              shellcheck --severity=error "$f" || status=1
-              echo "::endgroup::"
-            fi
-          done
-          exit "$status"
-
-  check:
-    name: Cargo Check
-    runs-on: macos-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
-        with:
-          toolchain: 1.95.0
-
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
-
-      - name: Guard silent write flush ok
-        run: |
-          if grep -R -nE "write!\(.*\)\.ok\(\)|write_all\(.*\)\.ok\(\)|write_fmt\(.*\)\.ok\(\)|\.flush\(\)\.ok\(\)" --include='*.rs' term kaku kaku-gui mux; then
-            echo "ERROR: write/flush must not silently ignore errors in core crates"
-            exit 1
-          fi
-
-      - name: Guard toolchain pin consistency
-        run: ./scripts/check_toolchain_pins.sh
-
-      - name: Guard production logging discipline
-        run: ./scripts/check_logs.sh
-
-      - name: Guard prompt metadata headers
-        run: ./scripts/check_prompts.sh
-
-      - name: Check key crates
-        run: cargo check --locked -p kaku -p kaku-gui
-
   relay-check:
     name: Relay Build
-    runs-on: macos-latest
+    # The relay ships in a Linux image (crates/kaku-relay/Dockerfile), so it
+    # is checked on Linux too.
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -214,6 +164,8 @@ jobs:
       - name: Test kaku-relay
         run: cargo test --locked --manifest-path crates/kaku-relay/Cargo.toml
 
+  # Clippy with --all-targets type-checks every crate a plain `cargo check`
+  # job would, so the source guards run here instead of in a separate job.
   clippy:
     name: Clippy
     runs-on: macos-latest
@@ -230,27 +182,39 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
 
+      - name: Guard silent write flush ok
+        run: |
+          if grep -R -nE "write!\(.*\)\.ok\(\)|write_all\(.*\)\.ok\(\)|write_fmt\(.*\)\.ok\(\)|\.flush\(\)\.ok\(\)" --include='*.rs' term kaku kaku-gui mux; then
+            echo "ERROR: write/flush must not silently ignore errors in core crates"
+            exit 1
+          fi
+
+      - name: Guard toolchain pin consistency
+        run: ./scripts/check_toolchain_pins.sh
+
+      - name: Guard production logging discipline
+        run: ./scripts/check_logs.sh
+
+      - name: Guard prompt metadata headers
+        run: ./scripts/check_prompts.sh
+
+      - name: Guard guidance budget and source bans
+        run: |
+          python3 scripts/check_guidance_budget.py
+          python3 scripts/check_source_bans.py
+          python3 scripts/check_source_bans.py --self-test
+
       # Only the crates that opt in via `[lints] workspace = true` in their
       # own Cargo.toml are scoped here. Other crates (vendored, wezterm
       # upstream-tracking, etc.) will be added incrementally.
       - name: Run clippy on lint-opt-in crates
         run: |
-          cargo clippy --locked --all-targets \
-            -p kaku -p kaku-gui -p mux -p config \
-            -- -D warnings
+          cargo clippy --locked --all-targets -p kaku -p kaku-gui -p mux -p config -- -D warnings
 
-  release-notes-check:
-    name: Release Notes Check
-    runs-on: macos-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-
-      - name: Check RELEASE_NOTES.md version
-        run: ./scripts/check_release_notes.sh
-
-  config-check:
-    name: Config Version Check
+  # Script-only checks that need no Rust build share one runner, so the
+  # Rust jobs never queue behind them for a macOS slot.
+  scripts:
+    name: Scripts and Release Checks
     runs-on: macos-latest
     steps:
       - name: Checkout
@@ -258,5 +222,123 @@ jobs:
         with:
           fetch-depth: 0 # check_release_config.sh reads previous version tags
 
+      - name: Check RELEASE_NOTES.md version
+        run: ./scripts/check_release_notes.sh
+
       - name: Check bundled config version
         run: ./scripts/check_release_config.sh
+
+      - name: Download vendor dependencies
+        run: bash scripts/download_vendor.sh
+
+      - name: Signing and notarization retry tests
+        run: python3 scripts/test_notarize_retry.py
+
+      - name: Restart process selection tests
+        run: python3 scripts/test_restart_kaku.py
+
+      - name: Update helper tests
+        run: python3 scripts/test_update_helper.py
+
+      - name: CI path filter tests
+        run: python3 scripts/test_ci_paths.py
+
+      - name: Incident ledger and risk tier tests
+        run: |
+          python3 scripts/test_review_gates.py
+          python3 scripts/check_incidents.py
+
+      - name: Shell integration smoke tests
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          set -euo pipefail
+          command -v fish >/dev/null || brew install fish
+          tests=(
+            assets/shell-integration/tests/normalize_kaku_source_line_smoke.sh
+            assets/shell-integration/tests/cleanup_legacy_inline_block_smoke.sh
+            assets/shell-integration/tests/z_jump_provider_smoke.sh
+            assets/shell-integration/tests/yazi_theme_smoke.sh
+            assets/shell-integration/tests/starship_rprompt_smoke.sh
+            assets/shell-integration/tests/prompt_scope_smoke.sh
+            assets/shell-integration/tests/setup_zsh_update_only_smoke.sh
+            assets/shell-integration/tests/ssh_snapshot_wrapper_smoke.sh
+            assets/shell-integration/tests/kiro_autosuggest_compat_smoke.sh
+            assets/shell-integration/tests/cmd_backspace_binding_smoke.sh
+            assets/shell-integration/tests/ai_query_mode_smoke.sh
+            assets/shell-integration/tests/fish_ai_query_clear_smoke.sh
+            assets/shell-integration/tests/install_cli_tools_mise_smoke.sh
+            assets/shell-integration/tests/tmux_integration_smoke.sh
+            assets/shell-integration/tests/config_update_highlights_smoke.sh
+            assets/shell-integration/tests/first_run_state_smoke.sh
+            assets/shell-integration/tests/compinit_cache_smoke.sh
+            assets/shell-integration/tests/touchid_sudo_smoke.sh
+          )
+          for test_script in "${tests[@]}"; do
+            echo "::group::Running ${test_script}"
+            if ! bash "$test_script"; then
+              echo "Smoke test failed: ${test_script}" >&2
+              exit 1
+            fi
+            echo "::endgroup::"
+          done
+
+      - name: Startup measurement harness tests
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          if ! command -v hyperfine >/dev/null 2>&1; then
+            brew install hyperfine
+          fi
+          bash scripts/test_startup.sh
+
+      - name: Shell script lint (shellcheck)
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          set -euo pipefail
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            brew install shellcheck
+          fi
+          # Lint the bundled bash integration scripts. kaku.sh is zsh and
+          # state_common.sh is a sourced fragment, so scope to files with a bash
+          # shebang (shellcheck cannot parse zsh). --severity=error catches the
+          # recurring class such as SC2168 (`local` outside a function, #432/#441)
+          # without failing on style nits.
+          status=0
+          for f in assets/shell-integration/*.sh; do
+            if head -1 "$f" | grep -qE '^#!/(bin/bash|usr/bin/env bash)'; then
+              echo "::group::shellcheck ${f}"
+              shellcheck --severity=error "$f" || status=1
+              echo "::endgroup::"
+            fi
+          done
+          exit "$status"
+
+      - name: Startup script lint
+        run: shellcheck scripts/measure_startup_kaku.sh scripts/bench_startup.sh scripts/check_startup_budget.sh scripts/test_startup.sh
+
+      - name: Cache Playwright and Chromium
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/kaku-browser
+            ~/Library/Caches/ms-playwright
+          key: playwright-${{ runner.os }}-1.48.2
+
+      # The browser tests read only crates/kaku-remote/assets/web, so they run
+      # last in this job instead of after the Rust tests, where a failure no
+      # longer hides the checks above; they stay on macOS for the WebGL and
+      # Metal cases.
+      - name: Browser terminal regressions
+        env:
+          NODE_PATH: ${{ runner.temp }}/kaku-browser/node_modules
+        run: |
+          if [ ! -d "$RUNNER_TEMP/kaku-browser/node_modules/playwright" ]; then
+            npm install --prefix "$RUNNER_TEMP/kaku-browser" --no-save playwright@1.48.2
+          fi
+          "$RUNNER_TEMP/kaku-browser/node_modules/.bin/playwright" install chromium
+          node --test crates/kaku-remote/tests/web.test.cjs

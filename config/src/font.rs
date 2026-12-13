@@ -600,8 +600,6 @@ impl TextStyle {
         // without relying on async font discovery to come back in time.
         #[cfg(target_os = "macos")]
         let emoji_fallback = FontAttributes::new_fallback("Apple Color Emoji");
-        #[cfg(not(target_os = "macos"))]
-        let emoji_fallback = FontAttributes::new_fallback("Noto Color Emoji");
         if !font.iter().any(|f| *f == emoji_fallback) {
             font.push(emoji_fallback);
         }
@@ -673,28 +671,16 @@ impl Default for AllowSquareGlyphOverflow {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, FromDynamic, ToDynamic)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, FromDynamic, ToDynamic, Default)]
 pub enum FontLocatorSelection {
-    /// Use fontconfig APIs to resolve fonts (!macos, posix systems)
+    /// fontconfig is not available on macOS. Kept so configs shared with a
+    /// Linux WezTerm setup still load; it behaves as CoreText.
     FontConfig,
-    /// Use GDI on win32 systems
-    Gdi,
     /// Use CoreText on macOS
+    #[default]
     CoreText,
     /// Use only the font_dirs configuration to locate fonts
     ConfigDirsOnly,
-}
-
-impl Default for FontLocatorSelection {
-    fn default() -> Self {
-        if cfg!(windows) {
-            FontLocatorSelection::Gdi
-        } else if cfg!(target_os = "macos") {
-            FontLocatorSelection::CoreText
-        } else {
-            FontLocatorSelection::FontConfig
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, FromDynamic, ToDynamic, Default)]

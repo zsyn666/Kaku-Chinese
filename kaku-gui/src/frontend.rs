@@ -5,7 +5,7 @@ use crate::{startup_trace, TermWindow};
 use ::window::*;
 use anyhow::{Context, Error};
 use config::keyassignment::{KeyAssignment, SpawnCommand, SpawnTabDomain};
-use config::{ConfigSubscription, NotificationHandling};
+use config::ConfigSubscription;
 use mux::client::ClientId;
 use mux::pane::PaneId;
 use mux::tab::TabId;
@@ -19,15 +19,86 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use wezterm_term::{Alert, ClipboardSelection};
-use wezterm_toast_notification::*;
 
 pub const SET_DEFAULT_TERMINAL_EVENT: &str = "set-default-terminal";
+
+fn workspace_has_ordinary_windows(
+    windows: &[MuxWindowId],
+    is_hotkey: impl Fn(MuxWindowId) -> bool,
+) -> bool {
+    windows.iter().any(|id| !is_hotkey(*id))
+}
+
+fn ordinary_window_for_service(
+    windows: &[MuxWindowId],
+    is_hotkey: impl Fn(MuxWindowId) -> bool,
+) -> Option<MuxWindowId> {
+    windows.iter().copied().filter(|id| !is_hotkey(*id)).max()
+}
+
+fn action_window_id(
+    focused: Option<MuxWindowId>,
+    windows: &[MuxWindowId],
+    is_hotkey: impl Fn(MuxWindowId) -> bool,
+) -> Option<MuxWindowId> {
+    focused
+        .filter(|id| windows.contains(id))
+        .or_else(|| windows.iter().copied().find(|id| !is_hotkey(*id)))
+        .or_else(|| windows.first().copied())
+}
+
+fn ordinary_snapshot_focus(
+    current: Option<MuxWindowId>,
+    remembered: Option<MuxWindowId>,
+    windows: &[MuxWindowId],
+    is_available: impl Fn(MuxWindowId) -> bool,
+) -> Option<MuxWindowId> {
+    current
+        .filter(|id| is_available(*id))
+        .or_else(|| remembered.filter(|id| is_available(*id)))
+        .or_else(|| windows.iter().copied().find(|id| is_available(*id)))
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct HotkeyWindowState {
+    mux_window_id: Option<MuxWindowId>,
+    pending: bool,
+    visible: bool,
+}
+
+#[cfg(target_os = "macos")]
+impl HotkeyWindowState {
+    fn request_spawn(&mut self) -> bool {
+        self.visible = !self.visible;
+        if self.pending {
+            return false;
+        }
+        self.pending = true;
+        true
+    }
+
+    fn creation_failed(&mut self, retain_session: bool) {
+        self.pending = false;
+        self.visible = false;
+        if !retain_session {
+            self.mux_window_id = None;
+        }
+    }
+
+    fn native_window_destroyed(&mut self) {
+        self.visible = false;
+    }
+}
 
 pub struct GuiFrontEnd {
     connection: Rc<Connection>,
     switching_workspaces: RefCell<bool>,
     spawned_mux_window: RefCell<HashSet<MuxWindowId>>,
     known_windows: RefCell<BTreeMap<Window, MuxWindowId>>,
+    last_focused_ordinary_window: RefCell<Option<MuxWindowId>>,
+    #[cfg(target_os = "macos")]
+    hotkey_window: RefCell<HotkeyWindowState>,
     client_id: Arc<ClientId>,
     config_subscription: RefCell<Option<ConfigSubscription>>,
     /// Global count of unread bell events across all windows
@@ -209,6 +280,19 @@ where
     .detach();
 }
 
+fn kaku_config_command(kaku_bin: String, config_file: Option<&Path>) -> Vec<String> {
+    let mut args = vec![kaku_bin];
+    if let Some(path) = config_file {
+        // Settings must edit the file that this GUI loads, even when its new
+        // window starts in a different working directory.
+        let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        args.push("--config-file".to_string());
+        args.push(path.to_string_lossy().into_owned());
+    }
+    args.push("config".to_string());
+    args
+}
+
 pub fn open_kaku_config() {
     let kaku_bin = kaku_cli_program_for_spawn();
     ensure_singleton_window("kaku-config", async move || {
@@ -219,7 +303,10 @@ pub fn open_kaku_config() {
         crate::spawn::spawn_command_internal(
             SpawnCommand {
                 domain: SpawnTabDomain::DomainName("local".to_string()),
-                args: Some(vec![kaku_bin, "config".to_string()]),
+                args: Some(kaku_config_command(
+                    kaku_bin,
+                    config::config_file_override().as_deref(),
+                )),
                 ..Default::default()
             },
             // Keep settings isolated from active coding tabs so ESC inside
@@ -249,6 +336,11 @@ pub fn check_for_updates_from_menu() {
     if crate::update::staged_update_available().is_some() {
         confirm_and_apply_update();
     } else {
+        if config::configuration().restore_previous_session {
+            if let Err(err) = crate::session_restore::save_session_checkpoint() {
+                log::error!("failed to save session snapshot before update: {err:#}");
+            }
+        }
         run_kaku_update_in_tab(/* auto_confirm */ false);
     }
 }
@@ -271,6 +363,14 @@ fn run_kaku_update_in_tab(auto_confirm: bool) {
     run_kaku_subcommand_in_new_tab("update", Some(&UPDATE_RUNNING), auto_confirm);
 }
 
+/// Bring the pane that raised a clicked notification to the front.
+pub fn activate_pane_from_notification(pane_id: usize) {
+    promise::spawn::spawn_into_main_thread(async move {
+        GuiFrontEnd::activate_pane_by_id(pane_id);
+    })
+    .detach();
+}
+
 /// Entry point for toast click and menu "Restart to Update". Routes to the
 /// front GUI window and shows a confirmation overlay before anything
 /// destructive happens, so a stray click can no longer kill running tasks.
@@ -279,7 +379,8 @@ fn run_kaku_update_in_tab(auto_confirm: bool) {
 pub fn confirm_and_apply_update() {
     promise::spawn::spawn_into_main_thread(async move {
         if let Some(fe) = try_front_end() {
-            if let Some(gui) = fe.gui_windows().first() {
+            if let Some(gui) = fe.gui_window_for_action() {
+                gui.window.show();
                 gui.window.notify(TermWindowNotif::Apply(Box::new(|tw| {
                     tw.show_update_confirmation();
                 })));
@@ -296,6 +397,11 @@ pub fn confirm_and_apply_update() {
 /// Uses the staged fast-path when available, else the terminal-tab flow with
 /// auto-confirm (user already approved the restart in the overlay).
 pub(crate) fn apply_update_now() {
+    if config::configuration().restore_previous_session {
+        if let Err(err) = crate::session_restore::save_session_checkpoint() {
+            log::error!("failed to save session snapshot before update: {err:#}");
+        }
+    }
     if crate::update::staged_update_available().is_some() {
         restart_to_update();
     } else {
@@ -324,8 +430,9 @@ pub fn restart_to_update() {
     }
 
     // Reset the guard on any non-success exit so the user can retry. On
-    // success the helper kills us before the function returns, so the guard
-    // value no longer matters.
+    // success the guard stays set until the helper stops this process, or
+    // for UPDATE_HELPER_GRACE when it never does, so a second click cannot
+    // start another helper meanwhile.
     let release_guard = || UPDATE_RUNNING.store(false, Ordering::SeqCst);
 
     fn fallback_with_toast(msg: &str) {
@@ -395,7 +502,20 @@ pub fn restart_to_update() {
         info.tag,
         target_app.display()
     );
+
+    // The helper hands itself to a launchd job and stages the new app before
+    // stopping Kaku, so a failed copy leaves this process running. Let the
+    // user try again rather than ignoring every later click (#591).
+    std::thread::spawn(|| {
+        std::thread::sleep(UPDATE_HELPER_GRACE);
+        log::warn!(
+            "restart_to_update: Kaku still running after the helper started; allowing a retry"
+        );
+        UPDATE_RUNNING.store(false, Ordering::SeqCst);
+    });
 }
+
+const UPDATE_HELPER_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub fn run_kaku_doctor_in_new_tab() {
     run_kaku_subcommand_in_new_tab("doctor", None, false);
@@ -465,8 +585,12 @@ fn run_kaku_subcommand_in_new_tab(
 
         // Find an existing window to add the tab to, so we don't spawn
         // a separate window that lacks the user's proxy environment.
-        let src_window_id =
-            try_front_end().and_then(|fe| fe.gui_windows().first().map(|w| w.mux_window_id));
+        let src_window_id = try_front_end().and_then(|fe| {
+            fe.gui_window_for_action().map(|gui| {
+                gui.window.show();
+                gui.mux_window_id
+            })
+        });
 
         let spawn_cmd = SpawnCommand {
             domain: SpawnTabDomain::DomainName("local".to_string()),
@@ -563,6 +687,9 @@ impl GuiFrontEnd {
             switching_workspaces: RefCell::new(false),
             spawned_mux_window: RefCell::new(HashSet::new()),
             known_windows: RefCell::new(BTreeMap::new()),
+            last_focused_ordinary_window: RefCell::new(None),
+            #[cfg(target_os = "macos")]
+            hotkey_window: RefCell::new(HotkeyWindowState::default()),
             client_id: client_id.clone(),
             config_subscription: RefCell::new(None),
             unread_bell_count: RefCell::new(0),
@@ -636,49 +763,15 @@ impl GuiFrontEnd {
                 MuxNotification::PaneAdded(_) => {
                     crate::session_restore::mark_dirty();
                 }
-                MuxNotification::Alert {
-                    pane_id,
-                    alert:
-                        Alert::ToastNotification {
-                            title,
-                            body,
-                            focus: _,
-                        },
-                } => {
-                    let mux = Mux::get();
-
-                    if let Some((_domain, window_id, tab_id)) = mux.resolve_pane_id(pane_id) {
-                        let config = config::configuration();
-
-                        if let Some((_fdomain, f_window, f_tab, f_pane)) =
-                            mux.resolve_focused_pane(&client_id)
-                        {
-                            let show = match config.notification_handling {
-                                NotificationHandling::NeverShow => false,
-                                NotificationHandling::AlwaysShow => true,
-                                NotificationHandling::SuppressFromFocusedPane => f_pane != pane_id,
-                                NotificationHandling::SuppressFromFocusedTab => f_tab != tab_id,
-                                NotificationHandling::SuppressFromFocusedWindow => {
-                                    f_window != window_id
-                                }
-                            };
-
-                            if show {
-                                let message = if title.is_none() { "" } else { &body };
-                                let title = title.as_ref().unwrap_or(&body);
-                                // FIXME: if notification.focus is true, we should do
-                                // something here to arrange to focus pane_id when the
-                                // notification is clicked
-                                persistent_toast_notification(title, message);
-                            }
-                        }
-                    }
+                MuxNotification::PaneProgramResumeChanged(_) => {
+                    crate::session_restore::mark_dirty();
                 }
                 MuxNotification::Alert {
                     pane_id: _,
-                    alert: Alert::Bell | Alert::Progress(_),
+                    alert: Alert::Bell | Alert::Progress(_) | Alert::ToastNotification { .. },
                 } => {
-                    // Handled via TermWindowNotif; NOP it here.
+                    // Handled via TermWindowNotif; NOP it here. Posting the toast here
+                    // too showed every OSC 9 / OSC 777 notification twice.
                 }
                 MuxNotification::Alert {
                     pane_id: _,
@@ -696,24 +789,6 @@ impl GuiFrontEnd {
                     {
                         // Keep the app process alive on macOS when the last
                         // window closes, so Dock reopen is instant and consistent.
-                    }
-                    #[cfg(not(target_os = "macos"))]
-                    {
-                        if config::configuration().quit_when_all_windows_are_closed {
-                            promise::spawn::spawn_into_main_thread(async move {
-                                if mux::activity::Activity::count() == 0 {
-                                    log::trace!("Mux is now empty, terminate gui");
-                                    if let Some(conn) = Connection::get() {
-                                        conn.terminate_message_loop();
-                                    } else {
-                                        log::warn!(
-                                            "Cannot terminate message loop: GUI connection is not initialized"
-                                        );
-                                    }
-                                }
-                            })
-                            .detach();
-                        }
                     }
                 }
                 MuxNotification::SaveToDownloads { name, data } => {
@@ -822,8 +897,9 @@ impl GuiFrontEnd {
             let mux = Mux::get();
             let workspace = mux.active_workspace();
             let window_id = if prefer_existing_window {
-                let mut windows = mux.iter_windows_in_workspace(&workspace);
-                windows.pop()
+                ordinary_window_for_service(&mux.iter_windows_in_workspace(&workspace), |id| {
+                    front_end().is_hotkey_window(id)
+                })
             } else {
                 None
             };
@@ -980,8 +1056,92 @@ impl GuiFrontEnd {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    fn spawn_hotkey_window() {
+        let fe = front_end();
+        if !fe.hotkey_window.borrow_mut().request_spawn() {
+            return;
+        }
+        let mux = Mux::get();
+        let existing = fe
+            .hotkey_window
+            .borrow()
+            .mux_window_id
+            .filter(|id| mux.get_window(*id).is_some());
+        let reusing_session = existing.is_some();
+        let builder = if reusing_session {
+            None
+        } else {
+            Some(mux.new_empty_window(Some(mux.active_workspace().clone()), None))
+        };
+        let id = existing.unwrap_or_else(|| **builder.as_ref().unwrap());
+        fe.hotkey_window.borrow_mut().mux_window_id = Some(id);
+        // Claim the ID before any await or WindowCreated notification. Workspace
+        // reconciliation must never materialize this as an ordinary window.
+        fe.spawned_mux_window.borrow_mut().insert(id);
+        log::debug!("creating dedicated hotkey terminal mux_window_id={id}");
+        promise::spawn::spawn(async move {
+            let _activity = mux::activity::Activity::new();
+            let result: anyhow::Result<()> = async {
+                if !reusing_session {
+                    let config = fast_config_snapshot();
+                    let size = config.initial_size(
+                        config.dpi.unwrap_or_else(|| ::window::default_dpi()) as u32,
+                        None,
+                    );
+                    let domain =
+                        mux.resolve_spawn_tab_domain(None, &SpawnTabDomain::DefaultDomain)?;
+                    if domain.state() == mux::domain::DomainState::Detached {
+                        domain.attach(Some(id)).await?;
+                    }
+                    domain
+                        .spawn(&mux, size, None, None, config.default_encoding, id)
+                        .await?;
+                }
+                TermWindow::new_window(id).await
+            }
+            .await;
+            if let Err(err) = result {
+                log::error!("Failed to create dedicated hotkey terminal: {err:#}");
+                Window::discard_hotkey_window().await;
+                if let Some(builder) = builder {
+                    builder.cancel();
+                }
+                fe.spawned_mux_window.borrow_mut().remove(&id);
+                fe.hotkey_window
+                    .borrow_mut()
+                    .creation_failed(reusing_session);
+            } else {
+                fe.hotkey_window.borrow_mut().pending = false;
+                drop(builder);
+            }
+        })
+        .detach();
+    }
+
+    pub fn is_hotkey_window(&self, id: MuxWindowId) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.hotkey_window.borrow().mux_window_id == Some(id)
+        }
+    }
+
+    pub fn workspace_has_ordinary_windows(&self, workspace: &str) -> bool {
+        workspace_has_ordinary_windows(&Mux::get().iter_windows_in_workspace(workspace), |id| {
+            self.is_hotkey_window(id)
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn hotkey_window_initial_visibility(&self, id: MuxWindowId) -> Option<bool> {
+        let state = self.hotkey_window.borrow();
+        (state.mux_window_id == Some(id)).then_some(state.visible)
+    }
+
     fn app_event_handler(event: ApplicationEvent) {
         match event {
+            #[cfg(target_os = "macos")]
+            ApplicationEvent::SpawnHotkeyWindow => Self::spawn_hotkey_window(),
             ApplicationEvent::OpenCommandScript(file_name) => {
                 Self::spawn_open_command_script(file_name, false);
             }
@@ -1053,16 +1213,6 @@ impl GuiFrontEnd {
                                 ::window::QuitOrigin::AppScopeQuitApplication,
                             );
                         }
-                        #[cfg(not(target_os = "macos"))]
-                        {
-                            if let Some(conn) = Connection::get() {
-                                conn.terminate_message_loop();
-                            } else {
-                                log::warn!(
-                                    "Cannot terminate message loop for QuitApplication: GUI connection is not initialized"
-                                );
-                            }
-                        }
                     }
                     KeyAssignment::SpawnWindow => {
                         spawn_command(&SpawnCommand::default(), SpawnWhere::NewWindow);
@@ -1088,7 +1238,8 @@ impl GuiFrontEnd {
                         // window so they open in-place instead of being
                         // silently dropped.
                         if let Some(fe) = try_front_end() {
-                            if let Some(gui) = fe.gui_windows().first() {
+                            if let Some(gui) = fe.gui_window_for_action() {
+                                gui.window.show();
                                 gui.window
                                     .notify(TermWindowNotif::Apply(Box::new(move |tw| {
                                         if let Some(pane) = tw.get_active_pane_or_overlay() {
@@ -1135,7 +1286,7 @@ impl GuiFrontEnd {
         let mux = Mux::get();
         let workspace = mux.active_workspace_for_client(&self.client_id);
 
-        if mux.is_workspace_empty(&workspace) {
+        if !self.workspace_has_ordinary_windows(&workspace) {
             // We don't want to silently kill off things that might
             // be running in other workspaces, so let's pick one
             // and activate it
@@ -1144,7 +1295,7 @@ impl GuiFrontEnd {
                 return promise.get_future().unwrap();
             }
             for workspace in mux.iter_workspaces() {
-                if !mux.is_workspace_empty(&workspace) {
+                if self.workspace_has_ordinary_windows(&workspace) {
                     mux.set_active_workspace_for_client(&self.client_id, &workspace);
                     log::debug!("using {} instead, as it is not empty", workspace);
                     break;
@@ -1156,6 +1307,7 @@ impl GuiFrontEnd {
         log::debug!("workspace is {}, fixup windows", workspace);
 
         let mut mux_windows = mux.iter_windows_in_workspace(&workspace);
+        mux_windows.retain(|id| !self.is_hotkey_window(*id));
 
         // First, repurpose existing windows.
         // Note that both iter_windows_in_workspace and self.known_windows have a
@@ -1166,6 +1318,19 @@ impl GuiFrontEnd {
         let mut unused = BTreeMap::new();
 
         for (window, window_id) in known_windows.into_iter() {
+            if self.is_hotkey_window(window_id) {
+                if mux.get_window(window_id).is_some() {
+                    windows.insert(window, window_id);
+                } else {
+                    window.close();
+                    self.spawned_mux_window.borrow_mut().remove(&window_id);
+                    #[cfg(target_os = "macos")]
+                    {
+                        *self.hotkey_window.borrow_mut() = HotkeyWindowState::default();
+                    }
+                }
+                continue;
+            }
             if let Some(idx) = mux_windows.iter().position(|&id| id == window_id) {
                 // it already points to the desired mux window
                 windows.insert(window, window_id);
@@ -1259,7 +1424,17 @@ impl GuiFrontEnd {
     }
 
     pub fn forget_known_window(&self, window: &Window) {
-        self.known_windows.borrow_mut().remove(window);
+        let removed = self.known_windows.borrow_mut().remove(window);
+        if removed.is_some() && *self.last_focused_ordinary_window.borrow() == removed {
+            self.last_focused_ordinary_window.borrow_mut().take();
+        }
+        #[cfg(target_os = "macos")]
+        if removed.is_some_and(|id| self.is_hotkey_window(id)) {
+            self.hotkey_window.borrow_mut().native_window_destroyed();
+            self.spawned_mux_window
+                .borrow_mut()
+                .remove(&removed.unwrap());
+        }
         if !self.is_switching_workspace() {
             self.reconcile_workspace();
         }
@@ -1312,11 +1487,46 @@ impl GuiFrontEnd {
         None
     }
 
+    fn gui_window_for_action(&self) -> Option<GuiWin> {
+        let windows = self.gui_windows();
+        let ids: Vec<_> = windows.iter().map(|gui| gui.mux_window_id).collect();
+        let focused = Mux::get()
+            .resolve_focused_pane(&self.client_id)
+            .map(|(_, window_id, _, _)| window_id);
+        let selected = action_window_id(focused, &ids, |id| self.is_hotkey_window(id))?;
+        windows
+            .into_iter()
+            .find(|gui| gui.mux_window_id == selected)
+    }
+
     pub fn focused_mux_window_id(&self) -> Option<MuxWindowId> {
         let mux = Mux::get();
         mux.resolve_focused_pane(&self.client_id)
             .map(|(_, window_id, _, _)| window_id)
             .or_else(|| self.gui_windows().first().map(|w| w.mux_window_id))
+    }
+
+    pub(crate) fn focused_ordinary_mux_window_id(&self) -> Option<MuxWindowId> {
+        let mux = Mux::get();
+        let windows: Vec<_> = self.gui_windows().iter().map(|w| w.mux_window_id).collect();
+        ordinary_snapshot_focus(
+            self.focused_mux_window_id(),
+            *self.last_focused_ordinary_window.borrow(),
+            &windows,
+            |id| {
+                !self.is_hotkey_window(id)
+                    && mux.get_window(id).is_some()
+                    && self.has_mux_window(id)
+                    && !crate::session_restore::is_window_logically_closed(id)
+            },
+        )
+    }
+
+    pub(crate) fn record_window_focus(&self, id: MuxWindowId) {
+        // Snapshot focus is separate from the mux focus used for panel input.
+        if !self.is_hotkey_window(id) {
+            *self.last_focused_ordinary_window.borrow_mut() = Some(id);
+        }
     }
 }
 
@@ -1374,19 +1584,11 @@ pub fn try_new() -> Result<Rc<GuiFrontEnd>, Error> {
                 if let Some(conn) = Connection::get() {
                     conn.sync_global_hotkey();
                 }
+                // Rebuild on the main thread, outside the config lock, so
+                // launch_menu and key binding edits reach the menubar (#570).
+                crate::commands::CommandDef::recreate_menubar(&config::configuration());
             })
             .detach();
-            // TODO(macos): AppKit does not allow safe async menubar reconstruction
-            // from a config-reload callback; the initial menubar is built synchronously
-            // in try_new(). Re-enable on macOS once a safe main-thread dispatch path
-            // is available.
-            #[cfg(not(target_os = "macos"))]
-            {
-                promise::spawn::spawn_into_main_thread(async {
-                    crate::commands::CommandDef::recreate_menubar(&config::configuration());
-                })
-                .detach();
-            }
             true
         }
     });
@@ -1400,13 +1602,621 @@ pub fn try_new() -> Result<Rc<GuiFrontEnd>, Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::shell_quote_program;
+    use super::{kaku_config_command, shell_quote_program};
+    use std::path::Path;
+
+    #[test]
+    fn action_window_selection_targets_focused_drawer_over_hidden_ordinary() {
+        assert_eq!(
+            super::action_window_id(Some(42), &[7, 42], |id| id == 42),
+            Some(42)
+        );
+        assert_eq!(
+            super::action_window_id(Some(7), &[7, 42], |id| id == 42),
+            Some(7)
+        );
+    }
+
+    #[test]
+    fn action_window_selection_supports_drawer_only_and_no_windows() {
+        assert_eq!(
+            super::action_window_id(Some(42), &[42], |id| id == 42),
+            Some(42)
+        );
+        assert_eq!(
+            super::action_window_id(None, &[42], |id| id == 42),
+            Some(42)
+        );
+        assert_eq!(super::action_window_id(None, &[], |_| false), None);
+    }
+
+    #[test]
+    fn action_window_selection_rejects_stale_focus_and_prefers_ordinary_fallback() {
+        assert_eq!(
+            super::action_window_id(Some(99), &[42, 7], |id| id == 42),
+            Some(7)
+        );
+        assert_eq!(
+            super::action_window_id(None, &[42, 7], |id| id == 42),
+            Some(7)
+        );
+    }
+
+    #[test]
+    fn action_window_routes_reveal_the_target_before_user_operations() {
+        let source = include_str!("frontend.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        for (start, end) in [
+            (
+                "pub fn confirm_and_apply_update()",
+                "pub(crate) fn apply_update_now()",
+            ),
+            ("fn run_kaku_subcommand_in_new_tab(", "impl GuiFrontEnd {"),
+            ("fn app_event_handler(", "pub fn run_forever("),
+        ] {
+            let route = source
+                .split(start)
+                .nth(1)
+                .unwrap()
+                .split(end)
+                .next()
+                .unwrap();
+            assert!(route.contains("fe.gui_window_for_action()"), "{}", start);
+            let show = route.find("gui.window.show();").unwrap();
+            let operation = if start.contains("subcommand") {
+                route.find("crate::spawn::spawn_command_impl(").unwrap()
+            } else {
+                route
+                    .find("gui.window\n")
+                    .or_else(|| route.find("gui.window.notify("))
+                    .unwrap()
+            };
+            assert!(show < operation, "{}", start);
+            assert!(!route.contains("fe.gui_windows().first()"), "{}", start);
+        }
+    }
+
+    #[test]
+    fn composition_service_chooses_highest_ordinary_id() {
+        assert_eq!(
+            super::ordinary_window_for_service(&[3, 7, 42], |id| id == 42),
+            Some(7)
+        );
+        assert_eq!(
+            super::ordinary_window_for_service(&[3, 7], |_| false),
+            Some(7)
+        );
+        assert_eq!(
+            super::ordinary_window_for_service(&[3, 7, 42], |id| id == 7),
+            Some(42)
+        );
+    }
+
+    #[test]
+    fn composition_service_drawer_only_opens_an_ordinary_window() {
+        assert_eq!(
+            super::ordinary_window_for_service(&[42], |id| id == 42),
+            None
+        );
+        assert_eq!(super::ordinary_window_for_service(&[], |_| false), None);
+    }
+
+    #[test]
+    fn composition_snapshot_keeps_ordinary_focus_while_drawer_has_mux_focus() {
+        assert_eq!(
+            super::ordinary_snapshot_focus(Some(42), Some(7), &[3, 7, 42], |id| id != 42),
+            Some(7)
+        );
+        assert_eq!(
+            super::ordinary_snapshot_focus(Some(7), Some(3), &[3, 7], |_| true),
+            Some(7)
+        );
+    }
+
+    #[test]
+    fn composition_snapshot_rejects_closed_or_destroyed_focus_identities() {
+        for available in [vec![3, 42], vec![3, 7, 42]] {
+            assert_eq!(
+                super::ordinary_snapshot_focus(Some(42), Some(7), &available, |id| id == 3),
+                Some(3)
+            );
+        }
+        assert_eq!(
+            super::ordinary_snapshot_focus(Some(42), Some(7), &[42], |_| false),
+            None
+        );
+        assert_eq!(
+            super::ordinary_snapshot_focus(None, None, &[3, 7], |_| true),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn composition_production_paths_use_ordinary_selection_and_native_focus() {
+        let source = include_str!("frontend.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        let service = source
+            .split("fn spawn_open_command_script(")
+            .nth(1)
+            .unwrap()
+            .split("fn activate_tab_for_tty(")
+            .next()
+            .unwrap();
+        assert!(service
+            .contains("ordinary_window_for_service(&mux.iter_windows_in_workspace(&workspace)"));
+        assert!(service.contains("front_end().is_hotkey_window(id)"));
+        let focus = source
+            .split("pub(crate) fn focused_ordinary_mux_window_id(")
+            .nth(1)
+            .unwrap()
+            .split("pub(crate) fn record_window_focus(")
+            .next()
+            .unwrap();
+        assert!(focus.contains("ordinary_snapshot_focus("));
+        assert!(focus.contains("self.last_focused_ordinary_window.borrow()"));
+        assert!(focus.contains("!self.is_hotkey_window(id)"));
+        assert!(focus.contains("mux.get_window(id).is_some()"));
+        assert!(focus.contains("self.has_mux_window(id)"));
+        assert!(focus.contains("!crate::session_restore::is_window_logically_closed(id)"));
+        let record = source
+            .split("pub(crate) fn record_window_focus(")
+            .nth(1)
+            .unwrap();
+        assert!(record.contains("if !self.is_hotkey_window(id)"));
+        assert!(!record.contains("record_focus_for_"));
+        assert!(!record.contains("focus_pane_and_containing_tab"));
+        let term = include_str!("termwindow/mod.rs");
+        let gain = term
+            .split("fn focus_changed(")
+            .nth(1)
+            .unwrap()
+            .split("if !self.config.tab_bar_at_bottom")
+            .next()
+            .unwrap();
+        assert!(gain.contains("if focused {"));
+        assert!(
+            gain.find("forget_logically_closed(self.mux_window_id)")
+                .unwrap()
+                < gain
+                    .find("front_end().record_window_focus(self.mux_window_id)")
+                    .unwrap()
+        );
+    }
+
+    #[test]
+    fn focus_leaves_a_browser_sized_tab_alone() {
+        let term = include_str!("termwindow/mod.rs");
+        let gain = term
+            .split("fn focus_changed(")
+            .nth(1)
+            .unwrap()
+            .split("if !self.config.tab_bar_at_bottom")
+            .next()
+            .unwrap();
+        assert!(gain.contains("if focused {"));
+        assert!(!gain.contains("self.reclaim_active_tab_size()"));
+        let forget = gain
+            .find("forget_logically_closed(self.mux_window_id)")
+            .unwrap();
+        let record = gain
+            .find("record_window_focus(self.mux_window_id)")
+            .unwrap();
+        assert!(forget < record);
+        // Local typing and clicking still take the tab back.
+        let keys = include_str!("termwindow/keyevent.rs");
+        let mouse = include_str!("termwindow/mouseevent.rs");
+        assert!(keys.contains("self.reclaim_active_tab_size();"));
+        // A modifier alone (Cmd+Tab back to Kaku) is not typing.
+        let raw = keys
+            .split("fn raw_key_event_impl(")
+            .nth(1)
+            .unwrap()
+            .split("self.reclaim_active_tab_size();")
+            .next()
+            .unwrap();
+        assert!(raw.contains("!key.key.is_modifier()"));
+        assert!(raw.contains("!key.phys_code.is_some_and(|code| code.is_modifier())"));
+        assert!(mouse.contains("self.reclaim_active_tab_size();"));
+    }
+
+    #[test]
+    fn input_on_the_mac_takes_back_the_tab_it_switches_to() {
+        let term = include_str!("termwindow/mod.rs");
+        for (arm, handler) in [
+            (
+                "WindowEvent::RawKeyEvent(event) => {",
+                "self.raw_key_event_impl(event, window);",
+            ),
+            (
+                "WindowEvent::KeyEvent(event) => {",
+                "self.key_event_impl(event, window);",
+            ),
+            (
+                "WindowEvent::MouseEvent(event) => {",
+                "self.mouse_event_impl(event, window);",
+            ),
+            (
+                "WindowEvent::PerformKeyAssignment(action) => {",
+                "self.perform_key_assignment(&pane, &action)?;",
+            ),
+        ] {
+            let body = term.split(arm).nth(1).unwrap();
+            let body = body.split("Ok(true)").next().unwrap();
+            let before = body.find("let tab_before = self.active_tab_id();").unwrap();
+            let handled = body.find(handler).unwrap();
+            let reclaim = body
+                .find("self.reclaim_tab_switched_to(tab_before);")
+                .unwrap();
+            assert!(before < handled && handled < reclaim, "{}", arm);
+        }
+        // A browser switching tabs arrives here too, and keeps its own size.
+        let activate = term.split("fn activate_tab(&mut self").nth(1).unwrap();
+        let activate = activate
+            .split("fn activate_tab_relative(&mut self")
+            .next()
+            .unwrap();
+        assert!(!activate.contains("reclaim"));
+    }
+
+    #[test]
+    fn drawer_only_workspace_is_empty_for_ordinary_window_navigation() {
+        for windows in [vec![], vec![42]] {
+            assert!(!super::workspace_has_ordinary_windows(&windows, |id| id == 42));
+        }
+        for windows in [vec![7], vec![7, 42], vec![42, 7]] {
+            assert!(super::workspace_has_ordinary_windows(&windows, |id| id == 42));
+        }
+        assert!(super::workspace_has_ordinary_windows(&[42], |_| false));
+    }
+
+    #[test]
+    fn workspace_fallback_and_explicit_switch_ignore_dedicated_hotkey() {
+        let source = include_str!("frontend.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        let reconcile = source
+            .split("pub fn reconcile_workspace(")
+            .nth(1)
+            .unwrap()
+            .split("fn has_mux_window(")
+            .next()
+            .unwrap();
+        assert!(reconcile.contains("!self.workspace_has_ordinary_windows(&workspace)"));
+        assert!(reconcile.contains("if self.workspace_has_ordinary_windows(&workspace)"));
+        let term = include_str!("termwindow/mod.rs");
+        let switch = term
+            .split("SwitchToWorkspace { name, spawn } =>")
+            .nth(1)
+            .unwrap()
+            .split("DetachDomain(domain) =>")
+            .next()
+            .unwrap();
+        assert!(switch.contains("!front_end().workspace_has_ordinary_windows(&name)"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pending_hotkey_requests_toggle_visibility_without_duplicate_spawns() {
+        let mut state = super::HotkeyWindowState::default();
+        assert!(state.request_spawn());
+        assert!(state.visible);
+        assert!(state.pending);
+        state.mux_window_id = Some(42);
+        assert!(!state.request_spawn());
+        assert!(!state.visible);
+        assert_eq!(state.mux_window_id, Some(42));
+        assert!(!state.request_spawn());
+        assert!(state.visible);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn hotkey_recreation_retains_the_live_session_and_failure_allows_retry() {
+        let mut state = super::HotkeyWindowState {
+            mux_window_id: Some(42),
+            pending: false,
+            visible: true,
+        };
+        state.native_window_destroyed();
+        assert_eq!(state.mux_window_id, Some(42));
+        assert!(state.request_spawn());
+        assert!(state.visible);
+        state.creation_failed(true);
+        assert_eq!(state.mux_window_id, Some(42));
+        assert!(!state.pending);
+        assert!(state.request_spawn());
+        state.creation_failed(false);
+        assert_eq!(state.mux_window_id, None);
+        assert!(!state.visible);
+        assert!(state.request_spawn());
+        assert!(state.visible);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn dedicated_hotkey_is_claimed_before_spawn_and_excluded_from_workspace_reuse() {
+        let source = include_str!("frontend.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        let spawn = source
+            .split("fn spawn_hotkey_window()")
+            .nth(1)
+            .unwrap()
+            .split("pub fn is_hotkey_window")
+            .next()
+            .unwrap();
+        assert!(
+            spawn.find("mux_window_id = Some(id)").unwrap() < spawn.find("domain.attach(").unwrap()
+        );
+        assert!(
+            spawn
+                .find("spawned_mux_window.borrow_mut().insert(id)")
+                .unwrap()
+                < spawn.find("TermWindow::new_window(id)").unwrap()
+        );
+        assert!(spawn.contains("builder.cancel()"));
+        let reconcile = source
+            .split("pub fn reconcile_workspace(")
+            .nth(1)
+            .unwrap()
+            .split("fn has_mux_window(")
+            .next()
+            .unwrap();
+        assert!(reconcile.contains("mux_windows.retain(|id| !self.is_hotkey_window(*id))"));
+        assert!(
+            reconcile
+                .find("if self.is_hotkey_window(window_id)")
+                .unwrap()
+                < reconcile.find("unused.insert(window, window_id)").unwrap()
+        );
+        let term = include_str!("termwindow/mod.rs");
+        let show = term
+            .split("window.show() start")
+            .nth(1)
+            .unwrap()
+            .split("window.show() done")
+            .next()
+            .unwrap();
+        assert!(show.contains("hotkey_window_initial_visibility(mux_window_id)"));
+        assert!(show.contains("window.initialize_hotkey_window(visible)?"));
+        assert!(show.contains("else {\n            window.show()"));
+    }
+
+    #[test]
+    fn added_tabs_do_not_resize_other_windows_or_enlarge_the_hotkey_drawer() {
+        let term = include_str!("termwindow/mod.rs");
+        let handler = term
+            .split("MuxNotification::TabAddedToWindow { window_id, tab_id }")
+            .nth(1)
+            .unwrap()
+            .split("MuxNotification::PaneOutput")
+            .next()
+            .unwrap();
+        assert!(
+            handler.find("window_id != self.mux_window_id").unwrap()
+                < handler.find("mux.get_tab(tab_id)").unwrap()
+        );
+        assert!(
+            handler
+                .find("is_hotkey_window(self.mux_window_id)")
+                .unwrap()
+                < handler.find("size.rows.max(tab_size.rows)").unwrap()
+        );
+        assert!(handler.contains("tab.resize(self.terminal_size)"));
+        // Ordinary windows retain the existing remote-tab enlargement policy.
+        assert!(handler.contains("self.set_window_size(size, window)?"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn hotkey_creation_failure_closes_the_panel_before_releasing_pending() {
+        let source = include_str!("frontend.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        let spawn = source
+            .split("fn spawn_hotkey_window()")
+            .nth(1)
+            .unwrap()
+            .split("pub fn is_hotkey_window")
+            .next()
+            .unwrap();
+        assert!(
+            spawn.find("Window::discard_hotkey_window().await").unwrap()
+                < spawn.find("creation_failed(").unwrap()
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn hotkey_native_teardown_preserves_the_session_identity_for_recreation() {
+        let source = include_str!("frontend.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        let forget = source
+            .split("pub fn forget_known_window(")
+            .nth(1)
+            .unwrap()
+            .split("fn update_unread_bell_badge(")
+            .next()
+            .unwrap();
+        assert!(forget.contains("native_window_destroyed()"));
+        assert!(!forget.contains("HotkeyWindowState::default()"));
+        let spawn = source
+            .split("fn spawn_hotkey_window()")
+            .nth(1)
+            .unwrap()
+            .split("pub fn is_hotkey_window")
+            .next()
+            .unwrap();
+        assert!(spawn.contains("if !reusing_session"));
+    }
+
+    #[test]
+    fn initial_menubar_is_built_synchronously_without_appkit_windows_menu() {
+        // Production source only, so the assertions cannot match themselves.
+        let frontend = include_str!("frontend.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("frontend production source");
+        let try_new = frontend
+            .split("pub fn try_new() -> anyhow::Result<Rc<GuiFrontEnd>> {")
+            .nth(1)
+            .and_then(|body| body.split("        Ok(front_end)\n").next())
+            .expect("try_new body");
+        // Function-body indentation: a call moved into a spawned closure or a
+        // deferred block would be indented deeper and lose early key events.
+        assert!(
+            try_new.contains(
+                "\n        crate::commands::CommandDef::recreate_menubar(&config::configuration());\n"
+            ),
+            "the initial menubar must be built synchronously in try_new"
+        );
+
+        // AppKit must never own the Windows menu (dangling
+        // NSWindowRepresentingMenuItem, PAC faults on macOS 26).
+        for (name, source) in [
+            ("commands.rs", include_str!("commands.rs")),
+            ("menu.rs", include_str!("../../window/src/os/macos/menu.rs")),
+        ] {
+            assert!(
+                !source.contains("setWindowsMenu_(") && !source.contains(", setWindowsMenu:"),
+                "{} must not hand the Windows menu to AppKit",
+                name
+            );
+        }
+    }
+
+    #[test]
+    fn config_reload_rebuilds_menubar_on_macos_in_place() {
+        // Production source only, so the assertions cannot match themselves.
+        let frontend = include_str!("frontend.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("frontend production source");
+        let reload = frontend
+            .split("config::subscribe_to_config_reload({")
+            .nth(1)
+            .and_then(|body| body.split("\n            true\n").next())
+            .expect("config reload callback");
+        let spawned = reload
+            .split("promise::spawn::spawn_into_main_thread(async {")
+            .nth(1)
+            .and_then(|body| body.split("            })\n            .detach();").next())
+            .expect("main-thread task in the reload callback");
+        // The rebuild runs inside the main-thread task (not in the callback,
+        // which may hold the config lock) and on macOS too (#570).
+        assert!(
+            spawned.contains(
+                "\n                crate::commands::CommandDef::recreate_menubar(&config::configuration());\n"
+            ),
+            "config reload must rebuild the menubar from the main-thread task"
+        );
+        assert!(
+            !reload.contains("#[cfg(not(target_os = \"macos\"))]"),
+            "config reload must not skip the menubar rebuild on macOS"
+        );
+
+        // A rebuild must reproduce the first build without dropping what
+        // AppKit injected at launch (AutoFill, Start Dictation, Emoji &
+        // Symbols in Edit): remove only the items Kaku tagged, keep the
+        // existing menus, re-add the fixed Kaku menu items every time and
+        // insert ahead of the injected items rather than append after them.
+        let commands = include_str!("commands.rs");
+        let rebuild = commands
+            .split("pub fn recreate_menubar(config: &ConfigHandle) {")
+            .nth(1)
+            .and_then(|body| body.split("\n    }\n}\n").next())
+            .expect("macOS recreate_menubar body");
+        assert!(
+            rebuild.contains(
+                "if item.get_tag() == KAKU_MENU_ITEM_TAG {\n                                menu.remove_item(&item);\n"
+            ),
+            "a rebuild must remove only the menu items Kaku added"
+        );
+        assert!(
+            !rebuild.contains(".remove_all_items();"),
+            "emptying the main menu loses the Edit items AppKit adds only at launch"
+        );
+        assert!(
+            rebuild.contains(
+                "\n                if next_index == 0 {\n                    let menu = &submenu;\n"
+            ) && rebuild.contains("insert_owned(menu, &about_item, &mut next_index);"),
+            "the fixed Kaku menu items must be re-added on every build, not only when the menu is new"
+        );
+        assert!(
+            rebuild.contains("insert_owned(&submenu, &item, &mut next_index);"),
+            "command items must be inserted in rank order ahead of AppKit items"
+        );
+    }
+
+    #[test]
+    fn settings_command_preserves_custom_config_path() {
+        assert_eq!(
+            kaku_config_command("kaku".into(), Some(Path::new("/tmp/custom config.lua"))),
+            vec!["kaku", "--config-file", "/tmp/custom config.lua", "config"]
+        );
+    }
+
+    #[test]
+    fn settings_command_keeps_default_config_resolution() {
+        assert_eq!(
+            kaku_config_command("kaku".into(), None),
+            vec!["kaku", "config"]
+        );
+    }
+
+    #[test]
+    fn settings_command_resolves_relative_config_before_spawn() {
+        let relative = Path::new("Cargo.toml");
+        let args = kaku_config_command("kaku".into(), Some(relative));
+        let expected = std::fs::canonicalize(relative).expect("existing fixture");
+        assert_eq!(Path::new(&args[2]), expected);
+        assert!(Path::new(&args[2]).is_absolute());
+    }
 
     #[test]
     fn shell_program_with_spaces_round_trips_as_one_token() {
         let program = "/Applications/Kaku Nightly.app/Contents/MacOS/kaku";
         let quoted = shell_quote_program(program);
         assert_eq!(shlex::split(&quoted), Some(vec![program.to_string()]));
+    }
+
+    #[test]
+    fn osc_notifications_post_one_system_notification() {
+        // TermWindow owns OSC 9 / OSC 777 toasts. The frontend subscriber used
+        // to post its own copy, so every notification showed up twice.
+        let frontend = include_str!("frontend.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("frontend production source");
+        assert!(frontend.contains(
+            "alert: Alert::Bell | Alert::Progress(_) | Alert::ToastNotification { .. },"
+        ));
+        assert!(!frontend.contains("persistent_toast_notification(title, message);"));
+    }
+
+    #[test]
+    fn kaku_menu_links_to_notification_settings() {
+        // macOS never re-prompts after a denial, so the menu is the way back.
+        let commands = include_str!("commands.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("commands production source");
+        let item = commands
+            .split("\"Notification Settings...\",")
+            .nth(1)
+            .expect("Notification Settings menu item");
+        assert!(item.contains(
+            "KeyAssignment::OpenUri(\n                                wezterm_toast_notification::NOTIFICATION_SETTINGS_URL.to_string(),"
+        ));
     }
 
     /// User-facing update events must not call `restart_to_update` directly.
@@ -1466,6 +2276,88 @@ mod tests {
         assert!(
             frontend.contains("if subcommand == \"update\" && auto_confirm"),
             "AUTO_CONFIRM must require auto_confirm flag, not every update tab"
+        );
+    }
+
+    #[test]
+    fn confirmed_update_saves_the_session_before_replacing_the_app() {
+        let source = include_str!("frontend.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        let apply = source
+            .split("pub(crate) fn apply_update_now()")
+            .nth(1)
+            .unwrap()
+            .split("pub fn restart_to_update()")
+            .next()
+            .unwrap();
+        let save = apply
+            .find("crate::session_restore::save_session_checkpoint()")
+            .expect("applying a confirmed update must save the session first");
+        let gate = apply
+            .find("restore_previous_session")
+            .expect("the save must follow the restore_previous_session setting");
+        assert!(
+            gate < save,
+            "the save must sit behind the restore_previous_session setting"
+        );
+        let restart = apply.find("restart_to_update()").unwrap();
+        let tab = apply.find("run_kaku_update_in_tab(").unwrap();
+        assert!(
+            save < restart,
+            "the session must be saved before the app is replaced"
+        );
+        assert!(
+            save < tab,
+            "the session must be saved before the update tab starts"
+        );
+    }
+
+    fn check_for_updates_from_menu_body() -> &'static str {
+        include_str!("frontend.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap()
+            .split("pub fn check_for_updates_from_menu()")
+            .nth(1)
+            .unwrap()
+            .split("\n}\n")
+            .next()
+            .unwrap()
+    }
+
+    #[test]
+    fn menu_update_check_saves_the_session_before_the_update_tab() {
+        let body = check_for_updates_from_menu_body();
+        let gate = body
+            .find("restore_previous_session")
+            .expect("the save must follow the restore_previous_session setting");
+        let save = body
+            .find("crate::session_restore::save_session_checkpoint()")
+            .expect("checking for updates must save the session before the update tab");
+        let tab = body
+            .find("run_kaku_update_in_tab(")
+            .expect("checking for updates opens the update tab");
+        assert!(
+            gate < save,
+            "the save must sit behind the restore_previous_session setting"
+        );
+        assert!(
+            save < tab,
+            "the session must be saved before the update tab starts"
+        );
+    }
+
+    #[test]
+    fn menu_update_check_with_staged_update_asks_before_saving() {
+        let body = check_for_updates_from_menu_body();
+        let confirm = body
+            .find("confirm_and_apply_update()")
+            .expect("a staged update must go through the confirmation overlay");
+        assert!(
+            !body[..confirm].contains("crate::session_restore::save_session_checkpoint()"),
+            "the staged path saves only after the user confirms"
         );
     }
 }

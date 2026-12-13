@@ -732,6 +732,54 @@ impl SessionHandler {
                 .detach();
             }
 
+            Pdu::GetLastCommandOutput(GetLastCommandOutput { pane_id }) => {
+                spawn_into_main_thread(async move {
+                    catch(
+                        move || {
+                            let mux = Mux::get();
+                            let pane = mux
+                                .get_pane(pane_id)
+                                .ok_or_else(|| anyhow!("no such pane {}", pane_id))?;
+                            let mut lines_and_indices = vec![];
+                            let has_semantic_zones =
+                                match pane.get_last_command_output_zone()? {
+                                    None => false,
+                                    Some(None) => true,
+                                    Some(Some(zone)) => {
+                                        let (first_row, lines) =
+                                            pane.get_lines(zone.start_y..zone.end_y + 1);
+                                        for (idx, mut line) in lines.into_iter().enumerate() {
+                                            let stable_row = first_row + idx as StableRowIndex;
+                                            // The zone can end mid-row, with a
+                                            // prompt drawn right after output
+                                            // that had no final newline.
+                                            if stable_row == zone.end_y && zone.end_x + 1 < line.len()
+                                            {
+                                                let seqno = line.current_seqno();
+                                                line.resize(zone.end_x + 1, seqno);
+                                            }
+                                            line.compress_for_scrollback();
+                                            lines_and_indices.push((stable_row, line));
+                                        }
+                                        true
+                                    }
+                                };
+                            let exit_status = pane.get_last_command_status();
+                            Ok(Pdu::GetLastCommandOutputResponse(
+                                GetLastCommandOutputResponse {
+                                    pane_id,
+                                    has_semantic_zones,
+                                    lines: lines_and_indices.into(),
+                                    exit_status,
+                                },
+                            ))
+                        },
+                        send_response,
+                    )
+                })
+                .detach();
+            }
+
             Pdu::GetPaneRenderableDimensions(GetPaneRenderableDimensions { pane_id }) => {
                 spawn_into_main_thread(async move {
                     catch(
@@ -858,8 +906,7 @@ impl SessionHandler {
                             codec_vers: CODEC_VERSION,
                             version_string: config::wezterm_version().to_owned(),
                             executable_path,
-                            config_file_path: std::env::var_os("WEZTERM_CONFIG_FILE")
-                                .map(Into::into),
+                            config_file_path: std::env::var_os("KAKU_CONFIG_FILE").map(Into::into),
                         })))
                     }
                 }
@@ -925,7 +972,12 @@ impl SessionHandler {
 
                             match pane.get_config() {
                                 Some(config) => match config.downcast_ref::<TermConfig>() {
-                                    Some(tc) => tc.set_client_palette(palette),
+                                    Some(tc) => {
+                                        tc.set_client_palette(palette);
+                                        // Not set_config: that would drop the
+                                        // colors the program set (OSC 4/10/11).
+                                        pane.config_palette_changed();
+                                    }
                                     None => {
                                         log::error!(
                                             "pane {pane_id} doesn't \
@@ -1009,6 +1061,7 @@ impl SessionHandler {
             | Pdu::MovePaneToNewTabResponse { .. }
             | Pdu::TabAddedToWindow { .. }
             | Pdu::GetPaneRenderableDimensionsResponse { .. }
+            | Pdu::GetLastCommandOutputResponse { .. }
             | Pdu::ErrorResponse { .. } => {
                 send_response(Err(anyhow!("expected a request, got {:?}", decoded.pdu)))
             }

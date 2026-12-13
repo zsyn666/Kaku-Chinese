@@ -580,6 +580,11 @@ pub enum PolyCommand {
         control: BlockPoint,
         to: BlockPoint,
     },
+    CubicTo {
+        control1: BlockPoint,
+        control2: BlockPoint,
+        to: BlockPoint,
+    },
     Oval {
         center: BlockPoint,
         radiuses: BlockPoint,
@@ -608,6 +613,18 @@ impl PolyCommand {
             } => pb.quad_to(
                 x1.to_pixel(width, underline_height, width.min(height)),
                 y1.to_pixel(height, underline_height, width.min(height)),
+                x.to_pixel(width, underline_height, width.min(height)),
+                y.to_pixel(height, underline_height, width.min(height)),
+            ),
+            Self::CubicTo {
+                control1: (x1, y1),
+                control2: (x2, y2),
+                to: (x, y),
+            } => pb.cubic_to(
+                x1.to_pixel(width, underline_height, width.min(height)),
+                y1.to_pixel(height, underline_height, width.min(height)),
+                x2.to_pixel(width, underline_height, width.min(height)),
+                y2.to_pixel(height, underline_height, width.min(height)),
                 x.to_pixel(width, underline_height, width.min(height)),
                 y.to_pixel(height, underline_height, width.min(height)),
             ),
@@ -644,6 +661,8 @@ impl PolyCommand {
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum PolyStyle {
     Fill,
+    /// Fill where overlapping subpaths cut holes, as SVG `fill-rule="evenodd"`.
+    FillEvenOdd,
     OutlineAlpha,
     OutlineThin,
     // A line with the thickness as underlines
@@ -657,6 +676,9 @@ impl PolyStyle {
         match self {
             PolyStyle::Fill => {
                 pixmap.fill_path(path, paint, FillRule::Winding, Transform::identity(), None);
+            }
+            PolyStyle::FillEvenOdd => {
+                pixmap.fill_path(path, paint, FillRule::EvenOdd, Transform::identity(), None);
             }
 
             PolyStyle::OutlineThin
@@ -4790,7 +4812,7 @@ impl BlockKey {
                     PolyCommand::LineTo(BlockCoord::Frac(25, 30), BlockCoord::Frac(1, 2)),
                 ],
                 intensity: BlockAlpha::Full,
-                style: PolyStyle::OutlineHeavy,
+                style: PolyStyle::Outline,
             }]),
             // [] Branch drawing fade out to left
             0xF5D3 => Self::Poly(&[Poly {
@@ -4807,7 +4829,7 @@ impl BlockKey {
                     PolyCommand::LineTo(BlockCoord::Frac(30 - 25, 30), BlockCoord::Frac(1, 2)),
                 ],
                 intensity: BlockAlpha::Full,
-                style: PolyStyle::OutlineHeavy,
+                style: PolyStyle::Outline,
             }]),
             // [] Branch drawing fade out to lower
             0xF5D4 => Self::Poly(&[Poly {
@@ -4824,7 +4846,7 @@ impl BlockKey {
                     PolyCommand::LineTo(BlockCoord::Frac(1, 2), BlockCoord::Frac(25, 30)),
                 ],
                 intensity: BlockAlpha::Full,
-                style: PolyStyle::OutlineHeavy,
+                style: PolyStyle::Outline,
             }]),
             // [] Branch drawing fade out to upper
             0xF5D5 => Self::Poly(&[Poly {
@@ -4841,7 +4863,7 @@ impl BlockKey {
                     PolyCommand::LineTo(BlockCoord::Frac(1, 2), BlockCoord::Frac(30 - 25, 30)),
                 ],
                 intensity: BlockAlpha::Full,
-                style: PolyStyle::OutlineHeavy,
+                style: PolyStyle::Outline,
             }]),
             // [] Branch drawing arc down and right
             0xF5D6 => Self::Branches(Branch::RIGHT_TO_DOWN),
@@ -5630,7 +5652,7 @@ impl GlyphCache {
                             PolyCommand::MoveTo(BlockCoord::Frac(1, 2), BlockCoord::Zero),
                             PolyCommand::LineTo(BlockCoord::Frac(1, 2), BlockCoord::One),
                         ],
-                        PolyStyle::OutlineHeavy,
+                        PolyStyle::Outline,
                         BlendMode::default(),
                     );
                 }
@@ -5640,7 +5662,7 @@ impl GlyphCache {
                             PolyCommand::MoveTo(BlockCoord::Zero, BlockCoord::Frac(1, 2)),
                             PolyCommand::LineTo(BlockCoord::One, BlockCoord::Frac(1, 2)),
                         ],
-                        PolyStyle::OutlineHeavy,
+                        PolyStyle::Outline,
                         BlendMode::default(),
                     );
                 }
@@ -5655,7 +5677,7 @@ impl GlyphCache {
                             },
                             PolyCommand::LineTo(BlockCoord::One, BlockCoord::Frac(1, 2)),
                         ],
-                        PolyStyle::OutlineHeavy,
+                        PolyStyle::Outline,
                         BlendMode::default(),
                     );
                 }
@@ -5670,7 +5692,7 @@ impl GlyphCache {
                             },
                             PolyCommand::LineTo(BlockCoord::Zero, BlockCoord::Frac(1, 2)),
                         ],
-                        PolyStyle::OutlineHeavy,
+                        PolyStyle::Outline,
                         BlendMode::default(),
                     );
                 }
@@ -5685,7 +5707,7 @@ impl GlyphCache {
                             },
                             PolyCommand::LineTo(BlockCoord::One, BlockCoord::Frac(1, 2)),
                         ],
-                        PolyStyle::OutlineHeavy,
+                        PolyStyle::Outline,
                         BlendMode::default(),
                     );
                 }
@@ -5700,7 +5722,7 @@ impl GlyphCache {
                             },
                             PolyCommand::LineTo(BlockCoord::Zero, BlockCoord::Frac(1, 2)),
                         ],
-                        PolyStyle::OutlineHeavy,
+                        PolyStyle::Outline,
                         BlendMode::default(),
                     );
                 }
@@ -5710,7 +5732,7 @@ impl GlyphCache {
                             PolyCommand::MoveTo(BlockCoord::Zero, BlockCoord::Frac(1, 2)),
                             PolyCommand::LineTo(BlockCoord::Frac(1, 2), BlockCoord::Frac(1, 2)),
                         ],
-                        PolyStyle::OutlineHeavy,
+                        PolyStyle::Outline,
                         BlendMode::default(),
                     );
                 }
@@ -5720,7 +5742,7 @@ impl GlyphCache {
                             PolyCommand::MoveTo(BlockCoord::One, BlockCoord::Frac(1, 2)),
                             PolyCommand::LineTo(BlockCoord::Frac(1, 2), BlockCoord::Frac(1, 2)),
                         ],
-                        PolyStyle::OutlineHeavy,
+                        PolyStyle::Outline,
                         BlendMode::default(),
                     );
                 }
@@ -5730,7 +5752,7 @@ impl GlyphCache {
                             PolyCommand::MoveTo(BlockCoord::Frac(1, 2), BlockCoord::Zero),
                             PolyCommand::LineTo(BlockCoord::Frac(1, 2), BlockCoord::Frac(1, 2)),
                         ],
-                        PolyStyle::OutlineHeavy,
+                        PolyStyle::Outline,
                         BlendMode::default(),
                     );
                 }
@@ -5740,7 +5762,7 @@ impl GlyphCache {
                             PolyCommand::MoveTo(BlockCoord::Frac(1, 2), BlockCoord::One),
                             PolyCommand::LineTo(BlockCoord::Frac(1, 2), BlockCoord::Frac(1, 2)),
                         ],
-                        PolyStyle::OutlineHeavy,
+                        PolyStyle::Outline,
                         BlendMode::default(),
                     );
                 }

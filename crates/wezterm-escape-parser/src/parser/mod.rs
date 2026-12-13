@@ -46,11 +46,21 @@ impl GetTcapBuilder {
     }
 }
 
+/// Upper bound on the payload buffered for DECRQSS and XTGETTCAP requests.
+/// Both are a few dozen bytes in practice; past this the request is dropped
+/// so a program cannot grow the parser's memory by never terminating one.
+const MAX_BUFFERED_DCS_LEN: usize = 64 * 1024;
+
 #[derive(Default)]
 struct ParseState {
     sixel: Option<SixelBuilder>,
     dcs: Option<ShortDeviceControl>,
     get_tcap: Option<GetTcapBuilder>,
+    /// Bytes buffered for the current `dcs` or `get_tcap` request.
+    buffered_dcs_len: usize,
+    /// Set once a buffered DCS payload ran past `MAX_BUFFERED_DCS_LEN`, so
+    /// a payload of exactly the cap is still answered.
+    buffered_dcs_overflow: bool,
     #[cfg(feature = "tmux_cc")]
     tmux_state: Option<RefCell<crate::tmux_cc::Parser>>,
 }
@@ -240,6 +250,8 @@ impl<'a, F: FnMut(Action)> VTActor for Performer<'a, F> {
         self.state.sixel.take();
         self.state.get_tcap.take();
         self.state.dcs.take();
+        self.state.buffered_dcs_len = 0;
+        self.state.buffered_dcs_overflow = false;
         if byte == b'q' && intermediates.is_empty() && !ignored_extra_intermediates {
             self.state.sixel.replace(SixelBuilder::new(params));
         } else if byte == b'q' && intermediates == [b'+'] {
@@ -270,6 +282,15 @@ impl<'a, F: FnMut(Action)> VTActor for Performer<'a, F> {
     }
 
     fn dcs_put(&mut self, data: u8) {
+        if self.state.dcs.is_some() || self.state.get_tcap.is_some() {
+            if self.state.buffered_dcs_len >= MAX_BUFFERED_DCS_LEN {
+                // Keep swallowing bytes until the terminator; dcs_unhook
+                // then drops the request instead of answering it.
+                self.state.buffered_dcs_overflow = true;
+                return;
+            }
+            self.state.buffered_dcs_len += 1;
+        }
         if let Some(dcs) = self.state.dcs.as_mut() {
             dcs.data.push(data);
         } else if let Some(sixel) = self.state.sixel.as_mut() {
@@ -300,11 +321,26 @@ impl<'a, F: FnMut(Action)> VTActor for Performer<'a, F> {
     }
 
     fn dcs_unhook(&mut self) {
+        let buffered_overflow = self.state.buffered_dcs_overflow;
+        self.state.buffered_dcs_len = 0;
+        self.state.buffered_dcs_overflow = false;
+        if buffered_overflow && (self.state.dcs.is_some() || self.state.get_tcap.is_some()) {
+            log::error!(
+                "Ignoring DCS request because its payload exceeds {} bytes",
+                MAX_BUFFERED_DCS_LEN
+            );
+            self.state.dcs.take();
+            self.state.get_tcap.take();
+            return;
+        }
         if let Some(dcs) = self.state.dcs.take() {
             (self.callback)(Action::DeviceControl(
                 DeviceControlMode::ShortDeviceControl(Box::new(dcs)),
             ));
         } else if let Some(mut sixel) = self.state.sixel.take() {
+            if sixel.overflowed() {
+                return;
+            }
             sixel.finish();
             (self.callback)(Action::Sixel(Box::new(sixel.sixel)));
         } else if let Some(tcap) = self.state.get_tcap.take() {
@@ -364,6 +400,39 @@ mod test {
             write!(res, "{}", s).unwrap();
         }
         String::from_utf8(res).unwrap()
+    }
+
+    #[test]
+    fn color_scheme_requests_round_trip() {
+        for (input, expected) in [
+            (
+                "\x1b[?996n",
+                CSI::Device(Box::new(Device::RequestColorScheme)),
+            ),
+            (
+                "\x1b[?2031h",
+                CSI::Mode(Mode::SetDecPrivateMode(DecPrivateMode::Code(
+                    DecPrivateModeCode::ColorSchemeReporting,
+                ))),
+            ),
+            (
+                "\x1b[?2031l",
+                CSI::Mode(Mode::ResetDecPrivateMode(DecPrivateMode::Code(
+                    DecPrivateModeCode::ColorSchemeReporting,
+                ))),
+            ),
+            (
+                "\x1b[?2031$p",
+                CSI::Mode(Mode::QueryDecPrivateMode(DecPrivateMode::Code(
+                    DecPrivateModeCode::ColorSchemeReporting,
+                ))),
+            ),
+            ("\x1b[5n", CSI::Device(Box::new(Device::StatusReport))),
+        ] {
+            let actions = Parser::new().parse_as_vec(input.as_bytes());
+            assert_eq!(actions, vec![Action::CSI(expected)]);
+            assert_eq!(encode(&actions), input);
+        }
     }
 
     // <https://github.com/markbt/streampager/issues/57>
@@ -669,6 +738,23 @@ mod test {
             actions
         );
         assert_eq!(encode(&actions), "\x1b]532534523;hello\x1b\\");
+    }
+
+    #[test]
+    fn hyperlink_uri_with_semicolons() {
+        let mut p = Parser::new();
+        let actions = p.parse_as_vec(b"\x1b]8;id=x;https://example.com/a;b?c=d;e\x07");
+        let link = crate::hyperlink::Hyperlink::new_with_id("https://example.com/a;b?c=d;e", "x");
+        assert_eq!(
+            vec![Action::OperatingSystemCommand(Box::new(
+                OperatingSystemCommand::SetHyperlink(Some(link)),
+            ))],
+            actions
+        );
+        assert_eq!(
+            encode(&actions),
+            "\x1b]8;id=x;https://example.com/a;b?c=d;e\x1b\\"
+        );
     }
 
     #[test]
@@ -1282,5 +1368,58 @@ mod test {
 ]
 "
         );
+    }
+
+    #[test]
+    fn oversized_decrqss_and_xtgettcap_are_dropped() {
+        for intro in [&b"\x1bP$q"[..], &b"\x1bP+q"[..]] {
+            let mut p = Parser::new();
+            let mut answered = 0;
+            let mut count = |a: Action| {
+                if matches!(
+                    a,
+                    Action::XtGetTcap(_)
+                        | Action::DeviceControl(DeviceControlMode::ShortDeviceControl(_))
+                ) {
+                    answered += 1;
+                }
+            };
+            p.parse(intro, &mut count);
+            p.parse(&vec![b'6'; MAX_BUFFERED_DCS_LEN + 16], &mut count);
+            {
+                let state = p.state.borrow();
+                let held = state.dcs.as_ref().map_or(0, |d| d.data.len())
+                    + state.get_tcap.as_ref().map_or(0, |t| t.current.len());
+                assert!(held <= MAX_BUFFERED_DCS_LEN, "buffered {held} bytes");
+            }
+            p.parse(b"\x1b\\", &mut count);
+            assert_eq!(answered, 0, "oversized request must be ignored");
+
+            let mut next = intro.to_vec();
+            next.extend_from_slice(b"544e\x1b\\");
+            let actions = p.parse_as_vec(&next);
+            assert_eq!(actions.len(), 2, "{actions:?}");
+        }
+    }
+
+    #[test]
+    fn a_request_of_exactly_the_cap_is_still_answered() {
+        for intro in [&b"\x1bP$q"[..], &b"\x1bP+q"[..]] {
+            let mut p = Parser::new();
+            let mut answered = 0;
+            let mut count = |a: Action| {
+                if matches!(
+                    a,
+                    Action::XtGetTcap(_)
+                        | Action::DeviceControl(DeviceControlMode::ShortDeviceControl(_))
+                ) {
+                    answered += 1;
+                }
+            };
+            p.parse(intro, &mut count);
+            p.parse(&vec![b'6'; MAX_BUFFERED_DCS_LEN], &mut count);
+            p.parse(b"\x1b\\", &mut count);
+            assert_eq!(answered, 1, "a payload at the cap must not be dropped");
+        }
     }
 }

@@ -109,24 +109,33 @@ detect_signing_identity() {
 	return 1
 }
 
+# Apple's timestamp service fails in two wordings: "timestamp service is not
+# available" and "A timestamp was expected but was not found." Both mean the
+# TSA round trip failed, not that the certificate is wrong, so both retry.
+CODESIGN_TIMESTAMP_ERROR_PATTERN="timestamp service is not available|A timestamp was expected but was not found"
+
 codesign_with_retry() {
-	local max_attempts=3
+	local max_attempts=2
 	local delay_seconds=15
 	local attempt=1
 	local output rc
 
 	while (( attempt <= max_attempts )); do
-		if output=$(codesign "$@" 2>&1); then
+		# Capture the status on the command itself. Reading $? after a failed
+		# `if` yields 0, which made this helper return success after a failed
+		# signing and let the build package an unsigned app.
+		rc=0
+		output=$(codesign "$@" 2>&1) || rc=$?
+		if (( rc == 0 )); then
 			if [[ -n "$output" ]]; then
 				printf '%s\n' "$output"
 			fi
 			return 0
 		fi
 
-		rc=$?
 		printf '%s\n' "$output" >&2
 
-		if [[ "$output" != *"timestamp service is not available"* ]]; then
+		if ! grep -Eq "$CODESIGN_TIMESTAMP_ERROR_PATTERN" <<<"$output"; then
 			return "$rc"
 		fi
 
@@ -183,7 +192,7 @@ elif [[ "$PROFILE" == "release-opt" ]]; then
 	PROFILE_DIR="release-opt"
 fi
 
-# Optional cargo features, comma-separated. Set via `CARGO_FEATURES=remote` env.
+# Optional cargo features, comma-separated, e.g. `CARGO_FEATURES=kaku-gui/dhat-heap`.
 CARGO_FEATURE_ARGS=()
 if [[ -n "${CARGO_FEATURES:-}" ]]; then
 	CARGO_FEATURE_ARGS=(--features "$CARGO_FEATURES")
@@ -203,40 +212,35 @@ fi
 
 ensure_rust_targets "${BUILD_TARGETS[@]}"
 
+# One cargo invocation for every target, so one architecture keeps compiling
+# while the other sits in its single-threaded fat-LTO link.
+CARGO_TARGET_ARGS=()
 for target in "${BUILD_TARGETS[@]}"; do
-	echo "Building target: $target"
-	CARGO_TERM_PROGRESS_WHEN=auto cargo build --locked ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"} ${CARGO_FEATURE_ARGS[@]+"${CARGO_FEATURE_ARGS[@]}"} --target "$target" --target-dir "$TARGET_DIR" -p kaku-gui -p kaku
+	CARGO_TARGET_ARGS+=(--target "$target")
 done
+echo "Building targets: ${BUILD_TARGETS[*]}"
+./scripts/prune_target.sh "$TARGET_DIR"
+CARGO_TERM_PROGRESS_WHEN=auto cargo build --locked ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"} ${CARGO_FEATURE_ARGS[@]+"${CARGO_FEATURE_ARGS[@]}"} "${CARGO_TARGET_ARGS[@]}" --target-dir "$TARGET_DIR" -p kaku-gui --bin kaku-gui
 
 if [[ "$BUILD_ARCH" == "universal" ]]; then
 	BIN_DIR="$TARGET_DIR/universal/$PROFILE_DIR"
 	mkdir -p "$BIN_DIR"
-	for bin in kaku kaku-gui k; do
-		lipo -create \
-			-output "$BIN_DIR/$bin" \
-			"$TARGET_DIR/aarch64-apple-darwin/$PROFILE_DIR/$bin" \
-			"$TARGET_DIR/x86_64-apple-darwin/$PROFILE_DIR/$bin"
-		chmod +x "$BIN_DIR/$bin"
-	done
+	lipo -create \
+		-output "$BIN_DIR/kaku-gui" \
+		"$TARGET_DIR/aarch64-apple-darwin/$PROFILE_DIR/kaku-gui" \
+		"$TARGET_DIR/x86_64-apple-darwin/$PROFILE_DIR/kaku-gui"
+	chmod +x "$BIN_DIR/kaku-gui"
 else
 	BIN_DIR="$TARGET_DIR/${BUILD_TARGETS[0]}/$PROFILE_DIR"
 fi
 
-for bin in kaku kaku-gui k; do
-	echo -n "Built $bin: "
-	lipo -info "$BIN_DIR/$bin"
-done
+echo -n "Built kaku-gui: "
+lipo -info "$BIN_DIR/kaku-gui"
 
 echo "[2/7] Preparing app bundle..."
 rm -rf "$APP_BUNDLE_OUT"
 mkdir -p "$OUT_DIR"
 cp -R "$APP_BUNDLE_SRC" "$APP_BUNDLE_OUT"
-
-# Move libraries from root to Frameworks (macOS requirement)
-if ls "$APP_BUNDLE_OUT"/*.dylib 1>/dev/null 2>&1; then
-	mkdir -p "$APP_BUNDLE_OUT/Contents/Frameworks"
-	mv "$APP_BUNDLE_OUT"/*.dylib "$APP_BUNDLE_OUT/Contents/Frameworks/"
-fi
 
 mkdir -p "$APP_BUNDLE_OUT/Contents/MacOS"
 mkdir -p "$APP_BUNDLE_OUT/Contents/Resources"
@@ -256,9 +260,16 @@ echo "[3/7] Downloading vendor plugins..."
 ./scripts/download_vendor.sh
 
 echo "[4/7] Copying resources and binaries..."
-cp -R assets/shell-integration/* "$APP_BUNDLE_OUT/Contents/Resources/"
+# The shell smoke tests run from the checkout and CI, never from the bundle.
+for item in assets/shell-integration/*; do
+	[[ "$(basename "$item")" == "tests" ]] && continue
+	cp -R "$item" "$APP_BUNDLE_OUT/Contents/Resources/"
+done
 cp -R assets/shell-completion "$APP_BUNDLE_OUT/Contents/Resources/"
-cp -R assets/fonts "$APP_BUNDLE_OUT/Contents/Resources/"
+# The fonts themselves are compiled into kaku-gui (wezterm-font's vendored
+# fonts), and nothing reads a copy from Resources; only their licenses ship.
+mkdir -p "$APP_BUNDLE_OUT/Contents/Resources/fonts"
+cp assets/fonts/*.txt "$APP_BUNDLE_OUT/Contents/Resources/fonts/"
 cp -R assets/prompts "$APP_BUNDLE_OUT/Contents/Resources/"
 mkdir -p "$APP_BUNDLE_OUT/Contents/Resources/vendor"
 for vendor_item in starship.toml fast-syntax-highlighting zsh-autosuggestions zsh-completions zsh-z; do
@@ -268,6 +279,11 @@ for vendor_item in starship.toml fast-syntax-highlighting zsh-autosuggestions zs
 	else
 		echo "Warning: missing vendor item: $src_path"
 	fi
+done
+# Upstream demo images, test suites and CI config are never sourced, and
+# setup_zsh.sh copies these plugin directories into every user's config.
+for vendor_extra in .github .gitignore images img test tests spec; do
+	rm -rf "$APP_BUNDLE_OUT/Contents/Resources/vendor/"*/"$vendor_extra"
 done
 cp assets/shell-integration/first_run.sh "$APP_BUNDLE_OUT/Contents/Resources/"
 chmod +x "$APP_BUNDLE_OUT/Contents/Resources/first_run.sh"
@@ -282,9 +298,14 @@ if ! tic -xe kaku -o "$APP_BUNDLE_OUT/Contents/Resources/terminfo" termwiz/data/
 	tic -x -o "$APP_BUNDLE_OUT/Contents/Resources/terminfo" termwiz/data/kaku.terminfo
 fi
 
-for bin in kaku kaku-gui k; do
-	cp "$BIN_DIR/$bin" "$APP_BUNDLE_OUT/Contents/MacOS/$bin"
-	chmod +x "$APP_BUNDLE_OUT/Contents/MacOS/$bin"
+cp "$BIN_DIR/kaku-gui" "$APP_BUNDLE_OUT/Contents/MacOS/kaku-gui"
+chmod +x "$APP_BUNDLE_OUT/Contents/MacOS/kaku-gui"
+# One binary serves all three names: kaku-gui starts the CLI or `k` when run
+# under those names (multicall_entry in kaku-gui/src/main.rs). Separate CLI
+# binaries were 93% and 87% the same code as kaku-gui. The links are relative
+# so they stay inside the bundle, which `codesign --strict` requires.
+for bin in kaku k; do
+	ln -s kaku-gui "$APP_BUNDLE_OUT/Contents/MacOS/$bin"
 done
 
 # Clean up xattrs to prevent icon caching issues or quarantine
@@ -344,13 +365,9 @@ touch "$APP_BUNDLE_OUT/Contents/Resources/terminal.icns"
 touch "$APP_BUNDLE_OUT/Contents/Info.plist"
 touch "$APP_BUNDLE_OUT"
 
-while IFS= read -r -d '' dylib; do
-	codesign_with_retry "${BASE_SIGN_ARGS[@]}" "$dylib"
-done < <(find "$APP_BUNDLE_OUT/Contents/Frameworks" -type f -name '*.dylib' -print0 | sort -z)
-
-for bin in "$APP_BUNDLE_OUT/Contents/MacOS/kaku" "$APP_BUNDLE_OUT/Contents/MacOS/kaku-gui" "$APP_BUNDLE_OUT/Contents/MacOS/k"; do
-	codesign_with_retry "${RUNTIME_SIGN_ARGS[@]}" "$bin"
-done
+# kaku-gui is CFBundleExecutable and the only executable in Contents/MacOS;
+# `kaku` and `k` are symlinks to it, sealed as links, not signed.
+codesign_with_retry "${RUNTIME_SIGN_ARGS[@]}" "$APP_BUNDLE_OUT/Contents/MacOS/kaku-gui"
 
 APP_SIGN_ARGS=("${RUNTIME_SIGN_ARGS[@]}")
 if [[ "$SIGNING_IDENTITY" == "-" && -n "${BUNDLE_ID:-}" ]]; then
@@ -445,8 +462,15 @@ configure_dmg_layout() {
 	local app_name="$2"
 	local background_name="$3"
 
+	# Finder learns about a freshly attached volume a moment after hdiutil
+	# returns; asking for the disk too early fails with -1728 and left a
+	# Nightly DMG without its window layout. Wait for Finder to see it.
 	osascript >/dev/null <<EOF
 tell application "Finder"
+	repeat 40 times
+		if exists disk "${disk_name}" then exit repeat
+		delay 0.25
+	end repeat
 	tell disk "${disk_name}"
 		open
 		set current view of container window to icon view
@@ -522,16 +546,33 @@ while [ $RETRY_COUNT -lt $MAX_RETRIES ]; do
 		continue
 	fi
 
-	if ! configure_dmg_layout "$MOUNT_NAME" "$APP_NAME" "$BACKGROUND_IMAGE_NAME"; then
+	LAYOUT_OK=0
+	if configure_dmg_layout "$MOUNT_NAME" "$APP_NAME" "$BACKGROUND_IMAGE_NAME"; then
+		# Finder writes .DS_Store a moment after the script returns.
+		for _ in $(seq 1 20); do
+			[[ -f "$MOUNT_POINT/.DS_Store" ]] && LAYOUT_OK=1 && break
+			sleep 0.25
+		done
+	fi
+	if [[ "$LAYOUT_OK" != "1" ]]; then
+		# A published DMG without its layout opens as a bare file list, so a
+		# release-grade build stops here instead of shipping one.
+		if [[ "$KAKU_REQUIRE_SIGNED_RELEASE" == "1" ]]; then
+			hdiutil_cmd detach "$DEVICE" -force >/dev/null 2>&1 || true
+			echo "Error: Failed to configure Finder layout for DMG."
+			exit 1
+		fi
 		echo "Warning: Failed to configure Finder layout for DMG."
 	fi
 
 		/bin/sync
 	hdiutil_cmd detach "$DEVICE" -force >/dev/null 2>&1 || true
 
+	# LZMA (ULMO) is readable from macOS 10.15, below the 11.0 deployment
+	# target, and came out about 23% smaller than zlib-9 UDZO for the same
+	# bundle at roughly 20 seconds more per build.
 	if hdiutil_cmd convert -quiet "$TEMP_DMG_PATH" \
-		-format UDZO \
-		-imagekey zlib-level=9 \
+		-format ULMO \
 		-ov -o "$DMG_BASE_PATH"; then
 		break
 	else

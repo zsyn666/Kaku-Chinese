@@ -24,6 +24,7 @@ use wezterm_escape_parser::csi::{
     EraseInLine, Mode, Sgr, TabulationClear, TerminalMode, TerminalModeCode, Window, XtSmGraphics,
     XtSmGraphicsAction, XtSmGraphicsItem, XtSmGraphicsStatus, XtermKeyModifierResource,
 };
+use wezterm_escape_parser::osc::ProgramState;
 use wezterm_escape_parser::{OneBased, OperatingSystemCommand, CSI};
 use wezterm_surface::{CursorShape, CursorVisibility, SequenceNo};
 
@@ -233,6 +234,7 @@ impl ScreenOrAlt {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn resize(
         &mut self,
         size: TerminalSize,
@@ -240,9 +242,15 @@ impl ScreenOrAlt {
         cursor_alt: CursorPosition,
         seqno: SequenceNo,
         is_conpty: bool,
+        marks: &mut [(StableRowIndex, usize)],
+        prompt: Option<StableRowIndex>,
     ) -> (CursorPosition, CursorPosition) {
-        let cursor_main = self.screen.resize(size, cursor_main, seqno, is_conpty);
-        let cursor_alt = self.alt_screen.resize(size, cursor_alt, seqno, is_conpty);
+        let cursor_main = self
+            .screen
+            .resize(size, cursor_main, seqno, is_conpty, marks, prompt);
+        let cursor_alt = self
+            .alt_screen
+            .resize(size, cursor_alt, seqno, is_conpty, &mut [], None);
         (cursor_main, cursor_alt)
     }
 
@@ -396,8 +404,14 @@ pub struct TerminalState {
     /// The icon title string (OSC 1)
     icon_title: Option<String>,
     progress: Progress,
+    /// The last OSC 7501 state of the root record, kept so a program that
+    /// repeats a report does not notify twice.
+    program_status: Option<ProgramState>,
 
     palette: Option<ColorPalette>,
+    /// Mode 2031 is pane-local. A snapshot also handles live config providers
+    /// whose palette changes before set_config receives the reload.
+    color_scheme_reported_palette: Option<ColorPalette>,
 
     pixel_width: usize,
     pixel_height: usize,
@@ -422,6 +436,9 @@ pub struct TerminalState {
 
     kitty_img: KittyImageState,
     seqno: SequenceNo,
+    /// The seqno of the last batch of output that could change what the
+    /// terminal draws; see `action_changes_display`.
+    visible_seqno: SequenceNo,
 
     /// The unicode version that is in effect
     unicode_version: UnicodeVersion,
@@ -460,6 +477,27 @@ pub struct TerminalState {
     /// Stable row index where the last command's output started (OSC 133 C).
     /// Used to extract the output region when building AI context.
     last_command_output_start: Option<StableRowIndex>,
+
+    /// Cursor column at that OSC 133 C. With the row above it tells whether
+    /// the command has written anything.
+    last_command_output_col: usize,
+
+    /// The command that last returned to a prompt left the cursor where
+    /// OSC 133 C put it, so it wrote nothing.
+    last_command_was_silent: bool,
+
+    /// Some command has started (OSC 133 C) in this terminal. Until then the
+    /// text above the first prompt is a login banner, not command output.
+    command_start_seen: bool,
+
+    /// Where the cursor was when the shell last marked a prompt start
+    /// (OSC 133 A, N or P): the stable row and the column. Session restore
+    /// saves the history above it.
+    last_prompt_start: Option<(StableRowIndex, usize)>,
+
+    /// Whether the shell redraws its whole prompt after a resize, as zsh
+    /// and fish do. The last OSC 133;A says; bash's says it does not.
+    shell_redraws_prompt: bool,
 }
 
 #[derive(Debug)]
@@ -625,6 +663,7 @@ impl TerminalState {
             title: "kaku".to_string(),
             icon_title: None,
             palette: None,
+            color_scheme_reported_palette: None,
             pixel_height: size.pixel_height,
             pixel_width: size.pixel_width,
             dpi: size.dpi,
@@ -640,6 +679,7 @@ impl TerminalState {
             user_vars: HashMap::new(),
             kitty_img: Default::default(),
             seqno,
+            visible_seqno: seqno,
             unicode_version,
             unicode_version_stack: vec![],
             suppress_initial_title_change: false,
@@ -651,9 +691,15 @@ impl TerminalState {
             bidi_enabled: None,
             bidi_hint: None,
             progress: Progress::default(),
+            program_status: None,
             primary_peek: false,
             last_command_status: None,
             last_command_output_start: None,
+            last_command_output_col: 0,
+            last_command_was_silent: false,
+            command_start_seen: false,
+            last_prompt_start: None,
+            shell_redraws_prompt: true,
         }
     }
 
@@ -670,9 +716,40 @@ impl TerminalState {
         self.seqno += 1;
     }
 
+    /// The seqno of the last output that could change what is drawn.
+    /// Output made only of titles, user vars, the working directory or
+    /// progress leaves it alone, so a renderer can skip repainting for it.
+    pub fn visible_seqno(&self) -> SequenceNo {
+        self.visible_seqno
+    }
+
     pub fn set_config(&mut self, config: Arc<dyn TerminalConfiguration>) {
         self.config = config;
         self.palette.take();
+        self.config_palette_changed();
+    }
+
+    /// The configured palette changed underneath this terminal (a mux
+    /// client sent its own). Colors the program set through OSC 4/10/11 stay;
+    /// mode 2031 subscribers hear about it only if the effective palette moved.
+    pub fn config_palette_changed(&mut self) {
+        if let Some(previous) = &self.color_scheme_reported_palette {
+            let palette = self.palette();
+            if *previous != palette {
+                self.report_color_scheme();
+                self.color_scheme_reported_palette = Some(palette);
+            }
+        }
+    }
+
+    fn report_color_scheme(&mut self) {
+        let report: &[u8] = if crate::color::is_light_color(&self.palette().background) {
+            b"\x1b[?997;2n"
+        } else {
+            b"\x1b[?997;1n"
+        };
+        self.write_all_to_pty("color scheme report", report);
+        self.flush_pty("color scheme report");
     }
 
     pub fn get_config(&self) -> Arc<dyn TerminalConfiguration> {
@@ -718,6 +795,13 @@ impl TerminalState {
 
     pub fn get_progress(&self) -> Progress {
         self.progress.clone()
+    }
+
+    /// The last OSC 7501 state the program in this terminal reported for
+    /// itself: working and blocked end at the next shell prompt, done,
+    /// error and idle stay until it reports again.
+    pub fn program_status(&self) -> Option<ProgramState> {
+        self.program_status
     }
 
     /// Returns the current working directory associated with the
@@ -783,15 +867,47 @@ impl TerminalState {
     /// briefly on the alt screen at save time still receives its main-screen
     /// history when restored. Each line gets the current seqno so the
     /// renderer marks the prepended block dirty in one tick.
+    ///
+    /// On the primary screen the tail of `lines` also fills the blank rows
+    /// below the cursor, and the cursor and whatever the shell has drawn move
+    /// down with it, so a restored pane looks like it did at quit instead of
+    /// a lone prompt with the history scrolled off above (#632).
     pub fn prepend_primary_scrollback(&mut self, lines: Vec<wezterm_surface::Line>) {
         if lines.is_empty() {
             return;
         }
         self.increment_seqno();
         let seqno = self.seqno;
-        self.screen
-            .primary_screen_mut()
-            .prepend_scrollback_lines(lines, seqno);
+        let reveal = if self.screen.is_alt_screen_active() {
+            0
+        } else {
+            let rows = self.screen.physical_rows as i64;
+            (rows - 1 - self.cursor.y).max(0) as usize
+        };
+        // Prepending shifts every row's index, so the shell-integration
+        // marks are kept by their distance from the end of the buffer; only
+        // blank rows under the cursor come off that end.
+        let screen = self.screen.primary_screen();
+        let len = screen.scrollback_rows();
+        let from_end = |row: StableRowIndex| screen.stable_row_to_phys(row).map(|phys| len - phys);
+        let prompt = self.last_prompt_start.map(|(row, x)| (from_end(row), x));
+        let output = self.last_command_output_start.map(from_end);
+
+        let screen = self.screen.primary_screen_mut();
+        let revealed = screen.prepend_scrollback_lines(lines, seqno, reveal);
+        let len = screen.scrollback_rows();
+        let to_row = |distance: Option<usize>| {
+            distance
+                .filter(|&distance| distance > revealed && distance - revealed <= len)
+                .map(|distance| screen.phys_to_stable_row_index(len - (distance - revealed)))
+        };
+        if let Some((distance, x)) = prompt {
+            self.last_prompt_start = to_row(distance).map(|row| (row, x));
+        }
+        if let Some(distance) = output {
+            self.last_command_output_start = to_row(distance);
+        }
+        self.cursor.y += revealed as VisibleRowIndex;
     }
 
     fn set_clipboard_contents(
@@ -995,6 +1111,14 @@ impl TerminalState {
         }
     }
 
+    /// Send already encoded input through the same ordered writer as keys,
+    /// without paste framing or newline conversion.
+    pub fn send_text(&mut self, text: &str) -> Result<(), Error> {
+        self.writer.write_all(text.as_bytes())?;
+        self.writer.flush()?;
+        Ok(())
+    }
+
     /// Send text to the terminal that is the result of pasting.
     /// If bracketed paste mode is enabled, the paste is enclosed
     /// in the bracketing, otherwise it is fed to the writer as-is.
@@ -1053,13 +1177,40 @@ impl TerminalState {
             )
         };
 
+        // Shell-integration marks on the primary screen move with its text
+        // when lines rewrap.
+        let mut marks: Vec<(StableRowIndex, usize)> = self
+            .last_prompt_start
+            .into_iter()
+            .chain(self.last_command_output_start.map(|row| (row, 0)))
+            .collect();
+        // The shell is waiting at its prompt: a prompt was marked at the
+        // start of a row and no command output has started since. It
+        // redraws the prompt itself.
+        let prompt = match (self.last_prompt_start, self.last_command_output_start) {
+            (Some((row, 0)), None)
+                if self.shell_redraws_prompt && !self.screen.alt_screen_is_active =>
+            {
+                Some(row)
+            }
+            _ => None,
+        };
         let (adjusted_cursor_main, adjusted_cursor_alt) = self.screen.resize(
             size,
             cursor_main,
             cursor_alt,
             self.seqno,
             self.enable_conpty_quirks,
+            &mut marks,
+            prompt,
         );
+        let mut marks = marks.into_iter();
+        if self.last_prompt_start.is_some() {
+            self.last_prompt_start = marks.next();
+        }
+        if self.last_command_output_start.is_some() {
+            self.last_command_output_start = marks.next().map(|(row, _)| row);
+        }
         self.top_and_bottom_margins = 0..size.rows as i64;
         self.left_and_right_margins = 0..size.cols;
         self.pixel_height = size.pixel_height;
@@ -1443,6 +1594,7 @@ impl TerminalState {
                 self.dec_auto_wrap = true;
                 self.application_cursor_keys = false;
                 self.modify_other_keys = None;
+                self.color_scheme_reported_palette = None;
                 self.application_keypad = false;
                 self.alternate_scroll = false;
                 self.top_and_bottom_margins = 0..self.screen().physical_rows as i64;
@@ -1455,6 +1607,7 @@ impl TerminalState {
                 self.screen.activate_primary_screen(self.seqno);
                 self.screen.saved_cursor().take();
                 self.kitty_remove_all_placements(true);
+                self.kitty_img = KittyImageState::default();
 
                 self.reverse_wraparound_mode = false;
                 self.reverse_video_mode = false;
@@ -1519,6 +1672,7 @@ impl TerminalState {
                 self.write_all_to_pty("device status report", b"\x1b[0n");
                 self.flush_pty("device status report");
             }
+            Device::RequestColorScheme => self.report_color_scheme(),
             Device::XtSmGraphics(g) => {
                 let response = if matches!(g.item, XtSmGraphicsItem::Unspecified(_)) {
                     XtSmGraphics {
@@ -1860,6 +2014,22 @@ impl TerminalState {
             }
 
             Mode::SetDecPrivateMode(DecPrivateMode::Code(
+                DecPrivateModeCode::ColorSchemeReporting,
+            )) => {
+                self.color_scheme_reported_palette = Some(self.palette());
+            }
+            Mode::ResetDecPrivateMode(DecPrivateMode::Code(
+                DecPrivateModeCode::ColorSchemeReporting,
+            )) => {
+                self.color_scheme_reported_palette = None;
+            }
+            Mode::QueryDecPrivateMode(DecPrivateMode::Code(
+                DecPrivateModeCode::ColorSchemeReporting,
+            )) => {
+                self.decqrm_response(mode, true, self.color_scheme_reported_palette.is_some());
+            }
+
+            Mode::SetDecPrivateMode(DecPrivateMode::Code(
                 DecPrivateModeCode::OptEnableAlternateScreen,
             ))
             | Mode::SetDecPrivateMode(DecPrivateMode::Code(
@@ -1997,6 +2167,11 @@ impl TerminalState {
             Mode::SetDecPrivateMode(DecPrivateMode::Code(DecPrivateModeCode::FocusTracking)) => {
                 self.focus_tracking = true;
                 self.last_mouse_move.take();
+                // Like other terminals, report the current focus right away:
+                // vim enables tracking on `fg` and only rechecks files on a
+                // focus event (upstream wezterm aa0d91a4).
+                let focused = self.focused;
+                self.write_focus_tracking_response(focused, "enable focus tracking: focus report");
             }
             Mode::ResetDecPrivateMode(DecPrivateMode::Code(DecPrivateModeCode::FocusTracking)) => {
                 self.focus_tracking = false;
@@ -2101,7 +2276,12 @@ impl TerminalState {
                     self.primary_peek = false;
                     self.screen.activate_primary_screen(self.seqno);
                     self.dec_restore_cursor();
-                    self.cursor_visible = self.saved_cursor_visible;
+                    // Only ever bring a hidden cursor back. Visibility is
+                    // global in xterm; the save rescues a TUI that exits
+                    // without showing it, but must not re-hide a cursor the
+                    // app showed before leaving (sshs: ?25l ?1049h .. ?25h
+                    // ?1049l, #631).
+                    self.cursor_visible |= self.saved_cursor_visible;
                 }
             }
             Mode::SaveDecPrivateMode(DecPrivateMode::Code(n))
@@ -2168,56 +2348,6 @@ impl TerminalState {
         }
     }
 
-    fn checksum_rectangle(&mut self, left: u32, top: u32, right: u32, bottom: u32) -> u16 {
-        let y_origin = if self.dec_origin_mode {
-            self.top_and_bottom_margins.start
-        } else {
-            0
-        } as u32;
-        let x_origin = if self.dec_origin_mode {
-            self.left_and_right_margins.start
-        } else {
-            0
-        };
-        let screen = self.screen_mut();
-        let mut checksum = 0;
-        /*
-        debug!(
-            "checksum left={} top={} right={} bottom={}",
-            left as usize + x_origin,
-            top + y_origin,
-            right as usize + x_origin,
-            bottom + y_origin
-        );
-        */
-
-        for y in top..=bottom {
-            let line_idx = screen.phys_row(VisibleRowIndex::from(y_origin + y));
-            let line = screen.line_mut(line_idx);
-            for cell in line.visible_cells().skip(x_origin + left as usize) {
-                if cell.cell_index() > x_origin + right as usize {
-                    break;
-                }
-
-                let ch = cell.str().chars().next().unwrap() as u32;
-                // debug!("y={} col={} ch={:x} cell={:?}", y + y_origin, col, ch, cell);
-
-                checksum += u16::from(ch as u8);
-            }
-        }
-
-        // Treat uninitialized cells as spaces.
-        // The concept of uninitialized cells in wezterm is not the same as that on VT520 or that
-        // on xterm, so, to prevent a lot of noise in esctest, treat them as spaces, at least when
-        // asking for the checksum of a single cell (which is what esctest does).
-        // See: https://github.com/wezterm/wezterm/pull/4565
-        if checksum == 0 {
-            32u16
-        } else {
-            checksum
-        }
-    }
-
     fn perform_csi_window(&mut self, window: Window) {
         match window {
             Window::ReportTextAreaSizeCells => {
@@ -2273,26 +2403,10 @@ impl TerminalState {
                 }
             }
 
-            Window::ChecksumRectangularArea {
-                request_id,
-                top,
-                left,
-                bottom,
-                right,
-                ..
-            } => {
-                let checksum = self.checksum_rectangle(
-                    left.as_zero_based(),
-                    top.as_zero_based(),
-                    right.as_zero_based(),
-                    bottom.as_zero_based(),
-                );
-                self.write_fmt_to_pty(
-                    "window checksum rectangular area",
-                    format_args!("\x1bP{}!~{:04x}\x1b\\", request_id, checksum),
-                );
-                self.flush_pty("window checksum rectangular area");
-            }
+            // DECRQCRA is never answered: a checksum per rectangle lets any
+            // program in the pane reconstruct what is on screen, including
+            // what an earlier program left there (upstream WezTerm #7701).
+            Window::ChecksumRectangularArea { .. } => {}
             Window::ResizeWindowCells { .. } => {
                 // We don't allow the application to change the window size; that's
                 // up to the user!
@@ -2979,5 +3093,73 @@ impl TerminalState {
 
     pub fn get_last_command_output_start(&self) -> Option<StableRowIndex> {
         self.last_command_output_start
+    }
+
+    /// The shell marked the start of command output (OSC 133 C).
+    pub(crate) fn begin_command_output(&mut self) {
+        let row = self.screen().visible_row_to_stable_row(self.cursor.y);
+        self.last_command_output_start = Some(row);
+        self.last_command_output_col = self.cursor.x;
+        self.last_command_was_silent = false;
+        self.command_start_seen = true;
+    }
+
+    /// The shell is back at a prompt. Call before the prompt moves the cursor.
+    pub(crate) fn finish_command_output(&mut self) {
+        if self.last_command_output_start.is_some() {
+            self.last_command_was_silent = self.cursor_at_command_output_start();
+        }
+        self.last_command_output_start = None;
+    }
+
+    fn cursor_at_command_output_start(&self) -> bool {
+        let Some(start) = self.last_command_output_start else {
+            return false;
+        };
+        self.screen().visible_row_to_stable_row(self.cursor.y) == start
+            && self.cursor.x == self.last_command_output_col
+    }
+
+    /// The output of the most recent command, as `last_command_output_zone`
+    /// reads it from the semantic zones, corrected by what the zones cannot
+    /// show. Kaku's zsh and fish hooks mark the prompt and the output start
+    /// but not the input (no OSC 133 B), so a command that prints nothing
+    /// leaves two prompts side by side in one zone, and the zone before them
+    /// is the previous command's output.
+    pub fn last_command_output_zone(&mut self) -> anyhow::Result<Option<Option<SemanticZone>>> {
+        let zones = self.get_semantic_zones()?;
+        let Some(zone) = crate::last_command_output_zone(&zones) else {
+            return Ok(None);
+        };
+        let silent = if self.last_command_output_start.is_some() {
+            self.cursor_at_command_output_start()
+        } else {
+            self.last_command_was_silent
+        };
+        if !self.command_start_seen || silent {
+            return Ok(Some(None));
+        }
+        Ok(Some(zone.copied()))
+    }
+
+    pub fn get_last_prompt_start(&self) -> Option<(StableRowIndex, usize)> {
+        self.last_prompt_start
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn embedded_terminfo_resets_cursor_to_configured_default() {
+        assert!(DB.raw("Tc").is_some());
+        assert_eq!(
+            DB.raw("Se").and_then(|v| match v {
+                terminfo::Value::String(bytes) => Some(bytes.as_slice()),
+                _ => None,
+            }),
+            Some(&b"\x1b[0 q"[..])
+        );
     }
 }

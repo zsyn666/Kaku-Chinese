@@ -122,6 +122,46 @@ pub struct SemanticZone {
     pub semantic_type: SemanticType,
 }
 
+/// Find the OSC 133 `Output` zone of the most recent command in `zones`.
+///
+/// - Returns `None` when the pane has no OSC 133 prompt/input markers at all.
+/// - Returns `Some(None)` when OSC 133 is active and the last command produced
+///   no output (or no command has run yet).
+/// - Returns `Some(Some(zone))` for the most recent command's `Output` zone
+///   (including a currently running command whose output is the last zone).
+///
+/// Zones alone cannot tell a command that printed nothing from no command at
+/// all unless the shell marks its input (OSC 133 B). Callers with a terminal
+/// use `TerminalState::last_command_output_zone`, which also knows where the
+/// cursor was at OSC 133 C.
+pub fn last_command_output_zone(zones: &[SemanticZone]) -> Option<Option<&SemanticZone>> {
+    if !zones
+        .iter()
+        .any(|z| matches!(z.semantic_type, SemanticType::Prompt | SemanticType::Input))
+    {
+        return None;
+    }
+    if let Some(last) = zones.last() {
+        if last.semantic_type == SemanticType::Output {
+            return Some(Some(last));
+        }
+    }
+    let mut i = zones.len();
+    while i > 0 && zones[i - 1].semantic_type == SemanticType::Input {
+        i -= 1;
+    }
+    while i > 0 && zones[i - 1].semantic_type == SemanticType::Prompt {
+        i -= 1;
+    }
+    if i == 0 {
+        return Some(None);
+    }
+    match zones[i - 1].semantic_type {
+        SemanticType::Output => Some(Some(&zones[i - 1])),
+        SemanticType::Input | SemanticType::Prompt => Some(None),
+    }
+}
+
 pub mod color;
 
 #[cfg(test)]

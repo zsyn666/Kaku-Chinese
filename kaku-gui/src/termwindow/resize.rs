@@ -2,7 +2,7 @@ use crate::resize_increment_calculator::ResizeIncrementCalculator;
 use ::window::{Dimensions, ResizeIncrement, Window, WindowOps, WindowState};
 use config::{Config, ConfigHandle, DimensionContext};
 use mux::Mux;
-use std::collections::HashMap;
+use std::collections::{HashMap, LinkedList};
 use std::fs;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -11,7 +11,12 @@ use std::time::{Duration, SystemTime};
 use wezterm_font::FontConfiguration;
 use wezterm_term::TerminalSize;
 
-const FONT_SCALE_PTY_RESIZE_DEBOUNCE: Duration = Duration::from_millis(750);
+/// Like tmux's pane resize timer: during a font zoom the PTY hears the first
+/// step at once, then at most one (latest) size per window, so a burst of
+/// Cmd+= steps does not flood the app with SIGWINCH. The window is Ghostty's
+/// 25ms resize coalesce rather than tmux's 250ms: until the app is told, it
+/// keeps drawing frames for the old size into the already reflowed grid.
+const FONT_SCALE_PTY_RESIZE_THROTTLE: Duration = Duration::from_millis(25);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RowsAndCols {
@@ -19,17 +24,12 @@ pub struct RowsAndCols {
     pub cols: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Present while a font zoom is in progress for a window.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct DeferredFontScalePtyResize {
-    epoch: u64,
-    last_cells: RowsAndCols,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DeferredFontScalePtyResizeAction {
-    Stale,
-    Remove,
-    Keep(DeferredFontScalePtyResize),
+    timer_running: bool,
+    /// A step reflowed the grid after the PTY was last told.
+    pending: bool,
 }
 
 static DEFERRED_FONT_SCALE_PTY_RESIZES: OnceLock<
@@ -40,18 +40,12 @@ fn deferred_font_scale_pty_resizes() -> &'static Mutex<HashMap<usize, DeferredFo
     DEFERRED_FONT_SCALE_PTY_RESIZES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn mark_deferred_font_scale_pty_resize(
-    window_id: usize,
-    current_cells: RowsAndCols,
-) -> DeferredFontScalePtyResize {
-    let mut deferred = deferred_font_scale_pty_resizes().lock().unwrap();
-    let prior = deferred.get(&window_id).copied();
-    let state = DeferredFontScalePtyResize {
-        epoch: prior.map(|state| state.epoch.wrapping_add(1)).unwrap_or(1),
-        last_cells: current_cells,
-    };
-    deferred.insert(window_id, state);
-    state
+fn mark_deferred_font_scale_pty_resize(window_id: usize) {
+    deferred_font_scale_pty_resizes()
+        .lock()
+        .unwrap()
+        .entry(window_id)
+        .or_default();
 }
 
 fn has_deferred_font_scale_pty_resize(window_id: usize) -> bool {
@@ -61,27 +55,34 @@ fn has_deferred_font_scale_pty_resize(window_id: usize) -> bool {
         .contains_key(&window_id)
 }
 
-fn finish_deferred_font_scale_pty_resize(
-    window_id: usize,
-    epoch: u64,
-    current_cells: RowsAndCols,
-) -> DeferredFontScalePtyResizeAction {
+/// Records a zoom step. Returns true when the PTY should be told now and the
+/// throttle timer started; otherwise the step waits for the timer.
+fn note_deferred_font_scale_pty_resize(window_id: usize) -> bool {
     let mut deferred = deferred_font_scale_pty_resizes().lock().unwrap();
-    match deferred.get(&window_id).copied() {
-        Some(state) if state.epoch == epoch => {
-            if state.last_cells != current_cells {
-                let next = DeferredFontScalePtyResize {
-                    epoch: state.epoch.wrapping_add(1),
-                    last_cells: current_cells,
-                };
-                deferred.insert(window_id, next);
-                DeferredFontScalePtyResizeAction::Keep(next)
-            } else {
-                deferred.remove(&window_id);
-                DeferredFontScalePtyResizeAction::Remove
-            }
+    let state = deferred.entry(window_id).or_default();
+    if state.timer_running {
+        state.pending = true;
+        false
+    } else {
+        state.timer_running = true;
+        true
+    }
+}
+
+/// Called when the throttle timer fires. Returns true when a step is waiting:
+/// the PTY should be told now and the timer restarted. Otherwise the zoom is
+/// over and the window leaves the deferred path.
+fn finish_deferred_font_scale_pty_resize(window_id: usize) -> bool {
+    let mut deferred = deferred_font_scale_pty_resizes().lock().unwrap();
+    match deferred.get_mut(&window_id) {
+        Some(state) if state.pending => {
+            state.pending = false;
+            true
         }
-        _ => DeferredFontScalePtyResizeAction::Stale,
+        _ => {
+            deferred.remove(&window_id);
+            false
+        }
     }
 }
 
@@ -92,12 +93,12 @@ pub(super) fn clear_deferred_font_scale_pty_resize(window_id: usize) {
         .remove(&window_id);
 }
 
-fn schedule_deferred_font_scale_pty_resize_epoch(window: &Window, epoch: u64) {
+fn schedule_deferred_font_scale_pty_resize_timer(window: &Window) {
     let window = window.clone();
     promise::spawn::spawn_into_main_thread(async move {
-        smol::Timer::after(FONT_SCALE_PTY_RESIZE_DEBOUNCE).await;
+        smol::Timer::after(FONT_SCALE_PTY_RESIZE_THROTTLE).await;
         window.notify(super::TermWindowNotif::Apply(Box::new(move |tw| {
-            tw.flush_deferred_font_scale_pty_resize(epoch);
+            tw.flush_deferred_font_scale_pty_resize();
         })));
     })
     .detach();
@@ -109,58 +110,43 @@ pub enum ScaleChange {
     Relative(f64),
 }
 
+/// Per-window resize lifecycle: in-flight `set_inner_size` requests and the
+/// work deferred until they (or a live resize) complete. Bundled to keep the
+/// `TermWindow` field list shorter.
+#[derive(Default)]
+pub(crate) struct ResizeLifecycleState {
+    pub resizes_pending: usize,
+    pub is_repaint_pending: bool,
+    pub pending_scale_changes: LinkedList<ScaleChange>,
+    /// Tracks whether we are currently in a live resize operation
+    pub live_resizing: bool,
+    pub pending_screen_change_resize: bool,
+    pub pending_pty_flush_after_resize: bool,
+    pub pending_config_reload_after_resize: bool,
+    pub deferred_layout_relayout_epoch: usize,
+}
+
+fn resize_needs_layout_refresh(
+    dimensions_unchanged: bool,
+    window_state_unchanged: bool,
+    screen_changed: bool,
+) -> bool {
+    // Equal geometry can belong to a different screen with a different safe area.
+    screen_changed || !dimensions_unchanged || !window_state_unchanged
+}
+
 fn should_normalize_fullscreen_state_on_resize(
     tab_bar_at_bottom: bool,
     was_fullscreen: bool,
-    incoming_fullscreen: bool,
+    incoming_state: WindowState,
     is_focused: bool,
     dimensions_unchanged: bool,
 ) -> bool {
     !tab_bar_at_bottom
+        && !incoming_state.contains(WindowState::HOTKEY_WINDOW)
         && was_fullscreen
-        && !incoming_fullscreen
+        && !incoming_state.contains(WindowState::FULL_SCREEN)
         && (!is_focused || dimensions_unchanged)
-}
-
-fn should_rebalance_top_tab_visible_bottom_gap(
-    user_has_custom_padding: bool,
-    show_tab_bar: bool,
-    tab_bar_at_bottom: bool,
-    is_fullscreen: bool,
-) -> bool {
-    !user_has_custom_padding && show_tab_bar && !tab_bar_at_bottom && !is_fullscreen
-}
-
-fn should_rebalance_bottom_tab_quantization_slack(
-    user_has_custom_padding: bool,
-    tab_bar_at_bottom: bool,
-) -> bool {
-    !user_has_custom_padding && tab_bar_at_bottom
-}
-
-fn should_rebalance_maximized_quantization_slack(
-    user_has_custom_padding: bool,
-    uses_edge_to_edge_padding: bool,
-) -> bool {
-    // When maximized (edge-to-edge padding), absorb any quantization slack
-    // into top padding so terminal content fills to the bottom edge.
-    // This applies regardless of tab bar configuration.
-    !user_has_custom_padding && uses_edge_to_edge_padding
-}
-
-fn rebalance_top_padding_for_bottom_gap(
-    padding_top: usize,
-    padding_bottom: usize,
-    row_quantization_slack: usize,
-    max_bottom_gap: usize,
-) -> (usize, usize) {
-    let bottom_gap = padding_bottom.saturating_add(row_quantization_slack);
-    if bottom_gap <= max_bottom_gap {
-        return (padding_top, 0);
-    }
-
-    let shift = bottom_gap - max_bottom_gap;
-    (padding_top.saturating_add(shift), shift)
 }
 
 fn should_preserve_terminal_cells_on_scale_change(
@@ -226,22 +212,24 @@ impl super::TermWindow {
             return;
         }
         let mut normalized_window_state = window_state;
+        if normalized_window_state.contains(WindowState::HOTKEY_WINDOW) {
+            self.layout_sticky_fullscreen_until = None;
+        }
         if live_resizing
-            && self.pending_screen_change_resize
+            && self.resize_state.pending_screen_change_resize
             && dimensions.dpi == self.dimensions.dpi
         {
             // The user dragged back onto the original screen before the live resize
             // ended, so the deferred DPI transition is no longer relevant.
-            self.pending_screen_change_resize = false;
+            self.resize_state.pending_screen_change_resize = false;
         }
         let dimensions_unchanged = dimensions == self.dimensions;
         let was_fullscreen = self.window_state.contains(WindowState::FULL_SCREEN);
-        let incoming_fullscreen = normalized_window_state.contains(WindowState::FULL_SCREEN);
         let is_focused = self.focused.is_some();
         if should_normalize_fullscreen_state_on_resize(
             self.config.tab_bar_at_bottom,
             was_fullscreen,
-            incoming_fullscreen,
+            normalized_window_state,
             is_focused,
             dimensions_unchanged,
         ) {
@@ -254,16 +242,20 @@ impl super::TermWindow {
             self.arm_layout_sticky_fullscreen();
         }
 
-        if dimensions_unchanged && self.window_state == normalized_window_state {
+        if !resize_needs_layout_refresh(
+            dimensions_unchanged,
+            self.window_state == normalized_window_state,
+            screen_changed,
+        ) {
             // Even if the geometry didn't change, live resize state transitions
             // still matter for flushing deferred work.
-            let was_live_resizing = self.live_resizing;
-            self.live_resizing = live_resizing;
+            let was_live_resizing = self.resize_state.live_resizing;
+            self.resize_state.live_resizing = live_resizing;
 
             if was_live_resizing && !live_resizing {
                 self.flush_pending_pty_resize();
-                if self.pending_config_reload_after_resize {
-                    self.pending_config_reload_after_resize = false;
+                if self.resize_state.pending_config_reload_after_resize {
+                    self.resize_state.pending_config_reload_after_resize = false;
                     self.schedule_silent_config_reload(window);
                 }
                 self.emit_window_event("window-resized", None);
@@ -274,7 +266,8 @@ impl super::TermWindow {
         }
         let last_state = self.window_state;
         self.window_state = normalized_window_state;
-        self.live_resizing = live_resizing;
+        self.sync_window_menu_states();
+        self.resize_state.live_resizing = live_resizing;
         self.quad_generation += 1;
         // Refresh per-screen OS parameters (eg: safe-area/border metrics)
         // on each resize so dragging between monitors doesn't use stale values.
@@ -292,7 +285,7 @@ impl super::TermWindow {
         if should_defer_screen_change_scale_update(
             live_resizing,
             screen_changed,
-            self.pending_screen_change_resize,
+            self.resize_state.pending_screen_change_resize,
             self.dimensions.dpi,
             dimensions.dpi,
         ) {
@@ -302,7 +295,7 @@ impl super::TermWindow {
                 dimensions.dpi,
                 dimensions,
             );
-            self.pending_screen_change_resize = true;
+            self.resize_state.pending_screen_change_resize = true;
 
             let mut stabilized = dimensions;
             stabilized.dpi = self.dimensions.dpi;
@@ -313,7 +306,7 @@ impl super::TermWindow {
                 false,
             );
         } else if !live_resizing
-            && self.pending_screen_change_resize
+            && self.resize_state.pending_screen_change_resize
             && dimensions.dpi != self.dimensions.dpi
         {
             log::trace!(
@@ -322,7 +315,7 @@ impl super::TermWindow {
                 dimensions.dpi,
                 dimensions,
             );
-            self.pending_screen_change_resize = false;
+            self.resize_state.pending_screen_change_resize = false;
             self.scaling_changed(dimensions, self.fonts.get_font_scale(), window, false);
 
         // Align fullscreen transition handling with maximize/restore behavior:
@@ -359,8 +352,8 @@ impl super::TermWindow {
         }
         if !live_resizing {
             self.flush_pending_pty_resize();
-            if self.pending_config_reload_after_resize {
-                self.pending_config_reload_after_resize = false;
+            if self.resize_state.pending_config_reload_after_resize {
+                self.resize_state.pending_config_reload_after_resize = false;
                 self.schedule_silent_config_reload(window);
             }
             self.emit_window_event("window-resized", None);
@@ -383,46 +376,34 @@ impl super::TermWindow {
     }
 
     fn flush_pending_pty_resize(&mut self) {
-        if !self.pending_pty_flush_after_resize {
+        if !self.resize_state.pending_pty_flush_after_resize {
             return;
         }
-        self.pending_pty_flush_after_resize = false;
+        self.resize_state.pending_pty_flush_after_resize = false;
         self.flush_all_pane_pty_sizes();
     }
 
     fn schedule_deferred_font_scale_pty_resize(&mut self, window: &Window) {
-        let state =
-            mark_deferred_font_scale_pty_resize(self.mux_window_id, self.current_cell_dimensions());
-        schedule_deferred_font_scale_pty_resize_epoch(window, state.epoch);
+        if note_deferred_font_scale_pty_resize(self.mux_window_id) {
+            self.flush_all_pane_pty_sizes();
+            schedule_deferred_font_scale_pty_resize_timer(window);
+        }
     }
 
-    fn flush_deferred_font_scale_pty_resize(&mut self, epoch: u64) {
-        match finish_deferred_font_scale_pty_resize(
-            self.mux_window_id,
-            epoch,
-            self.current_cell_dimensions(),
-        ) {
-            DeferredFontScalePtyResizeAction::Keep(next) => {
-                if let Some(window) = self.window.as_ref() {
-                    schedule_deferred_font_scale_pty_resize_epoch(window, next.epoch);
-                }
+    fn flush_deferred_font_scale_pty_resize(&mut self) {
+        // The deferred path reflowed the grids via resize_visual, so the PTY
+        // has not seen the latest size yet.
+        if finish_deferred_font_scale_pty_resize(self.mux_window_id) {
+            self.flush_all_pane_pty_sizes();
+            if let Some(window) = self.window.as_ref() {
+                schedule_deferred_font_scale_pty_resize_timer(window);
             }
-            DeferredFontScalePtyResizeAction::Remove => {
-                // Cells have stabilized after the font-scale debounce. The defer
-                // path only updated split-tree geometry via resize_visual, so the
-                // PTY never saw the post-scale size. Emit one final SIGWINCH now,
-                // mirroring the live-resize flush, so the shell learns the new
-                // pixel geometry (and the row/col count when the window was
-                // clamped at the screen edge or the WM is tiling).
-                self.flush_all_pane_pty_sizes();
-            }
-            DeferredFontScalePtyResizeAction::Stale => {}
         }
     }
 
     pub fn apply_pending_scale_changes(&mut self) {
-        while self.resizes_pending == 0 {
-            match self.pending_scale_changes.pop_front() {
+        while self.resize_state.resizes_pending == 0 {
+            match self.resize_state.pending_scale_changes.pop_front() {
                 Some(ScaleChange::Relative(change)) => {
                     if let Some(window) = self.window.as_ref().map(|w| w.clone()) {
                         self.adjust_font_scale(self.fonts.get_font_scale() * change, &window);
@@ -455,8 +436,11 @@ impl super::TermWindow {
         }
 
         // change_scaling below clears the font/metrics caches unconditionally,
-        // forcing a ~330ms default-font reresolve on macOS.
-        if font_scale == self.fonts.get_font_scale() && dimensions.dpi == self.fonts.get_dpi() {
+        // forcing a ~330ms default-font reresolve on macOS. Skip only when the
+        // metrics are still current: a config reload keeps scale and dpi but
+        // can change font, font_size, line_height or cell_width.
+        let key = super::render_metrics_key(&self.config, dimensions.dpi, font_scale);
+        if key == self.render_metrics_key {
             return;
         }
 
@@ -469,6 +453,7 @@ impl super::TermWindow {
         ) {
             Ok((metrics, _cache_hit)) => {
                 self.render_metrics = metrics;
+                self.render_metrics_key = key;
             }
             Err(err) => {
                 log::error!(
@@ -530,8 +515,8 @@ impl super::TermWindow {
         // change to the tab size.
 
         let config = &self.config;
-        let uses_edge_to_edge_padding = self.layout_uses_edge_to_edge_padding();
-        let user_has_custom_padding = user_has_custom_window_padding_assignment();
+        let user_has_custom_padding = self.window_state.contains(WindowState::HOTKEY_WINDOW)
+            || user_has_custom_window_padding_assignment();
 
         let tab_bar_height = if self.show_tab_bar {
             // Use the real height only when title_font is already cached;
@@ -566,25 +551,35 @@ impl super::TermWindow {
 
             let h_context = DimensionContext {
                 dpi: dimensions.dpi as f32,
-                pixel_max: size.pixel_width as f32,
+                pixel_max: padding_pixel_max(
+                    self.window_state,
+                    self.dimensions.pixel_width,
+                    size.pixel_width,
+                ),
                 pixel_cell: self.render_metrics.cell_size.width as f32,
             };
             let v_context = DimensionContext {
                 dpi: dimensions.dpi as f32,
-                pixel_max: size.pixel_height as f32,
+                pixel_max: padding_pixel_max(
+                    self.window_state,
+                    self.dimensions.pixel_height,
+                    size.pixel_height,
+                ),
                 pixel_cell: self.render_metrics.cell_size.height as f32,
             };
-            let padding_left = config.window_padding.left.evaluate_as_pixels(h_context) as usize;
+            let padding_left = effective_window_padding(config, self.window_state)
+                .left
+                .evaluate_as_pixels(h_context) as usize;
             let (padding_top, padding_bottom) = effective_vertical_padding_with_policy(
                 config,
                 v_context,
                 self.show_tab_bar,
                 self.config.tab_bar_at_bottom,
                 tab_bar_height_px,
-                uses_edge_to_edge_padding,
+                self.window_state,
                 user_has_custom_padding,
             );
-            let padding_right = effective_right_padding(&config, h_context);
+            let padding_right = effective_right_padding(config, h_context, self.window_state);
 
             let pixel_height = (rows * self.render_metrics.cell_size.height as usize)
                 + (padding_top + padding_bottom)
@@ -618,31 +613,43 @@ impl super::TermWindow {
 
             let h_context = DimensionContext {
                 dpi: dimensions.dpi as f32,
-                pixel_max: self.terminal_size.pixel_width as f32,
+                pixel_max: padding_pixel_max(
+                    self.window_state,
+                    self.dimensions.pixel_width,
+                    self.terminal_size.pixel_width,
+                ),
                 pixel_cell: self.render_metrics.cell_size.width as f32,
             };
             let v_context = DimensionContext {
                 dpi: dimensions.dpi as f32,
-                pixel_max: self.terminal_size.pixel_height as f32,
+                pixel_max: padding_pixel_max(
+                    self.window_state,
+                    self.dimensions.pixel_height,
+                    self.terminal_size.pixel_height,
+                ),
                 pixel_cell: self.render_metrics.cell_size.height as f32,
             };
-            let padding_left = config.window_padding.left.evaluate_as_pixels(h_context) as usize;
-            let (mut padding_top, mut padding_bottom) = effective_vertical_padding_with_policy(
+            let padding_left = effective_window_padding(config, self.window_state)
+                .left
+                .evaluate_as_pixels(h_context) as usize;
+            let (padding_top, mut padding_bottom) = effective_vertical_padding_with_policy(
                 config,
                 v_context,
                 self.show_tab_bar,
                 self.config.tab_bar_at_bottom,
                 tab_bar_height_px,
-                uses_edge_to_edge_padding,
+                self.window_state,
                 user_has_custom_padding,
             );
-            let padding_right = effective_right_padding(&config, h_context);
+            let padding_right = effective_right_padding(config, h_context, self.window_state);
 
             // When the AI chat overlay is active on the focused pane, shrink
             // the bottom padding so the chat box sits closer to the window /
             // tab-bar edge. This only affects layout while the overlay is open;
             // closing it triggers a resize that restores the normal padding.
-            if self.has_ai_chat_overlay_on_active_pane() {
+            if !self.window_state.contains(WindowState::HOTKEY_WINDOW)
+                && self.has_ai_chat_overlay_on_active_pane()
+            {
                 let chat_bottom = if self.show_tab_bar { 0 } else { 4 };
                 padding_bottom = padding_bottom.min(chat_bottom);
             }
@@ -662,40 +669,6 @@ impl super::TermWindow {
             let cell_height = self.render_metrics.cell_size.height as usize;
             let rows = avail_height / cell_height;
             let cols = avail_width / self.render_metrics.cell_size.width as usize;
-
-            let row_quantization_slack = avail_height.saturating_sub(rows * cell_height);
-
-            if should_rebalance_maximized_quantization_slack(
-                user_has_custom_padding,
-                uses_edge_to_edge_padding,
-            ) {
-                // Maximized windows use edge-to-edge layout: absorb all slack into top.
-                padding_top = padding_top.saturating_add(row_quantization_slack);
-            } else if should_rebalance_top_tab_visible_bottom_gap(
-                user_has_custom_padding,
-                self.show_tab_bar,
-                self.config.tab_bar_at_bottom,
-                self.layout_is_effective_fullscreen(),
-            ) {
-                let (rebalanced_top, _) = rebalance_top_padding_for_bottom_gap(
-                    padding_top,
-                    padding_bottom,
-                    row_quantization_slack,
-                    TOP_TAB_VISIBLE_BOTTOM_GAP,
-                );
-                padding_top = rebalanced_top;
-            } else if should_rebalance_bottom_tab_quantization_slack(
-                user_has_custom_padding,
-                self.config.tab_bar_at_bottom,
-            ) {
-                let (rebalanced_top, _) = rebalance_top_padding_for_bottom_gap(
-                    padding_top,
-                    padding_bottom,
-                    row_quantization_slack,
-                    BOTTOM_TAB_VISIBLE_MIN_GAP,
-                );
-                padding_top = rebalanced_top;
-            }
 
             let size = TerminalSize {
                 rows,
@@ -727,16 +700,37 @@ impl super::TermWindow {
 
         self.terminal_size = size;
 
-        let live = self.live_resizing;
+        let live = self.resize_state.live_resizing;
         let defer_font_scale_pty_resize =
             !live && has_deferred_font_scale_pty_resize(self.mux_window_id);
         let mux = Mux::get();
         if let Some(window) = mux.get_window(self.mux_window_id) {
             for tab in window.iter() {
+                // A tab a browser is driving keeps the browser's size
+                // through relayouts the Mac does on its own; the window
+                // draws the rows that fit.
+                #[cfg(feature = "remote")]
+                if !kaku_remote::window_relayout_resizes_tab(tab.tab_id().into(), live) {
+                    continue;
+                }
                 if live || defer_font_scale_pty_resize {
                     tab.resize_visual(size);
                 } else {
                     tab.resize(size);
+                }
+                if defer_font_scale_pty_resize {
+                    // Unlike a live drag, zoom steps are discrete, so reflow each
+                    // pane's grid now or the old rows/cols render at the new cell
+                    // size until the PTY is told, which is throttled below.
+                    for pos in tab.iter_panes() {
+                        let _ = pos.pane.resize_visual(TerminalSize {
+                            rows: pos.height,
+                            cols: pos.width,
+                            pixel_width: pos.pixel_width,
+                            pixel_height: pos.pixel_height,
+                            dpi: size.dpi,
+                        });
+                    }
                 }
             }
             for tab in window.iter() {
@@ -748,7 +742,7 @@ impl super::TermWindow {
             }
         };
         if live {
-            self.pending_pty_flush_after_resize = true;
+            self.resize_state.pending_pty_flush_after_resize = true;
         }
         if defer_font_scale_pty_resize {
             self.schedule_deferred_font_scale_pty_resize(window);
@@ -903,7 +897,7 @@ impl super::TermWindow {
     /// the `adjust_window_size_when_changing_font_size` configuration and
     /// revises the scaling/resize change accordingly
     pub fn adjust_font_scale(&mut self, font_scale: f64, window: &Window) {
-        mark_deferred_font_scale_pty_resize(self.mux_window_id, self.current_cell_dimensions());
+        mark_deferred_font_scale_pty_resize(self.mux_window_id);
 
         let adjust_window_size_when_changing_font_size =
             match self.config.adjust_window_size_when_changing_font_size {
@@ -928,23 +922,26 @@ impl super::TermWindow {
             self.apply_dimensions(&dimensions, None, window, true);
         }
 
-        persist_current_font_size(&self.config, self.fonts.get_font_scale());
+        persist_current_font_size(&self.config, self.fonts.get_font_scale(), self.window_state);
     }
 
     pub fn decrease_font_size(&mut self) {
-        self.pending_scale_changes
+        self.resize_state
+            .pending_scale_changes
             .push_back(ScaleChange::Relative(1.0 / 1.1));
         self.apply_pending_scale_changes();
     }
 
     pub fn increase_font_size(&mut self) {
-        self.pending_scale_changes
+        self.resize_state
+            .pending_scale_changes
             .push_back(ScaleChange::Relative(1.1));
         self.apply_pending_scale_changes();
     }
 
     pub fn reset_font_size(&mut self) {
-        self.pending_scale_changes
+        self.resize_state
+            .pending_scale_changes
             .push_back(ScaleChange::Absolute(1.0));
         self.apply_pending_scale_changes();
     }
@@ -989,20 +986,22 @@ impl super::TermWindow {
             pixel_max: self.dimensions.pixel_height as f32,
             pixel_cell: render_metrics.cell_size.height as f32,
         };
-        let padding_left = config.window_padding.left.evaluate_as_pixels(h_context) as usize;
+        let padding_left = effective_window_padding(config, self.window_state)
+            .left
+            .evaluate_as_pixels(h_context) as usize;
         let (padding_top, padding_bottom) = effective_vertical_padding(
             config,
             v_context,
             show_tab_bar,
             config.tab_bar_at_bottom,
             tab_bar_height,
-            self.layout_uses_edge_to_edge_padding(),
+            self.window_state,
         );
 
         let dimensions = Dimensions {
             pixel_width: ((terminal_size.cols as usize * render_metrics.cell_size.width as usize)
                 + padding_left
-                + effective_right_padding(&config, h_context)),
+                + effective_right_padding(config, h_context, self.window_state)),
             pixel_height: ((terminal_size.rows as usize * render_metrics.cell_size.height as usize)
                 + padding_top
                 + padding_bottom) as usize
@@ -1042,20 +1041,29 @@ impl super::TermWindow {
                 dpi: self.dimensions.dpi as f32,
                 pixel_max: self.dimensions.pixel_width as f32,
             },
+            self.window_state,
         )
     }
 }
 
-fn font_size_state_file() -> PathBuf {
+fn font_size_state_name(window_state: WindowState) -> &'static str {
+    if window_state.contains(WindowState::HOTKEY_WINDOW) {
+        ".kaku_hotkey_font_size"
+    } else {
+        ".kaku_font_size"
+    }
+}
+
+fn font_size_state_file(window_state: WindowState) -> PathBuf {
     config::CONFIG_DIRS
         .first()
         .cloned()
         .unwrap_or_else(|| config::HOME_DIR.join(".config").join("kaku"))
-        .join(".kaku_font_size")
+        .join(font_size_state_name(window_state))
 }
 
-fn persist_current_font_size(config: &ConfigHandle, font_scale: f64) {
-    let file_name = font_size_state_file();
+fn persist_current_font_size(config: &ConfigHandle, font_scale: f64, window_state: WindowState) {
+    let file_name = font_size_state_file(window_state);
 
     if (font_scale - 1.0).abs() < 0.0001 {
         if let Err(err) = std::fs::remove_file(&file_name) {
@@ -1096,8 +1104,16 @@ fn persist_current_font_size(config: &ConfigHandle, font_scale: f64) {
     }
 }
 
-pub(super) fn load_persisted_font_scale(config: &ConfigHandle) -> Option<f64> {
-    let file_name = font_size_state_file();
+pub(super) fn load_persisted_font_scale(
+    config: &ConfigHandle,
+    window_state: WindowState,
+) -> Option<f64> {
+    if window_state.contains(WindowState::HOTKEY_WINDOW)
+        && config.macos_global_hotkey_appearance.font_size.is_some()
+    {
+        return None;
+    }
+    let file_name = font_size_state_file(window_state);
     let saved_font_size = std::fs::read_to_string(&file_name)
         .ok()
         .and_then(|s| s.trim().parse::<f64>().ok())?;
@@ -1130,26 +1146,6 @@ pub(super) fn load_persisted_font_scale(config: &ConfigHandle) -> Option<f64> {
 
 /// Visual spacing adjustment for tab bar layouts.
 const VISUAL_SPACING: usize = 4;
-/// When the top tab bar is visible, slightly tighten the top content gap so
-/// the first terminal row doesn't feel too far from the tab strip.
-const TOP_TAB_VISIBLE_TOP_TIGHTENING: usize = 6;
-/// Bottom gap for top-tab layouts when the tab bar is **hidden** (single-tab,
-/// hide-if-only-one-tab mode). A larger value gives comfortable breathing room
-/// when no bar occupies the top of the window.
-/// We set this to 10 to keep single-tab top-tab mode from feeling too tight.
-const TOP_TAB_HIDDEN_BOTTOM_GAP: usize = 10;
-/// Bottom gap for top-tab layouts when the tab bar is visible.
-/// Match the hidden-tab baseline so top-tab windows keep the same content
-/// inset whether the bar is visible or not.
-const TOP_TAB_VISIBLE_BOTTOM_GAP: usize = TOP_TAB_HIDDEN_BOTTOM_GAP;
-/// Minimum gap kept between terminal content and the bottom tab bar while the
-/// bar is visible. Kept small so the bar still feels visually attached to the
-/// content.
-const BOTTOM_TAB_VISIBLE_MIN_GAP: usize = 2;
-/// Baseline gap used when the bottom tab bar is hidden. This avoids the
-/// content feeling glued to the window edge in single-tab mode.
-const BOTTOM_TAB_HIDDEN_GAP: usize = 16;
-
 #[derive(Clone)]
 struct UserPaddingCache {
     path: PathBuf,
@@ -1184,7 +1180,7 @@ fn user_custom_window_padding_config_path() -> PathBuf {
     config::config_file_override().unwrap_or_else(config::user_config_path)
 }
 
-fn user_has_custom_window_padding_assignment() -> bool {
+pub(crate) fn user_has_custom_window_padding_assignment() -> bool {
     static CACHE: OnceLock<Mutex<Option<UserPaddingCache>>> = OnceLock::new();
 
     let path = user_custom_window_padding_config_path();
@@ -1215,17 +1211,35 @@ fn effective_top_padding(base_top: usize, default_top: usize) -> usize {
     }
 }
 
-/// Computes vertical padding used for layout.
-/// Bottom-tab layouts subtract the tab bar height from bottom padding so the
-/// content block remains stable. Top-tab layouts preserve the full top padding
-/// so the gap below the tab bar matches the no-tab baseline.
+pub(crate) fn effective_window_padding(
+    config: &Config,
+    _window_state: WindowState,
+) -> &config::WindowPadding {
+    // Hotkey overrides are resolved before layout, rendering and hit testing.
+    &config.window_padding
+}
+
+pub(crate) fn padding_pixel_max(
+    window_state: WindowState,
+    window_pixels: usize,
+    terminal_pixels: usize,
+) -> f32 {
+    if window_state.contains(WindowState::HOTKEY_WINDOW) {
+        window_pixels as f32
+    } else {
+        terminal_pixels as f32
+    }
+}
+
+/// Computes vertical padding used for layout. Rows rarely fill the height
+/// exactly; `padding_left_top` splits the leftover between top and bottom.
 pub fn effective_vertical_padding(
     config: &Config,
     context: DimensionContext,
     show_tab_bar: bool,
     tab_bar_at_bottom: bool,
     tab_bar_height: usize,
-    is_fullscreen: bool,
+    window_state: WindowState,
 ) -> (usize, usize) {
     effective_vertical_padding_with_policy(
         config,
@@ -1233,7 +1247,7 @@ pub fn effective_vertical_padding(
         show_tab_bar,
         tab_bar_at_bottom,
         tab_bar_height,
-        is_fullscreen,
+        window_state,
         user_has_custom_window_padding_assignment(),
     )
 }
@@ -1244,64 +1258,54 @@ fn effective_vertical_padding_with_policy(
     show_tab_bar: bool,
     tab_bar_at_bottom: bool,
     tab_bar_height: usize,
-    is_edge_to_edge: bool,
+    window_state: WindowState,
     user_has_custom_padding: bool,
 ) -> (usize, usize) {
+    if window_state.contains(WindowState::HOTKEY_WINDOW) {
+        let padding = effective_window_padding(config, window_state);
+        return (
+            padding.top.evaluate_as_pixels(context) as usize,
+            padding.bottom.evaluate_as_pixels(context) as usize,
+        );
+    }
+    let is_edge_to_edge = window_state.contains(WindowState::MAXIMIZED);
     let base_top = config.window_padding.top.evaluate_as_pixels(context) as usize;
     let base_bottom = config.window_padding.bottom.evaluate_as_pixels(context) as usize;
+    let bottom_tab_visible = show_tab_bar && tab_bar_at_bottom;
+
+    // Explicit user padding is used as written; a bottom tab bar sits
+    // inside it.
+    if user_has_custom_padding {
+        let bottom = if bottom_tab_visible {
+            base_bottom.saturating_sub(tab_bar_height)
+        } else {
+            base_bottom
+        };
+        return (base_top, bottom);
+    }
+
+    // Managed padding derives every vertical gap from the top padding.
+    // Keep the full inset below window chrome and half beside a tab bar or
+    // the bottom edge, so a TUI status row does not float above the edge.
     let default_top = config::WindowPadding::default()
         .top
         .evaluate_as_pixels(context) as usize;
+    let outer = effective_top_padding(base_top, default_top);
+    let tab_bar_gap = outer / 2;
 
-    // Respect explicit user padding and only apply Kaku's visual heuristics
-    // for the managed/default padding path.
-    let mut top = if user_has_custom_padding {
-        base_top
+    let top = if show_tab_bar && !tab_bar_at_bottom {
+        tab_bar_gap
     } else {
-        effective_top_padding(base_top, default_top)
+        outer
     };
-
-    // When maximized/fullscreen, eliminate bottom padding so terminal content
-    // fills to the window bottom edge. The quantization slack is redistributed
-    // to the top in the render path (padding_left_top).
-    let mut bottom = if is_edge_to_edge && !user_has_custom_padding {
+    let bottom = if bottom_tab_visible {
+        tab_bar_gap
+    } else if is_edge_to_edge {
+        // Maximized windows run content to the bottom edge.
         0
     } else {
-        base_bottom
+        base_bottom.max(tab_bar_gap)
     };
-
-    // Top-tab visible mode uses a slightly tighter top gap than hidden mode.
-    if !user_has_custom_padding && show_tab_bar && !tab_bar_at_bottom {
-        top = top.saturating_sub(TOP_TAB_VISIBLE_TOP_TIGHTENING);
-    }
-
-    // Bottom-tab layouts subtract the tab bar height from bottom padding to
-    // keep the content block stable. For top-tab layouts we intentionally keep
-    // the full top padding so the tab bar gets the same breathing room as the
-    // no-tab case.
-    if show_tab_bar && tab_bar_at_bottom {
-        bottom = bottom.saturating_sub(tab_bar_height);
-    }
-
-    if !is_edge_to_edge && !user_has_custom_padding && !tab_bar_at_bottom {
-        let gap = if show_tab_bar {
-            TOP_TAB_VISIBLE_BOTTOM_GAP
-        } else {
-            TOP_TAB_HIDDEN_BOTTOM_GAP
-        };
-        bottom = bottom.max(gap);
-    }
-
-    // Keep a tiny baseline gap in bottom-tab layouts so hidden/visible tab-bar
-    // transitions cannot collapse pane content onto the window bottom edge.
-    if !is_edge_to_edge && !user_has_custom_padding && tab_bar_at_bottom {
-        let min_gap = if show_tab_bar {
-            BOTTOM_TAB_VISIBLE_MIN_GAP
-        } else {
-            BOTTOM_TAB_HIDDEN_GAP
-        };
-        bottom = bottom.max(min_gap);
-    }
 
     (top, bottom)
 }
@@ -1310,11 +1314,16 @@ fn effective_vertical_padding_with_policy(
 /// This is needed because the default is 0, but if the user has
 /// enabled the scroll bar then they will expect it to have a reasonable
 /// size unless they've specified differently.
-pub fn effective_right_padding(config: &Config, context: DimensionContext) -> usize {
-    if config.enable_scroll_bar && config.window_padding.right.is_zero() {
+pub fn effective_right_padding(
+    config: &Config,
+    context: DimensionContext,
+    window_state: WindowState,
+) -> usize {
+    let padding = effective_window_padding(config, window_state);
+    if config.enable_scroll_bar && padding.right.is_zero() {
         context.pixel_cell as usize
     } else {
-        config.window_padding.right.evaluate_as_pixels(context) as usize
+        padding.right.evaluate_as_pixels(context) as usize
     }
 }
 
@@ -1324,13 +1333,12 @@ mod tests {
         clear_deferred_font_scale_pty_resize, effective_top_padding,
         effective_vertical_padding_with_policy, finish_deferred_font_scale_pty_resize,
         has_deferred_font_scale_pty_resize, mark_deferred_font_scale_pty_resize,
-        rebalance_top_padding_for_bottom_gap, should_defer_screen_change_scale_update,
+        note_deferred_font_scale_pty_resize, should_defer_screen_change_scale_update,
         should_normalize_fullscreen_state_on_resize,
-        should_preserve_terminal_cells_on_scale_change,
-        should_rebalance_top_tab_visible_bottom_gap, user_custom_window_padding_config_path,
-        DeferredFontScalePtyResizeAction, RowsAndCols,
+        should_preserve_terminal_cells_on_scale_change, user_custom_window_padding_config_path,
     };
-    use config::{Config, ConfigHandle, DimensionContext};
+    use ::window::WindowState;
+    use config::{Config, DimensionContext};
     use std::path::PathBuf;
 
     fn context() -> DimensionContext {
@@ -1341,85 +1349,429 @@ mod tests {
         }
     }
 
-    fn base_vertical_padding(config: &ConfigHandle) -> (usize, usize) {
-        (
-            config.window_padding.top.evaluate_as_pixels(context()) as usize,
-            config.window_padding.bottom.evaluate_as_pixels(context()) as usize,
-        )
+    #[test]
+    fn hotkey_layout_consumes_inherited_window_padding_without_chrome_gaps() {
+        let mut config = Config::default_config();
+        config.window_padding = config::WindowPadding {
+            left: config::Dimension::Pixels(21.0),
+            right: config::Dimension::Pixels(23.0),
+            top: config::Dimension::Pixels(7.0),
+            bottom: config::Dimension::Pixels(9.0),
+        };
+        let state = WindowState::HOTKEY_WINDOW;
+        let padding = super::effective_window_padding(&config, state);
+        assert_eq!(padding.left.evaluate_as_pixels(context()), 21.0);
+        assert_eq!(padding.right.evaluate_as_pixels(context()), 23.0);
+        assert_eq!(
+            effective_vertical_padding_with_policy(
+                &config,
+                context(),
+                false,
+                true,
+                24,
+                state,
+                false
+            ),
+            (7, 9),
+        );
     }
 
     #[test]
-    fn deferred_font_scale_resize_keeps_visual_only_until_cells_stabilize() {
+    fn hotkey_font_size_persistence_does_not_modify_ordinary_state() {
+        assert_eq!(
+            super::font_size_state_name(WindowState::empty()),
+            ".kaku_font_size"
+        );
+        for state in [
+            WindowState::HOTKEY_WINDOW,
+            WindowState::HOTKEY_WINDOW | WindowState::MAXIMIZED,
+        ] {
+            assert_eq!(super::font_size_state_name(state), ".kaku_hotkey_font_size");
+        }
+        let source = include_str!("resize.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        let adjustment = source.split("pub fn adjust_font_scale(").nth(1).unwrap();
+        let adjustment = adjustment
+            .split("pub fn decrease_font_size(")
+            .next()
+            .unwrap();
+        let persistence = adjustment
+            .split("persist_current_font_size(")
+            .nth(1)
+            .unwrap();
+        let persistence = persistence.split(");").next().unwrap();
+        assert!(persistence.contains("&self.config"));
+        assert!(persistence.contains("self.fonts.get_font_scale()"));
+        assert!(persistence.contains("self.window_state"));
+        assert!(source.contains("let file_name = font_size_state_file(window_state);"));
+    }
+
+    #[test]
+    fn font_size_persistence_roundtrip_isolates_drawer_and_ordinary() {
+        let _config = crate::tabbar::test::CONFIG_TEST_LOCK.lock();
+        const FIXTURE_ROOT: &str = "KAKU_TEST_FONT_STATE_ROOT";
+        let Some(root) = std::env::var_os(FIXTURE_ROOT) else {
+            // Lazy config directories must initialize in an isolated process, not race other tests.
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir(dir.path().join("home")).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "termwindow::resize::tests::font_size_persistence_roundtrip_isolates_drawer_and_ordinary",
+                    "--nocapture",
+                ])
+                .env(FIXTURE_ROOT, dir.path())
+                .env("HOME", dir.path().join("home"))
+                .env("XDG_CONFIG_HOME", dir.path().join("config"))
+                .env_remove("XDG_CONFIG_DIRS")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{}\n{}", stdout, stderr);
+            assert!(stdout.contains("1 passed"), "{}", stdout);
+            return;
+        };
+
+        let root = std::path::PathBuf::from(root);
+        assert_eq!(*config::HOME_DIR, root.join("home"));
+        assert_eq!(*config::CONFIG_DIRS, vec![root.join("config/kaku")]);
+        let ordinary_state = WindowState::empty();
+        let drawer_state = WindowState::HOTKEY_WINDOW;
+        let ordinary_file = super::font_size_state_file(ordinary_state);
+        let drawer_file = super::font_size_state_file(drawer_state);
+        for file in [&ordinary_file, &drawer_file] {
+            assert_eq!(file.parent().unwrap(), root.join("config/kaku"));
+        }
+
+        let mut base = Config::default_config();
+        base.font_size = 16.0;
+        config::use_this_configuration(base);
+        let base = config::configuration();
+        super::persist_current_font_size(&base, 1.25, ordinary_state);
+        let ordinary_contents = std::fs::read_to_string(&ordinary_file).unwrap();
+        assert_eq!(ordinary_contents, "20.000\n");
+        super::persist_current_font_size(&base, 1.5, drawer_state);
+        assert_eq!(
+            std::fs::read_to_string(&ordinary_file).unwrap(),
+            ordinary_contents,
+            "drawer writes must not overwrite ordinary zoom"
+        );
+        assert_eq!(std::fs::read_to_string(&drawer_file).unwrap(), "24.000\n");
+        assert_eq!(
+            super::load_persisted_font_scale(&base, ordinary_state),
+            Some(1.25)
+        );
+        assert_eq!(
+            super::load_persisted_font_scale(&base, drawer_state),
+            Some(1.5)
+        );
+
+        let mut changed_base = Config::default_config();
+        changed_base.font_size = 20.0;
+        config::use_this_configuration(changed_base.clone());
+        let inherited = config::configuration();
+        assert_eq!(
+            super::load_persisted_font_scale(&inherited, ordinary_state),
+            Some(1.0)
+        );
+        assert_eq!(
+            super::load_persisted_font_scale(&inherited, drawer_state),
+            Some(1.2)
+        );
+        changed_base.macos_global_hotkey_appearance.font_size = Some(18.0);
+        config::use_this_configuration(changed_base);
+        let explicit = config::configuration();
+        assert_eq!(
+            super::load_persisted_font_scale(&explicit, drawer_state),
+            None,
+            "explicit drawer font size must ignore persisted zoom"
+        );
+        assert_eq!(
+            super::load_persisted_font_scale(&explicit, ordinary_state),
+            Some(1.0)
+        );
+        assert_eq!(std::fs::read_to_string(&drawer_file).unwrap(), "24.000\n");
+        let mut cleared_override = Config::default_config();
+        cleared_override.font_size = 20.0;
+        config::use_this_configuration(cleared_override);
+        assert_eq!(
+            super::load_persisted_font_scale(&config::configuration(), drawer_state),
+            Some(1.2)
+        );
+
+        super::persist_current_font_size(&base, 1.0, drawer_state);
+        assert!(!drawer_file.exists());
+        assert_eq!(
+            std::fs::read_to_string(&ordinary_file).unwrap(),
+            ordinary_contents
+        );
+        super::persist_current_font_size(&base, 1.5, drawer_state);
+        super::persist_current_font_size(&base, 1.0, ordinary_state);
+        assert!(!ordinary_file.exists());
+        assert_eq!(std::fs::read_to_string(&drawer_file).unwrap(), "24.000\n");
+        for value in ["NaN", "0", "257", "invalid"] {
+            std::fs::write(&drawer_file, value).unwrap();
+            assert_eq!(super::load_persisted_font_scale(&base, drawer_state), None);
+        }
+    }
+
+    #[test]
+    fn screen_change_layout_refreshes_even_with_same_dimensions_and_state() {
+        for dimensions_unchanged in [false, true] {
+            for window_state_unchanged in [false, true] {
+                assert!(super::resize_needs_layout_refresh(
+                    dimensions_unchanged,
+                    window_state_unchanged,
+                    true,
+                ));
+                assert_eq!(
+                    super::resize_needs_layout_refresh(
+                        dimensions_unchanged,
+                        window_state_unchanged,
+                        false,
+                    ),
+                    !dimensions_unchanged || !window_state_unchanged,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn screen_change_layout_refresh_guard_is_used_before_loading_os_parameters() {
+        let source = include_str!("resize.rs");
+        let resize = source
+            .split("pub fn resize(")
+            .nth(1)
+            .unwrap()
+            .split("fn flush_all_pane_pty_sizes(")
+            .next()
+            .unwrap();
+        let guard = resize
+            .find("if !resize_needs_layout_refresh(")
+            .expect("resize must use the tested layout-refresh decision");
+        let refresh = resize.find("self.load_os_parameters()").unwrap();
+        assert!(guard < refresh);
+        let guarded_noop = &resize[guard..refresh];
+        assert!(guarded_noop.contains(
+            "dimensions_unchanged,\n            self.window_state == normalized_window_state,\n            screen_changed,"
+        ));
+        assert!(guarded_noop.contains("return;"));
+        assert!(!resize[..guard]
+            .contains("if dimensions_unchanged && self.window_state == normalized_window_state"));
+        assert!(guarded_noop.contains("if was_live_resizing && !live_resizing"));
+        assert!(guarded_noop.contains("self.flush_pending_pty_resize()"));
+        assert!(guarded_noop.contains("self.schedule_silent_config_reload(window)"));
+    }
+
+    #[test]
+    fn hotkey_padding_is_independent_of_ordinary_layout_heuristics() {
+        let mut config = Config::default();
+        config.window_padding = config::WindowPadding {
+            left: config::Dimension::Pixels(40.0),
+            right: config::Dimension::Pixels(50.0),
+            top: config::Dimension::Pixels(40.0),
+            bottom: config::Dimension::Pixels(30.0),
+        };
+        let ordinary_config = config.clone();
+        config.window_padding = config::WindowPadding {
+            left: config::Dimension::Pixels(3.0),
+            right: config::Dimension::Pixels(5.0),
+            top: config::Dimension::Pixels(2.0),
+            bottom: config::Dimension::Pixels(4.0),
+        };
+        for state in [
+            WindowState::HOTKEY_WINDOW,
+            WindowState::HOTKEY_WINDOW | WindowState::MAXIMIZED,
+        ] {
+            for show in [false, true] {
+                for bottom_tab in [false, true] {
+                    for custom in [false, true] {
+                        assert_eq!(
+                            super::effective_vertical_padding_with_policy(
+                                &config,
+                                context(),
+                                show,
+                                bottom_tab,
+                                24,
+                                state,
+                                custom
+                            ),
+                            (2, 4)
+                        );
+                    }
+                }
+            }
+            assert_eq!(
+                super::effective_window_padding(&config, state)
+                    .left
+                    .evaluate_as_pixels(context()),
+                3.0
+            );
+            assert_eq!(super::effective_right_padding(&config, context(), state), 5);
+        }
+        assert_eq!(
+            super::effective_window_padding(&ordinary_config, WindowState::empty())
+                .left
+                .evaluate_as_pixels(context()),
+            40.0
+        );
+        assert_eq!(
+            super::effective_right_padding(&ordinary_config, context(), WindowState::empty()),
+            50
+        );
+        assert_eq!(
+            super::effective_vertical_padding_with_policy(
+                &ordinary_config,
+                context(),
+                false,
+                false,
+                0,
+                WindowState::empty(),
+                true
+            ),
+            (40, 30)
+        );
+    }
+
+    #[test]
+    fn hotkey_padding_supports_zero_and_units_without_visual_gaps() {
+        let mut config = Config::default();
+        config.window_padding = config::WindowPadding {
+            left: config::Dimension::Cells(1.0),
+            right: config::Dimension::Percent(0.01),
+            top: config::Dimension::Points(3.0),
+            bottom: config::Dimension::Pixels(0.0),
+        };
+        let context = DimensionContext {
+            dpi: 192.0,
+            ..context()
+        };
+        assert_eq!(
+            super::effective_vertical_padding_with_policy(
+                &config,
+                context,
+                true,
+                true,
+                24,
+                WindowState::HOTKEY_WINDOW,
+                false
+            ),
+            (8, 0)
+        );
+        assert_eq!(
+            super::effective_window_padding(&config, WindowState::HOTKEY_WINDOW)
+                .left
+                .evaluate_as_pixels(context),
+            16.0
+        );
+        assert_eq!(
+            super::effective_right_padding(&config, context, WindowState::HOTKEY_WINDOW),
+            8
+        );
+    }
+
+    #[test]
+    fn hotkey_zero_padding_stays_zero_without_scrollbar() {
+        let mut config = Config::default();
+        config.window_padding = config::WindowPadding {
+            left: config::Dimension::Pixels(0.0),
+            right: config::Dimension::Pixels(0.0),
+            top: config::Dimension::Pixels(0.0),
+            bottom: config::Dimension::Pixels(0.0),
+        };
+        for show in [false, true] {
+            for bottom in [false, true] {
+                assert_eq!(
+                    super::effective_vertical_padding_with_policy(
+                        &config,
+                        context(),
+                        show,
+                        bottom,
+                        24,
+                        WindowState::HOTKEY_WINDOW,
+                        false
+                    ),
+                    (0, 0)
+                );
+            }
+        }
+        assert_eq!(
+            super::effective_window_padding(&config, WindowState::HOTKEY_WINDOW)
+                .left
+                .evaluate_as_pixels(context()),
+            0.0
+        );
+        assert_eq!(
+            super::effective_right_padding(&config, context(), WindowState::HOTKEY_WINDOW),
+            0
+        );
+        config.enable_scroll_bar = true;
+        assert_eq!(
+            super::effective_right_padding(&config, context(), WindowState::HOTKEY_WINDOW),
+            16
+        );
+    }
+
+    #[test]
+    fn hotkey_percentage_padding_uses_stable_window_bounds() {
+        let percent = config::Dimension::Percent(0.1);
+        for cells_before_or_after_resize in [1000, 800, 640] {
+            let ctx = DimensionContext {
+                pixel_max: super::padding_pixel_max(
+                    WindowState::HOTKEY_WINDOW,
+                    1000,
+                    cells_before_or_after_resize,
+                ),
+                ..context()
+            };
+            assert_eq!(percent.evaluate_as_pixels(ctx), 100.0);
+        }
+        assert_eq!(
+            super::padding_pixel_max(WindowState::empty(), 1000, 800),
+            800.0
+        );
+    }
+
+    #[test]
+    fn deferred_font_scale_resize_throttles_pty_like_tmux() {
         let window_id = usize::MAX - 407;
         clear_deferred_font_scale_pty_resize(window_id);
 
-        let first = mark_deferred_font_scale_pty_resize(
-            window_id,
-            RowsAndCols {
-                rows: 39,
-                cols: 177,
-            },
-        );
-        let second = mark_deferred_font_scale_pty_resize(
-            window_id,
-            RowsAndCols {
-                rows: 35,
-                cols: 168,
-            },
-        );
-
-        assert!(has_deferred_font_scale_pty_resize(window_id));
-        assert_eq!(second.epoch, first.epoch + 1);
-        assert_eq!(
-            second.last_cells,
-            RowsAndCols {
-                rows: 35,
-                cols: 168
-            }
-        );
-
-        assert_eq!(
-            finish_deferred_font_scale_pty_resize(
-                window_id,
-                first.epoch,
-                RowsAndCols {
-                    rows: 35,
-                    cols: 168,
-                },
-            ),
-            DeferredFontScalePtyResizeAction::Stale
-        );
-        assert_eq!(
-            finish_deferred_font_scale_pty_resize(
-                window_id,
-                second.epoch,
-                RowsAndCols {
-                    rows: 30,
-                    cols: 135,
-                },
-            ),
-            DeferredFontScalePtyResizeAction::Keep(super::DeferredFontScalePtyResize {
-                epoch: second.epoch + 1,
-                last_cells: RowsAndCols {
-                    rows: 30,
-                    cols: 135
-                }
-            })
-        );
+        mark_deferred_font_scale_pty_resize(window_id);
         assert!(has_deferred_font_scale_pty_resize(window_id));
 
-        assert_eq!(
-            finish_deferred_font_scale_pty_resize(
-                window_id,
-                second.epoch + 1,
-                RowsAndCols {
-                    rows: 30,
-                    cols: 135,
-                },
-            ),
-            DeferredFontScalePtyResizeAction::Remove
-        );
+        // First step reaches the PTY at once; steps inside the window coalesce.
+        assert!(note_deferred_font_scale_pty_resize(window_id));
+        assert!(!note_deferred_font_scale_pty_resize(window_id));
+        assert!(!note_deferred_font_scale_pty_resize(window_id));
+
+        // Timer: the waiting step is sent and the window stays open.
+        assert!(finish_deferred_font_scale_pty_resize(window_id));
+        assert!(has_deferred_font_scale_pty_resize(window_id));
+
+        // Timer with nothing new: the zoom is over.
+        assert!(!finish_deferred_font_scale_pty_resize(window_id));
         assert!(!has_deferred_font_scale_pty_resize(window_id));
+    }
+
+    #[test]
+    fn deferred_font_scale_resize_reflows_pane_grids_without_pty() {
+        // Each Cmd+/- step must resize every pane's terminal state, or the old
+        // grid renders at the new cell size until the debounce flush.
+        let source = include_str!("resize.rs");
+        let body = source.split("pub fn apply_dimensions(").nth(1).unwrap();
+        let body = body.split("\n    }\n").next().unwrap();
+        let branch = body
+            .split("if defer_font_scale_pty_resize {")
+            .nth(1)
+            .unwrap();
+        let branch = branch.split("for tab in window.iter()").next().unwrap();
+        assert!(branch.contains("tab.iter_panes()"));
+        assert!(branch.contains("pos.pane.resize_visual("));
+        assert!(!branch.contains("pos.pane.resize("));
     }
 
     fn effective_vertical_padding(
@@ -1436,7 +1788,11 @@ mod tests {
             show_tab_bar,
             tab_bar_at_bottom,
             tab_bar_height,
-            is_fullscreen,
+            if is_fullscreen {
+                WindowState::MAXIMIZED
+            } else {
+                WindowState::empty()
+            },
             false,
         )
     }
@@ -1455,21 +1811,13 @@ mod tests {
             show_tab_bar,
             tab_bar_at_bottom,
             tab_bar_height,
-            is_fullscreen,
+            if is_fullscreen {
+                WindowState::MAXIMIZED
+            } else {
+                WindowState::empty()
+            },
             true,
         )
-    }
-
-    #[test]
-    fn top_tab_mode_adjusts_top_even_when_tab_bar_hidden() {
-        let config = ConfigHandle::default_config();
-        let (base_top, base_bottom) = base_vertical_padding(&config);
-
-        let (top, bottom) = effective_vertical_padding(&config, context(), false, false, 24, false);
-
-        assert_eq!(top, base_top + 4);
-        // Tab bar is hidden → use the larger hidden gap.
-        assert_eq!(bottom, base_bottom.max(super::TOP_TAB_HIDDEN_BOTTOM_GAP));
     }
 
     #[test]
@@ -1480,6 +1828,7 @@ mod tests {
 
     #[test]
     fn custom_padding_path_defaults_to_user_config() {
+        let _config = crate::tabbar::test::CONFIG_TEST_LOCK.lock();
         config::clear_config_file_override();
         assert_eq!(
             user_custom_window_padding_config_path(),
@@ -1489,6 +1838,7 @@ mod tests {
 
     #[test]
     fn explicit_override_path_wins_for_custom_padding_detection() {
+        let _config = crate::tabbar::test::CONFIG_TEST_LOCK.lock();
         config::clear_config_file_override();
         let override_path = PathBuf::from("/tmp/kaku-override.lua");
         config::set_config_file_override(&override_path);
@@ -1509,41 +1859,6 @@ mod tests {
     }
 
     #[test]
-    fn top_tab_bar_visible_adjusts_top_and_bottom_padding() {
-        let config = ConfigHandle::default_config();
-        let tab_bar_height = 24;
-        let (base_top, base_bottom) = base_vertical_padding(&config);
-
-        let (with_tab_top, with_tab_bottom) =
-            effective_vertical_padding(&config, context(), true, false, tab_bar_height, false);
-
-        assert_eq!(
-            with_tab_top,
-            base_top + super::VISUAL_SPACING - super::TOP_TAB_VISIBLE_TOP_TIGHTENING
-        );
-        assert_eq!(
-            with_tab_bottom,
-            base_bottom.max(super::TOP_TAB_VISIBLE_BOTTOM_GAP)
-        );
-    }
-
-    #[test]
-    fn top_tab_bar_visible_has_tighter_top_padding_than_hidden() {
-        let config = ConfigHandle::default_config();
-
-        let (hidden_top, hidden_bottom) =
-            effective_vertical_padding(&config, context(), false, false, 24, false);
-        let (visible_top, visible_bottom) =
-            effective_vertical_padding(&config, context(), true, false, 24, false);
-
-        assert_eq!(
-            visible_top + super::TOP_TAB_VISIBLE_TOP_TIGHTENING,
-            hidden_top
-        );
-        assert_eq!(visible_bottom, hidden_bottom);
-    }
-
-    #[test]
     fn top_tab_bar_visible_preserves_explicit_large_bottom_padding() {
         let mut config = Config::default_config();
         config.window_padding.bottom = config::Dimension::Pixels(20.0);
@@ -1560,15 +1875,6 @@ mod tests {
 
         let (_, bottom) =
             effective_vertical_padding_user_custom(&config, context(), false, false, 24, false);
-
-        assert_eq!(bottom, 0);
-    }
-
-    #[test]
-    fn edge_to_edge_top_tab_bar_visible_eliminates_bottom_padding() {
-        let config = ConfigHandle::default_config();
-
-        let (_, bottom) = effective_vertical_padding(&config, context(), true, false, 24, true);
 
         assert_eq!(bottom, 0);
     }
@@ -1596,176 +1902,120 @@ mod tests {
     }
 
     #[test]
-    fn edge_to_edge_top_tab_hidden_eliminates_bottom_padding() {
-        let config = ConfigHandle::default_config();
-
-        let normal = effective_vertical_padding(&config, context(), false, false, 24, false);
-        let edge = effective_vertical_padding(&config, context(), false, false, 24, true);
-
-        // Top padding stays the same; bottom drops to 0.
-        assert_eq!(edge.0, normal.0);
-        assert_eq!(edge.1, 0);
-    }
-
-    #[test]
-    fn edge_to_edge_top_tab_visible_eliminates_bottom_padding() {
-        let config = ConfigHandle::default_config();
-
-        let normal = effective_vertical_padding(&config, context(), true, false, 24, false);
-        let edge = effective_vertical_padding(&config, context(), true, false, 24, true);
-
-        // Top padding stays the same; bottom drops to 0.
-        assert_eq!(edge.0, normal.0);
-        assert_eq!(edge.1, 0);
-    }
-
-    #[test]
-    fn bottom_tab_bar_adjusts_padding_even_when_hidden() {
-        let config = ConfigHandle::default_config();
-        let (base_top, base_bottom) = base_vertical_padding(&config);
-        let (with_bottom_top, with_bottom_bottom) =
-            effective_vertical_padding(&config, context(), false, true, 24, false);
-
-        assert_eq!(with_bottom_top, base_top + 4);
-        assert_eq!(
-            with_bottom_bottom,
-            base_bottom.max(super::BOTTOM_TAB_HIDDEN_GAP)
-        );
-    }
-
-    #[test]
-    fn bottom_tab_bar_hidden_with_zero_padding_keeps_min_gap() {
+    fn managed_padding_derives_every_gap_from_the_top_padding() {
         let mut config = Config::default_config();
-        config.window_padding.bottom = config::Dimension::Pixels(0.0);
-        let (_, bottom) = effective_vertical_padding(&config, context(), false, true, 24, false);
-        assert_eq!(bottom, super::BOTTOM_TAB_HIDDEN_GAP);
+        config.window_padding = config::WindowPadding {
+            left: config::Dimension::Pixels(40.0),
+            right: config::Dimension::Pixels(40.0),
+            top: config::Dimension::Pixels(40.0),
+            bottom: config::Dimension::Pixels(0.0),
+        };
+        for state in [
+            WindowState::empty(),
+            WindowState::FULL_SCREEN,
+            WindowState::MAXIMIZED,
+        ] {
+            let pad = |show, at_bottom| {
+                effective_vertical_padding_with_policy(
+                    &config,
+                    context(),
+                    show,
+                    at_bottom,
+                    58,
+                    state,
+                    false,
+                )
+            };
+            let edge = if state.contains(WindowState::MAXIMIZED) {
+                0
+            } else {
+                20
+            };
+            // The bottom edge uses the same compact gap as a visible bar.
+            assert_eq!(pad(false, true), (40, edge), "{state:?}");
+            assert_eq!(pad(false, false), (40, edge), "{state:?}");
+            assert_eq!(pad(true, true), (40, 20), "{state:?}");
+            assert_eq!(pad(true, false), (20, edge), "{state:?}");
+        }
     }
 
     #[test]
-    fn edge_to_edge_bottom_tab_bar_hidden_eliminates_bottom_padding() {
+    fn managed_padding_keeps_a_larger_explicit_bottom() {
         let mut config = Config::default_config();
-        config.window_padding.bottom = config::Dimension::Pixels(0.0);
-        let (_, bottom) = effective_vertical_padding(&config, context(), false, true, 24, true);
-        assert_eq!(bottom, 0);
+        config.window_padding.top = config::Dimension::Pixels(40.0);
+        config.window_padding.bottom = config::Dimension::Pixels(60.0);
+
+        let (_, bottom) = effective_vertical_padding(&config, context(), false, true, 58, false);
+
+        assert_eq!(bottom, 60);
     }
 
     #[test]
-    fn bottom_tab_bar_visible_zero_height_keeps_min_gap() {
+    fn custom_padding_puts_a_bottom_tab_bar_inside_the_bottom_padding() {
         let mut config = Config::default_config();
-        config.window_padding.bottom = config::Dimension::Pixels(0.0);
-        let (_, bottom) = effective_vertical_padding(&config, context(), true, true, 0, false);
-        assert_eq!(bottom, super::BOTTOM_TAB_VISIBLE_MIN_GAP);
-    }
+        config.window_padding.bottom = config::Dimension::Pixels(40.0);
 
-    #[test]
-    fn bottom_tab_bar_enforces_min_gap() {
-        let tab_bar_height = 24;
-
-        // Default config: saturating_sub gives 0, min-gap floor kicks in.
-        let config = ConfigHandle::default_config();
         let (_, bottom) =
-            effective_vertical_padding(&config, context(), true, true, tab_bar_height, false);
-        assert_eq!(bottom, super::BOTTOM_TAB_VISIBLE_MIN_GAP);
-
-        // Edge-to-edge: bottom drops to 0 (no min gap enforcement).
-        let (_, bottom_edge) =
-            effective_vertical_padding(&config, context(), true, true, tab_bar_height, true);
-        assert_eq!(bottom_edge, 0);
-
-        // Explicit large value: user gets their residual (already above the floor).
-        let mut config2 = Config::default_config();
-        config2.window_padding.bottom = config::Dimension::Pixels(40.0);
-        let (_, bottom2) =
-            effective_vertical_padding(&config2, context(), true, true, tab_bar_height, false);
-        assert_eq!(bottom2, 40usize.saturating_sub(tab_bar_height)); // 16px
-    }
-
-    #[test]
-    fn edge_to_edge_bottom_tab_bar_explicit_zero_eliminates_padding() {
-        let mut config = Config::default_config();
-        config.window_padding.bottom = config::Dimension::Pixels(0.0);
-
-        let (_, bottom) = effective_vertical_padding(&config, context(), true, true, 24, true);
-
-        assert_eq!(bottom, 0);
-    }
-
-    #[test]
-    fn edge_to_edge_bottom_tab_bar_explicit_small_eliminates_padding() {
-        let mut config = Config::default_config();
-        config.window_padding.bottom = config::Dimension::Pixels(2.0);
-
-        let (_, bottom) = effective_vertical_padding(&config, context(), true, true, 24, true);
-
-        assert_eq!(bottom, 0);
+            effective_vertical_padding_user_custom(&config, context(), true, true, 24, false);
+        assert_eq!(bottom, 16);
+        let (_, bottom) =
+            effective_vertical_padding_user_custom(&config, context(), true, true, 24, true);
+        assert_eq!(bottom, 16);
     }
 
     #[test]
     fn normalize_fullscreen_on_unfocused_top_tab_resize_even_with_dim_change() {
         assert!(should_normalize_fullscreen_state_on_resize(
-            false, // top-tab
-            true,  // was fullscreen
-            false, // transient incoming non-fullscreen
-            false, // unfocused
-            false, // dimensions changed
+            false,                  // top-tab
+            true,                   // was fullscreen
+            WindowState::default(), // transient incoming non-fullscreen
+            false,                  // unfocused
+            false,                  // dimensions changed
         ));
     }
 
     #[test]
     fn normalize_fullscreen_on_focused_top_tab_requires_same_dimensions() {
         assert!(should_normalize_fullscreen_state_on_resize(
-            false, true, false, true, true
+            false,
+            true,
+            WindowState::default(),
+            true,
+            true
         ));
         assert!(!should_normalize_fullscreen_state_on_resize(
-            false, true, false, true, false
+            false,
+            true,
+            WindowState::default(),
+            true,
+            false
         ));
     }
 
     #[test]
     fn normalize_fullscreen_disabled_for_bottom_tab() {
         assert!(!should_normalize_fullscreen_state_on_resize(
-            true, true, false, false, true
+            true,
+            true,
+            WindowState::default(),
+            false,
+            true
         ));
     }
 
     #[test]
-    fn rebalance_top_padding_caps_visible_top_tab_bottom_gap() {
-        let (top, shifted) =
-            rebalance_top_padding_for_bottom_gap(18, 4, 12, super::TOP_TAB_VISIBLE_BOTTOM_GAP);
-
-        assert_eq!(top, 24);
-        assert_eq!(shifted, 6);
-    }
-
-    #[test]
-    fn rebalance_top_padding_noop_when_bottom_gap_within_limit() {
-        let (top, shifted) =
-            rebalance_top_padding_for_bottom_gap(18, 4, 4, super::TOP_TAB_VISIBLE_BOTTOM_GAP);
-
-        assert_eq!(top, 18);
-        assert_eq!(shifted, 0);
-    }
-
-    #[test]
-    fn rebalance_applies_only_for_managed_top_tab_visible_non_fullscreen() {
-        assert!(should_rebalance_top_tab_visible_bottom_gap(
-            false, // managed padding
-            true,  // tab bar visible
-            false, // top-tab
-            false, // not fullscreen
-        ));
-        assert!(!should_rebalance_top_tab_visible_bottom_gap(
-            true, true, false, false
-        ));
-        assert!(!should_rebalance_top_tab_visible_bottom_gap(
-            false, false, false, false
-        ));
-        assert!(!should_rebalance_top_tab_visible_bottom_gap(
-            false, true, true, false
-        ));
-        assert!(!should_rebalance_top_tab_visible_bottom_gap(
-            false, true, false, true
-        ));
+    fn hotkey_drawer_never_keeps_the_ordinary_windows_fullscreen_state() {
+        for focused in [false, true] {
+            for same_dimensions in [false, true] {
+                assert!(!should_normalize_fullscreen_state_on_resize(
+                    false,
+                    true,
+                    WindowState::HOTKEY_WINDOW,
+                    focused,
+                    same_dimensions,
+                ));
+            }
+        }
     }
 
     #[test]
@@ -1815,42 +2065,5 @@ mod tests {
         assert!(!should_stabilize_transition_dpi(
             false, false, false, 72, 144
         ));
-    }
-
-    #[test]
-    fn bottom_tab_rebalance_applies_only_for_managed_bottom_tab() {
-        use super::should_rebalance_bottom_tab_quantization_slack;
-        assert!(should_rebalance_bottom_tab_quantization_slack(
-            false, // managed padding
-            true,  // bottom-tab
-        ));
-        assert!(!should_rebalance_bottom_tab_quantization_slack(
-            true, // user custom padding
-            true,
-        ));
-        assert!(!should_rebalance_bottom_tab_quantization_slack(
-            false, // managed padding
-            false, // top-tab - handled by top-tab rebalance
-        ));
-    }
-
-    #[test]
-    fn bottom_tab_rebalance_absorbs_quantization_slack_into_top_padding() {
-        // Simulate: cell_height=23, avail_height=1372, rows=59, slack=15
-        // padding_bottom=2 (BOTTOM_TAB_VISIBLE_MIN_GAP), padding_top=36
-        // bottom_gap = 2 + 15 = 17 > BOTTOM_TAB_VISIBLE_MIN_GAP(2)
-        // shift = 17 - 2 = 15 → padding_top increases by 15, bottom strip eliminated
-        let (top, shifted) =
-            rebalance_top_padding_for_bottom_gap(36, 2, 15, super::BOTTOM_TAB_VISIBLE_MIN_GAP);
-        assert_eq!(shifted, 15);
-        assert_eq!(top, 51);
-    }
-
-    #[test]
-    fn bottom_tab_rebalance_noop_when_no_slack() {
-        let (top, shifted) =
-            rebalance_top_padding_for_bottom_gap(36, 2, 0, super::BOTTOM_TAB_VISIBLE_MIN_GAP);
-        assert_eq!(shifted, 0);
-        assert_eq!(top, 36);
     }
 }

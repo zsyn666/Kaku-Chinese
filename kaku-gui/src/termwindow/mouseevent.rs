@@ -7,13 +7,16 @@ use ::window::{
     MouseButtons as WMB, MouseCursor, MouseEvent, MouseEventKind as WMEK, MousePress, WindowOps,
     WindowState,
 };
-use config::keyassignment::{KeyAssignment, MouseEventTrigger, SpawnTabDomain};
+use config::keyassignment::{
+    ClipboardCopyDestination, ClipboardPasteSource, KeyAssignment, MouseEventTrigger, Pattern,
+    SpawnTabDomain,
+};
 use config::{MouseEventAltScreen, SelectionWheelScrollBehavior};
 use mux::pane::{CachePolicy, Pane, WithPaneLines};
 use mux::tab::SplitDirection;
 use mux::Mux;
 use mux_lua::MuxPane;
-use std::convert::TryInto;
+use std::convert::{TryFrom, TryInto};
 use std::ops::Sub;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -23,12 +26,254 @@ use termwiz::surface::Line;
 use wezterm_dynamic::ToDynamic;
 use wezterm_term::input::{MouseButton, MouseEventKind as TMEK};
 use wezterm_term::{ClickPosition, KeyCode, KeyModifiers, LastMouseClick, StableRowIndex};
+#[cfg(target_os = "macos")]
+use window::os::macos::menu::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MouseDispatchTarget {
     Ui,
     TitleArea,
     Terminal,
+}
+
+fn clear_stale_tab_drag(state: &mut Option<super::TabDragState>, event: &MouseEvent) -> bool {
+    // A missing release must not let the next gesture reuse a tab drag.
+    // Keep Release intact so its handler can settle a completed drag.
+    if matches!(event.kind, WMEK::Press(_))
+        || (matches!(event.kind, WMEK::Move) && event.mouse_buttons != WMB::LEFT)
+    {
+        return state.take().is_some();
+    }
+    false
+}
+
+/// Whether a tab drag still describes the window. The reorder moves the
+/// active tab and reads slot positions taken at the press, so once a keyboard
+/// tab switch, a tab closing with its shell or a new tab changes either, the
+/// drag would move some other tab; it ends instead.
+fn tab_drag_is_current(dragged: usize, tabs_at_press: usize, active: usize, tabs: usize) -> bool {
+    dragged == active && tabs_at_press == tabs
+}
+
+/// How long a displaced neighbor takes to slide into its new slot.
+const TAB_SWAP_SLIDE_MS: u64 = 180;
+/// How long a released tab takes to slide from the pointer into its slot.
+const TAB_SETTLE_SLIDE_MS: u64 = 200;
+
+/// The ease behind every tab slide. `compute_tab_render_offsets` draws
+/// `start_offset * intensity`, so intensity must fall from 1 to 0: all of the
+/// time goes to the out phase (an in phase rises from 0 and played the slide
+/// backwards). With `1 - (1 - t)^3` as the out curve the intensity is
+/// `(1 - t)^3`, quick to leave and soft to land.
+fn tab_slide_ease(duration_ms: u64, start: std::time::Instant) -> crate::colorease::ColorEase {
+    crate::colorease::ColorEase::new(
+        0,
+        config::EasingFunction::Linear,
+        duration_ms,
+        config::EasingFunction::CubicBezier(0.0, 1.0, 1.0, 1.0),
+        Some(start),
+    )
+}
+
+/// How much of a neighbor the dragged tab's leading edge covers before they
+/// swap (maintainer 2026-11-29: at one half the vacated slot sat empty for
+/// too long).
+const TAB_SWAP_OVERLAP: f32 = 0.4;
+/// Pointer travel that counts as a change of heading, so a hand that
+/// trembles over a neighbor does not swap it back and forth.
+const TAB_DRAG_HEADING_SLOP: f32 = 2.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TabDragHeading {
+    Left,
+    Right,
+}
+
+/// Which way the dragged tab is heading: the side `left` moved to from
+/// `anchor` once it has gone past the slop, otherwise the last heading.
+/// Returns the heading and the anchor to measure the next motion from.
+pub(crate) fn tab_drag_heading(
+    anchor: f32,
+    left: f32,
+    last: Option<TabDragHeading>,
+) -> (Option<TabDragHeading>, f32) {
+    if left - anchor >= TAB_DRAG_HEADING_SLOP {
+        (Some(TabDragHeading::Right), left)
+    } else if anchor - left >= TAB_DRAG_HEADING_SLOP {
+        (Some(TabDragHeading::Left), left)
+    } else {
+        (last, anchor)
+    }
+}
+
+/// Each tab's (left x, width) in window pixels, in tab order, captured at the
+/// press and kept in step with the swaps the drag makes. Motion reads it
+/// instead of `ui_items`, which only refresh on the next paint and so still
+/// describe the old order right after a swap.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct TabDragSlots(pub(crate) Vec<(f32, f32)>);
+
+impl TabDragSlots {
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(crate) fn x(&self, idx: usize) -> f32 {
+        self.0.get(idx).map(|&(x, _)| x).unwrap_or(0.0)
+    }
+
+    /// Left edge for the dragged tab: the pointer minus the grab point, kept
+    /// inside the run of tabs so it never slides over the status or the
+    /// new-tab button.
+    pub(crate) fn left_for_pointer(&self, idx: usize, pointer_x: f32, grab_dx: f32) -> Option<f32> {
+        let &(_, width) = self.0.get(idx)?;
+        let &(min, _) = self.0.first()?;
+        let &(last_x, last_width) = self.0.last()?;
+        let max = (last_x + last_width - width).max(min);
+        Some((pointer_x - grab_dx).clamp(min, max))
+    }
+
+    /// The neighbor to swap with once the dragged tab's leading edge covers
+    /// `TAB_SWAP_OVERLAP` of it, looking only the way the tab is heading.
+    /// Below one half a swap would at once qualify to swap back, so the
+    /// heading is what stops the pair trading places while the pointer
+    /// holds still; moving back the other way swaps them back.
+    pub(crate) fn swap_target(
+        &self,
+        idx: usize,
+        left: f32,
+        heading: Option<TabDragHeading>,
+    ) -> Option<usize> {
+        let &(_, width) = self.0.get(idx)?;
+        match heading? {
+            TabDragHeading::Left => {
+                let prev = idx.checked_sub(1)?;
+                let (x, w) = self.0[prev];
+                (left < x + w * (1.0 - TAB_SWAP_OVERLAP)).then_some(prev)
+            }
+            TabDragHeading::Right => {
+                let &(x, w) = self.0.get(idx + 1)?;
+                (left + width > x + w * TAB_SWAP_OVERLAP).then_some(idx + 1)
+            }
+        }
+    }
+
+    /// Swaps two adjacent tabs, keeping the gap between them, and returns
+    /// where the displaced neighbor was relative to its new slot (`from`).
+    pub(crate) fn swap(&mut self, from: usize, to: usize) -> f32 {
+        let (a, b) = (from.min(to), from.max(to));
+        if b >= self.0.len() || b != a + 1 {
+            return 0.0;
+        }
+        let neighbor_old_x = self.0[to].0;
+        let gap = self.0[b].0 - (self.0[a].0 + self.0[a].1);
+        let (wa, wb) = (self.0[a].1, self.0[b].1);
+        self.0[a].1 = wb;
+        self.0[b].1 = wa;
+        self.0[b].0 = self.0[a].0 + wb + gap;
+        neighbor_old_x - self.0[from].0
+    }
+}
+
+fn should_show_terminal_context_menu(
+    event_kind: &WMEK,
+    modifiers: window::Modifiers,
+    bypass_modifiers: window::Modifiers,
+    mouse_grabbed: bool,
+    is_already_captured: bool,
+    has_mouse_assignment: bool,
+) -> bool {
+    matches!(event_kind, WMEK::Press(MousePress::Right))
+        && !is_already_captured
+        && !has_mouse_assignment
+        && (!mouse_grabbed || modifiers.contains(bypass_modifiers))
+}
+
+fn terminal_context_menu_actions(has_selection: bool) -> Vec<(&'static str, KeyAssignment)> {
+    let split = |direction| {
+        KeyAssignment::SplitPane(config::keyassignment::SplitPane {
+            direction,
+            size: Default::default(),
+            command: Default::default(),
+            top_level: false,
+        })
+    };
+
+    let mut actions = Vec::new();
+    // Copy is offered only with a live selection, so users who turn off
+    // copy_on_select still have a mouse path to the clipboard (#558).
+    if has_selection {
+        actions.push((
+            "Copy",
+            KeyAssignment::CopyTo(ClipboardCopyDestination::Clipboard),
+        ));
+    }
+    actions.extend([
+        (
+            "Paste",
+            KeyAssignment::PasteFrom(ClipboardPasteSource::Clipboard),
+        ),
+        ("Search", KeyAssignment::Search(Pattern::default())),
+        (
+            "AI Chat",
+            KeyAssignment::EmitEvent("kaku-ai-chat".to_string()),
+        ),
+        ("Command Palette", KeyAssignment::ActivateCommandPalette),
+        (
+            "Split Left",
+            split(config::keyassignment::PaneDirection::Left),
+        ),
+        (
+            "Split Right",
+            split(config::keyassignment::PaneDirection::Right),
+        ),
+        ("Split Up", split(config::keyassignment::PaneDirection::Up)),
+        (
+            "Split Down",
+            split(config::keyassignment::PaneDirection::Down),
+        ),
+        (
+            "New Tab",
+            KeyAssignment::SpawnTab(SpawnTabDomain::CurrentPaneDomain),
+        ),
+        (
+            "Close Pane",
+            KeyAssignment::CloseCurrentPane { confirm: false },
+        ),
+        (
+            "Close Tab",
+            KeyAssignment::CloseCurrentTab { confirm: false },
+        ),
+    ]);
+    actions
+}
+
+/// Right-click menu for a tab in the tab bar. Closing a tab otherwise needs a
+/// middle button or the keyboard, which pointer-only setups such as touch over
+/// remote desktop do not have. Picking Close from a context menu (a right
+/// click or a long press) is already a deliberate choice, so the close items
+/// here and in the terminal menu skip the running-process confirmation.
+fn tab_context_menu_actions() -> [(&'static str, KeyAssignment); 3] {
+    [
+        (
+            "New Tab",
+            KeyAssignment::SpawnTab(SpawnTabDomain::CurrentPaneDomain),
+        ),
+        ("Tab Navigator", KeyAssignment::ShowTabNavigator),
+        (
+            "Close Tab",
+            KeyAssignment::CloseCurrentTab { confirm: false },
+        ),
+    ]
+}
+
+/// Context-menu items deliberately have no AppKit keyEquivalent. Kaku's
+/// configurable InputMap remains the shortcut source of truth.
+#[cfg(target_os = "macos")]
+fn pane_action_menu_item(title: &str, action: KeyAssignment, pane_id: usize) -> MenuItem {
+    let item = MenuItem::new_with(title, Some(sel!(kakuPerformKeyAssignment:)), "");
+    item.set_represented_item(RepresentedItem::KeyAssignmentForPane { action, pane_id });
+    item
 }
 
 /// Per-window state describing in-flight window-level drag interactions
@@ -48,6 +293,81 @@ pub(crate) struct WindowDragState {
     /// True for the duration of the click-press that brought this window
     /// into focus, so we can ignore the corresponding release.
     pub is_click_to_focus: bool,
+}
+
+/// Per-window mouse input state: pointer position, held buttons, capture,
+/// click counting, and UI hover tracking. Bundled to keep the `TermWindow`
+/// field list shorter.
+pub(crate) struct MouseInputState {
+    pub last_ui_item: Option<UIItem>,
+    pub last_mouse_coords: (usize, i64),
+    pub current_mouse_event: Option<MouseEvent>,
+    pub current_mouse_buttons: Vec<MousePress>,
+    pub current_mouse_capture: Option<MouseCapture>,
+    /// True while the held left button is driving a terminal text selection,
+    /// i.e. the press/drag actually resolved to a SelectTextAtMouseCursor or
+    /// ExtendSelectionToMouseCursor assignment. A left press forwarded to a
+    /// mouse-reporting application (claude code, vim, tmux with mouse on)
+    /// leaves this false so wheel events are not hijacked into
+    /// selection-extension (#455).
+    pub selection_drag_active: bool,
+    /// Keeps track of double and triple clicks
+    pub last_mouse_click: Option<LastMouseClick>,
+    /// Button of a press that reached the tab bar through the touch band
+    /// above it. The rest of that gesture belongs to the tab bar, so its
+    /// motion and release must not fall through to terminal selection.
+    pub touch_band_press: Option<MousePress>,
+    /// A plain left press that may still become a long press (touch.rs).
+    pub long_press: Option<super::touch::LongPress>,
+    /// The right click a finished long press turns into, delivered right
+    /// after the release that ended it.
+    pub long_press_replay: Option<MouseEvent>,
+    /// Set while that right click runs, so its menu opens at touch size.
+    pub menu_from_long_press: bool,
+}
+
+impl Default for MouseInputState {
+    fn default() -> Self {
+        Self {
+            last_ui_item: None,
+            last_mouse_coords: (0, -1),
+            current_mouse_event: None,
+            current_mouse_buttons: vec![],
+            current_mouse_capture: None,
+            selection_drag_active: false,
+            last_mouse_click: None,
+            touch_band_press: None,
+            long_press: None,
+            long_press_replay: None,
+            menu_from_long_press: false,
+        }
+    }
+}
+
+impl MouseInputState {
+    pub(super) fn tab_bar_mouse_column(
+        &self,
+        top: f32,
+        height: f32,
+        cell_width: usize,
+        use_fancy_tab_bar: bool,
+    ) -> Option<usize> {
+        let event = self.current_mouse_event.as_ref()?;
+        let y = event.coords.y as f32;
+        if y < top || y >= top + height {
+            return None;
+        }
+        // The fancy bar's title callback keeps its old coordinates; its elements
+        // are not laid out on the terminal cell grid.
+        if use_fancy_tab_bar {
+            return Some(self.last_mouse_coords.0);
+        }
+        // The retro bar is drawn from the window's left edge, while terminal
+        // columns include content padding and selection rounding.
+        usize::try_from(event.coords.x)
+            .ok()?
+            .checked_div(cell_width)
+    }
 }
 
 fn mouse_dispatch_target(
@@ -80,9 +400,60 @@ fn tab_bar_item_starts_window_drag(item: TabBarItem) -> bool {
     )
 }
 
-fn should_use_manual_window_drag(window_state: WindowState) -> bool {
-    cfg!(target_os = "macos")
-        && !window_state.intersects(WindowState::FULL_SCREEN | WindowState::MAXIMIZED)
+/// How far a press may land above a bottom tab bar and still hit a tab in
+/// Touch Mode. The retro bar is one glyph row (about 22pt at 2x), which is
+/// hard to hit with a finger over remote desktop; this keeps the visuals and
+/// widens the target into the bottom of the last terminal row.
+const BOTTOM_TAB_BAR_TOUCH_EXTENSION_PT: usize = 12;
+
+/// How many pixels of the last terminal row the bottom tab bar band claims.
+/// Only Touch Mode reaches into the row: with a mouse, a click on the lower
+/// half of the last row belongs to the terminal (#606), so the band is just
+/// the padding strip between the row and the bar.
+fn bottom_tab_bar_touch_extension_px(touch_mode: bool, dpi: usize) -> isize {
+    if !touch_mode {
+        return 0;
+    }
+    #[cfg(target_os = "macos")]
+    let base_dpi: usize = 72;
+    (BOTTOM_TAB_BAR_TOUCH_EXTENSION_PT * dpi / base_dpi).max(BOTTOM_TAB_BAR_TOUCH_EXTENSION_PT)
+        as isize
+}
+
+/// Maps a press just above a bottom tab bar onto the bar's top edge. The band
+/// covers the padding strip between the last terminal row and the bar, plus
+/// `extension` pixels of the last row itself.
+fn bottom_tab_bar_touch_y(
+    y: isize,
+    bar_top: isize,
+    terminal_bottom: isize,
+    extension: isize,
+) -> Option<isize> {
+    let band_top = bar_top.min(terminal_bottom) - extension;
+    (y >= band_top && y < bar_top).then_some(bar_top)
+}
+
+/// Only a plain left press (a tap) is widened. A middle press there is a
+/// paste into the last row and a right press is its context menu; neither
+/// may turn into closing or opening a tab.
+fn press_takes_touch_extension(kind: &WMEK, modifiers: window::Modifiers) -> bool {
+    matches!(kind, WMEK::Press(MousePress::Left)) && modifiers.remove_positional_mods().is_empty()
+}
+
+/// Only tabs and the new-tab button take the widened target. Status and
+/// empty bar regions start a window drag, which must never begin from inside
+/// the terminal.
+fn tab_bar_item_takes_touch_extension(item: &UIItemType) -> bool {
+    matches!(
+        item,
+        UIItemType::TabBar(TabBarItem::Tab { .. } | TabBarItem::NewTabButton)
+    )
+}
+
+fn should_use_manual_window_drag(_window_state: WindowState) -> bool {
+    // AppKit owns edge tiling and drag tracking. Other platforms already used
+    // their native drag path; changing macOS must not enable manual drag there.
+    false
 }
 
 fn should_use_native_maximized_window_drag(window_state: WindowState) -> bool {
@@ -261,10 +632,10 @@ impl super::TermWindow {
     const TAB_DRAG_THRESHOLD: isize = 6;
 
     fn finish_mouse_release(&mut self, press: MousePress) {
-        self.current_mouse_capture = None;
-        self.current_mouse_buttons.retain(|p| p != &press);
+        self.mouse.current_mouse_capture = None;
+        self.mouse.current_mouse_buttons.retain(|p| p != &press);
         if press == MousePress::Left {
-            self.selection_drag_active = false;
+            self.mouse.selection_drag_active = false;
         }
     }
 
@@ -310,7 +681,7 @@ impl super::TermWindow {
                 // points at a different StableRowIndex, so recompute it and
                 // refresh `pane_state.mouse_terminal_coords` so that the
                 // selection-extension helper picks up the post-scroll target.
-                let (_, mouse_screen_row) = self.last_mouse_coords;
+                let (_, mouse_screen_row) = self.mouse.last_mouse_coords;
                 let dims = pane.get_dimensions();
                 let new_stable_row = self.effective_viewport(pane).unwrap_or(dims.physical_top)
                     + mouse_screen_row as StableRowIndex;
@@ -329,11 +700,39 @@ impl super::TermWindow {
     }
 
     fn start_tab_drag(&mut self, tab_idx: usize, start_event: MouseEvent) {
+        if self.config.debug_key_events {
+            log::info!(
+                "tab_drag press index={} coords={:?} fullscreen={} rect={:?}",
+                tab_idx,
+                start_event.coords,
+                self.window_state.contains(WindowState::FULL_SCREEN),
+                self.tab_ui_item(tab_idx)
+                    .map(|item| (item.x, item.y, item.width, item.height))
+            );
+        }
+        let tab_x = self
+            .tab_ui_item(tab_idx)
+            .map(|item| item.x as f32)
+            .unwrap_or(start_event.coords.x as f32);
+        let grab_dx = start_event.coords.x as f32 - tab_x;
+        let slots = TabDragSlots(
+            (0..=self.last_tab_index().unwrap_or(0))
+                .map_while(|idx| {
+                    self.tab_ui_item(idx)
+                        .map(|item| (item.x as f32, item.width as f32))
+                })
+                .collect(),
+        );
         self.tab_drag_state = Some(super::TabDragState {
             tab_idx,
+            tab_count: self.last_tab_index().map_or(0, |last| last + 1),
             start_event,
             has_dragged: false,
             drag_offset_x: 0.0,
+            grab_dx,
+            slots,
+            heading: None,
+            heading_anchor: tab_x,
         });
     }
 
@@ -354,28 +753,6 @@ impl super::TermWindow {
         })
     }
 
-    fn drag_tab_target_idx(&self, current_tab_idx: usize, cursor_x: isize) -> Option<usize> {
-        if let Some(prev_idx) = current_tab_idx.checked_sub(1) {
-            if let Some(prev) = self.tab_ui_item(prev_idx) {
-                let prev_mid_x = prev.x as isize + prev.width as isize / 2;
-                if cursor_x < prev_mid_x {
-                    return Some(prev_idx);
-                }
-            }
-        }
-
-        if current_tab_idx < self.last_tab_index()? {
-            if let Some(next) = self.tab_ui_item(current_tab_idx + 1) {
-                let next_mid_x = next.x as isize + next.width as isize / 2;
-                if cursor_x > next_mid_x {
-                    return Some(current_tab_idx + 1);
-                }
-            }
-        }
-
-        None
-    }
-
     fn begin_tab_rename(&mut self, tab_idx: usize, item: UIItem) -> anyhow::Result<()> {
         let mux = Mux::get();
         let window = mux
@@ -392,18 +769,74 @@ impl super::TermWindow {
         Ok(())
     }
 
+    /// Keyboard entry to the same inline editor as double-clicking a tab.
+    /// With no tab item to anchor to (bar hidden for a single tab, or
+    /// disabled), the editor is centered on the row the bar would occupy.
+    /// `ui_items` come from the last paint, so a slot not drawn as the
+    /// active tab (a move or close ran since) uses that fallback too rather
+    /// than opening over another tab's rectangle.
+    pub(crate) fn begin_active_tab_rename(&mut self) -> anyhow::Result<()> {
+        let tab_idx = Mux::get()
+            .get_window(self.mux_window_id)
+            .ok_or_else(|| anyhow::anyhow!("no such window"))?
+            .get_active_idx();
+        let painted_active = self.tab_ui_item(tab_idx).filter(|item| {
+            matches!(
+                item.item_type,
+                UIItemType::TabBar(TabBarItem::Tab { active: true, .. })
+            )
+        });
+        let item = match painted_active {
+            Some(item) => item,
+            None => {
+                let height = self.tab_bar_pixel_height()?;
+                UIItem {
+                    x: self.dimensions.pixel_width / 2,
+                    y: self.tab_bar_y(height) as usize,
+                    width: 0,
+                    height: height as usize,
+                    item_type: UIItemType::TabBar(TabBarItem::Tab {
+                        tab_idx,
+                        active: true,
+                    }),
+                }
+            }
+        };
+        self.begin_tab_rename(tab_idx, item)
+    }
+
     fn drag_tab(&mut self, event: &MouseEvent, context: &dyn WindowOps) -> bool {
         let Some(mut state) = self.tab_drag_state.take() else {
             return false;
         };
 
         if event.mouse_buttons != WMB::LEFT {
-            self.tab_drag_state = Some(state);
+            return false;
+        }
+
+        let window_now = Mux::get()
+            .get_window(self.mux_window_id)
+            .map(|window| (window.get_active_idx(), window.len()));
+        if !window_now.is_some_and(|(active, tabs)| {
+            tab_drag_is_current(state.tab_idx, state.tab_count, active, tabs)
+        }) {
+            context.set_cursor(Some(MouseCursor::Arrow));
+            context.invalidate();
             return false;
         }
 
         let delta_x = (event.coords.x - state.start_event.coords.x).abs();
         let delta_y = (event.coords.y - state.start_event.coords.y).abs();
+        if self.config.debug_key_events {
+            log::info!(
+                "tab_drag motion index={} coords={:?} delta=({}, {}) started={}",
+                state.tab_idx,
+                event.coords,
+                delta_x,
+                delta_y,
+                state.has_dragged
+            );
+        }
         if !state.has_dragged && delta_x.max(delta_y) < Self::TAB_DRAG_THRESHOLD {
             self.tab_drag_state = Some(state);
             return true;
@@ -412,110 +845,143 @@ impl super::TermWindow {
         state.has_dragged = true;
         context.set_cursor(Some(MouseCursor::Grabbing));
 
-        // Update drag offset for real-time visual feedback
-        state.drag_offset_x = (event.coords.x - state.start_event.coords.x) as f32;
+        // The tab's left edge follows the pointer minus the grab point, kept
+        // inside the run of tabs. Positions come from the drag's own slot
+        // model: ui_items only refresh on the next paint, so after a swap
+        // they still describe the old order.
+        let Some(left) =
+            state
+                .slots
+                .left_for_pointer(state.tab_idx, event.coords.x as f32, state.grab_dx)
+        else {
+            self.tab_drag_state = Some(state);
+            return true;
+        };
 
-        let target_idx = self.drag_tab_target_idx(state.tab_idx, event.coords.x);
+        let (heading, anchor) = tab_drag_heading(state.heading_anchor, left, state.heading);
+        state.heading = heading;
+        state.heading_anchor = anchor;
 
-        if let Some(target_idx) = target_idx {
-            if target_idx != state.tab_idx {
-                if let Err(err) = self.move_tab(target_idx) {
-                    log::debug!("move_tab({target_idx}) failed while dragging tab: {err:#}");
-                } else {
-                    // Trigger neighbor animation
-                    self.start_tab_swap_animation(state.tab_idx, target_idx);
-
-                    state.tab_idx = target_idx;
-                    // Adjust start_event.coords.x so drag_offset_x is relative to new position
-                    if let Some(new_item) = self.tab_ui_item(target_idx) {
-                        state.start_event.coords.x = new_item.x as isize;
-                    }
-                    context.invalidate();
-                }
+        let mut moved = false;
+        // A fast flick can cross several tabs between two motion events.
+        for _ in 0..state.slots.len() {
+            let Some(target_idx) = state.slots.swap_target(state.tab_idx, left, heading) else {
+                break;
+            };
+            if self.config.debug_key_events {
+                log::info!(
+                    "tab_drag reorder from={} to={} coords={:?}",
+                    state.tab_idx,
+                    target_idx,
+                    event.coords
+                );
             }
+            if let Err(err) = self.move_tab(target_idx) {
+                log::debug!("move_tab({target_idx}) failed while dragging tab: {err:#}");
+                break;
+            }
+            // The displaced neighbor now lives at the dragged tab's old index.
+            let drawn = self.tab_slide_offset(target_idx);
+            let neighbor_start = state.slots.swap(state.tab_idx, target_idx) + drawn;
+            self.start_tab_swap_animation(state.tab_idx, neighbor_start);
+            state.tab_idx = target_idx;
+            moved = true;
+        }
+        if moved {
+            // Rebuild the bar now so the next paint draws the new order; the
+            // offsets below are keyed by the new indices.
+            self.update_title_impl();
         }
 
-        // Invalidate even without swap to update dragged tab position
+        state.drag_offset_x = (left - state.slots.x(state.tab_idx)).round();
         context.invalidate();
 
         self.tab_drag_state = Some(state);
         true
     }
 
-    fn start_tab_swap_animation(&mut self, old_idx: usize, new_idx: usize) {
-        use crate::colorease::ColorEase;
-        use config::EasingFunction;
-        use std::cell::RefCell;
-        use std::rc::Rc;
-        use std::time::Instant;
-
-        let Some(old_item) = self.tab_ui_item(old_idx) else {
-            return;
-        };
-        let Some(new_item) = self.tab_ui_item(new_idx) else {
-            return;
-        };
-
-        let swap_distance = (new_item.x as f32 - old_item.x as f32).abs();
-
-        // After move_tab(), the displaced neighbor sits at old_idx. To make it
-        // appear to slide from its old position (new_idx) toward old_idx:
-        // - dragged right (new_idx > old_idx): neighbor came from the right, so
-        //   initial offset is positive (starts to the right of its new slot).
-        // - dragged left (new_idx < old_idx): neighbor came from the left, so
-        //   initial offset is negative (starts to the left of its new slot).
-        let start_offset = if new_idx > old_idx {
-            swap_distance
-        } else {
-            -swap_distance
-        };
-
-        let ease = Rc::new(RefCell::new(ColorEase::new(
-            150,
-            EasingFunction::EaseOut,
-            0,
-            EasingFunction::Linear,
-            Some(Instant::now()),
-        )));
-
-        // Animate the neighbor, which now lives at old_idx.
-        self.tab_position_animations
-            .insert(old_idx, (start_offset, ease));
+    /// Slides the neighbor that a swap displaced from where it was drawn
+    /// (`start_offset` from its new slot) into that slot.
+    fn start_tab_swap_animation(&mut self, neighbor_idx: usize, start_offset: f32) {
+        self.start_tab_slide(neighbor_idx, start_offset, TAB_SWAP_SLIDE_MS);
     }
 
+    /// Slides a released tab from where the drag left it into its slot.
     fn start_tab_settle_animation(&mut self, tab_idx: usize, current_offset: f32) {
-        use crate::colorease::ColorEase;
-        use config::EasingFunction;
+        self.start_tab_slide(tab_idx, current_offset, TAB_SETTLE_SLIDE_MS);
+    }
+
+    fn start_tab_slide(&mut self, tab_idx: usize, start_offset: f32, duration_ms: u64) {
         use std::cell::RefCell;
-        use std::rc::Rc;
         use std::time::Instant;
 
-        if current_offset.abs() < 1.0 {
+        if start_offset.abs() < 1.0 {
+            self.tab_position_animations.remove(&tab_idx);
             return;
         }
-
-        let ease = Rc::new(RefCell::new(ColorEase::new(
-            120,
-            EasingFunction::EaseOut,
-            0,
-            EasingFunction::Linear,
-            Some(Instant::now()),
-        )));
-
-        // Animate from current_offset back to 0.
-        // start_offset is the actual drag position; the animation interpolates
-        // start_offset * intensity → 0, so the tab springs back from where it is.
+        let ease = Rc::new(RefCell::new(tab_slide_ease(duration_ms, Instant::now())));
         self.tab_position_animations
-            .insert(tab_idx, (current_offset, ease));
+            .insert(tab_idx, (start_offset, ease));
     }
 
-    fn resolve_ui_item(&self, event: &MouseEvent) -> Option<UIItem> {
+    /// Where the tab at `tab_idx` is drawn now relative to its slot, while a
+    /// slide is running; a swap that catches a sliding neighbor starts its
+    /// next slide from there instead of jumping.
+    fn tab_slide_offset(&self, tab_idx: usize) -> f32 {
+        self.tab_position_animations
+            .get(&tab_idx)
+            .and_then(|(start, ease)| {
+                ease.borrow_mut()
+                    .intensity_one_shot()
+                    .map(|(intensity, _)| start * intensity)
+            })
+            .unwrap_or(0.0)
+    }
+
+    pub(super) fn resolve_ui_item(&self, event: &MouseEvent) -> Option<UIItem> {
         let x = event.coords.x;
         let y = event.coords.y;
         self.ui_items
             .iter()
             .rev()
             .find(|item| item.hit_test(x, y))
+            .cloned()
+    }
+
+    /// Resolves a plain left press (a tap) in the padding just above a bottom
+    /// tab bar, or in Touch Mode also the bottom of the last row, to the tab
+    /// under it. Middle and right presses stay with the terminal, so a
+    /// middle-click paste on the last row can never close a tab. Hover, wheel,
+    /// modified clicks and gestures already owned by the terminal keep their
+    /// normal routing.
+    fn resolve_bottom_tab_bar_touch_item(
+        &self,
+        event: &MouseEvent,
+        terminal_bottom: isize,
+    ) -> Option<UIItem> {
+        if !self.show_tab_bar
+            || !self.config.tab_bar_at_bottom
+            || !press_takes_touch_extension(&event.kind, event.modifiers)
+            || self.mouse.current_mouse_capture.is_some()
+        {
+            return None;
+        }
+        let bar_top = self
+            .ui_items
+            .iter()
+            .filter(|item| matches!(item.item_type, UIItemType::TabBar(_)))
+            .map(|item| item.y)
+            .min()? as isize;
+        let extension = bottom_tab_bar_touch_extension_px(self.touch_mode, self.dimensions.dpi);
+        let y = bottom_tab_bar_touch_y(event.coords.y, bar_top, terminal_bottom, extension)?;
+        self.ui_items
+            .iter()
+            .rev()
+            .find(|item| {
+                // Probe at each item's own top: fancy tabs sit below the bar top.
+                tab_bar_item_takes_touch_extension(&item.item_type)
+                    && item.hit_test(event.coords.x, y.max(item.y as isize))
+            })
             .cloned()
     }
 
@@ -545,12 +1011,32 @@ impl super::TermWindow {
 
     pub fn mouse_event_impl(&mut self, event: MouseEvent, context: &dyn WindowOps) {
         log::trace!("{:?}", event);
+        if clear_stale_tab_drag(&mut self.tab_drag_state, &event) {
+            context.invalidate();
+        }
+        if self.config.debug_key_events && matches!(event.kind, WMEK::Press(_) | WMEK::Release(_)) {
+            // Remote desktop clients map touch gestures to clicks in their own
+            // ways (a long press may arrive as Ctrl+click or a plain press), so
+            // log what actually arrives alongside the key events.
+            log::info!(
+                "mouse_event {:?} mods={:?} buttons={:?} clicks={} coords={:?}",
+                event.kind,
+                event.modifiers,
+                event.mouse_buttons,
+                event.platform_click_count,
+                event.coords
+            );
+        }
+        #[cfg(feature = "remote")]
+        if matches!(event.kind, WMEK::Press(_)) {
+            self.reclaim_active_tab_size();
+        }
         let pane = match self.get_active_pane_or_overlay() {
             Some(pane) => pane,
             None => return,
         };
 
-        self.current_mouse_event.replace(event.clone());
+        self.mouse.current_mouse_event.replace(event.clone());
         self.update_scrollbar_hovering(&pane, context);
         // Mouse interaction should cancel any synthetic prompt-selection state
         // tracked from keyboard shortcuts (Cmd+A/Shift+Arrow, etc).
@@ -558,10 +1044,10 @@ impl super::TermWindow {
 
         if matches!(event.kind, WMEK::VertWheel(_) | WMEK::HorzWheel(_)) {
             if let Some(action) = wheel_during_terminal_selection_action(
-                self.current_mouse_capture.as_ref(),
-                &self.current_mouse_buttons,
+                self.mouse.current_mouse_capture.as_ref(),
+                &self.mouse.current_mouse_buttons,
                 event.mouse_buttons,
-                self.selection_drag_active,
+                self.mouse.selection_drag_active,
                 self.config.selection_wheel_scroll_behavior,
             ) {
                 self.handle_wheel_during_terminal_selection(action, &event, &pane, context);
@@ -571,11 +1057,7 @@ impl super::TermWindow {
 
         let border = self.get_os_border();
 
-        let first_line_offset = if self.show_tab_bar && !self.config.tab_bar_at_bottom {
-            self.tab_bar_pixel_height().unwrap_or(0.) as isize
-        } else {
-            border.top.get() as isize
-        };
+        let first_line_offset = self.terminal_first_row_offset() as isize;
 
         let (padding_left, padding_top) = self.padding_left_top();
         let terminal_origin_y = first_line_offset + padding_top as isize;
@@ -620,11 +1102,14 @@ impl super::TermWindow {
             x_pixel_offset = x_pixel_offset.max(0) % self.render_metrics.cell_size.width;
         }
 
-        self.last_mouse_coords = (x, y);
+        self.mouse.last_mouse_coords = (x, y);
 
         // Keep modal focus exclusive: forward all mouse events to it and stop
         // routing into pane/tab UI while active.
         if let Some(modal) = self.get_modal() {
+            // The modal owns this gesture; a press that opened it, or one that
+            // dismisses it, must not turn into a long press on release.
+            self.mouse.long_press = None;
             if let WMEK::Release(press) = &event.kind {
                 self.finish_mouse_release(*press);
             }
@@ -645,6 +1130,8 @@ impl super::TermWindow {
             return;
         }
 
+        self.track_long_press(&event);
+
         let mut capture_mouse = false;
         let release_button = match &event.kind {
             WMEK::Release(press) => Some(*press),
@@ -653,6 +1140,10 @@ impl super::TermWindow {
 
         match event.kind {
             WMEK::Release(ref press) => {
+                let ends_touch_band_press = self.mouse.touch_band_press == Some(*press);
+                if ends_touch_band_press {
+                    self.mouse.touch_band_press = None;
+                }
                 if press == &MousePress::Left && self.window_drag.edge_drag_in_progress {
                     self.window_drag.edge_drag_in_progress = false;
                     self.finish_mouse_release(*press);
@@ -695,11 +1186,16 @@ impl super::TermWindow {
                         return;
                     }
                 }
+                if ends_touch_band_press {
+                    self.finish_mouse_release(*press);
+                    return;
+                }
             }
 
             WMEK::Press(ref press) => {
                 // If a previous edge drag never received its Release, reset now.
                 self.window_drag.edge_drag_in_progress = false;
+                self.mouse.touch_band_press = None;
                 capture_mouse = true;
 
                 // Perform click counting
@@ -719,18 +1215,18 @@ impl super::TermWindow {
                     y_pixel_offset,
                 };
 
-                let click = match self.last_mouse_click.take() {
+                let click = match self.mouse.last_mouse_click.take() {
                     None => LastMouseClick::new(button, click_position),
                     Some(click) => click.add(button, click_position),
                 };
-                self.last_mouse_click = Some(click);
-                self.current_mouse_buttons.retain(|p| p != press);
-                self.current_mouse_buttons.push(*press);
+                self.mouse.last_mouse_click = Some(click);
+                self.mouse.current_mouse_buttons.retain(|p| p != press);
+                self.mouse.current_mouse_buttons.push(*press);
                 if press == &MousePress::Left {
                     // Re-evaluated by the binding lookup for this press; a
                     // press that is forwarded to a mouse-reporting app must
                     // not inherit a stale selection-drag state (#455).
-                    self.selection_drag_active = false;
+                    self.mouse.selection_drag_active = false;
                 }
 
                 if press == &MousePress::Left
@@ -744,7 +1240,7 @@ impl super::TermWindow {
                     // rather than first_line_offset so the band of top
                     // padding above row 0 isn't claimed as draggable; that
                     // band is part of the terminal pane (#356, 3-finger drag).
-                    self.current_mouse_capture = Some(MouseCapture::UI);
+                    self.mouse.current_mouse_capture = Some(MouseCapture::UI);
                     self.window_drag.is_window_dragging = true;
                 }
             }
@@ -757,7 +1253,7 @@ impl super::TermWindow {
                     if event.mouse_buttons != WMB::LEFT {
                         self.window_drag.position = None;
                         self.window_drag.is_window_dragging = false;
-                        self.current_mouse_capture = None;
+                        self.mouse.current_mouse_capture = None;
                     } else {
                         // Dragging the window: apply the screen-space delta
                         // since the anchor event to the window origin that the
@@ -775,7 +1271,7 @@ impl super::TermWindow {
                     if event.mouse_buttons == WMB::NONE {
                         // Defensive reset in case release was consumed by native drag.
                         self.window_drag.is_window_dragging = false;
-                        self.current_mouse_capture = None;
+                        self.mouse.current_mouse_capture = None;
                     } else {
                         // We requested a native drag move; while it is active,
                         // suppress terminal mouse handling to avoid accidental scrolling.
@@ -783,8 +1279,8 @@ impl super::TermWindow {
                     }
                 }
                 if event.mouse_buttons != WMB::NONE
-                    && self.current_mouse_buttons.is_empty()
-                    && self.current_mouse_capture.is_none()
+                    && self.mouse.current_mouse_buttons.is_empty()
+                    && self.mouse.current_mouse_capture.is_none()
                 {
                     // Ignore drag motion that started outside the terminal view
                     // (for example, dragging the native title bar and crossing
@@ -799,6 +1295,14 @@ impl super::TermWindow {
                 if self.drag_tab(&event, context) {
                     return;
                 }
+                if self.mouse.touch_band_press.is_some() {
+                    if event.mouse_buttons == WMB::NONE {
+                        // The release never arrived; stop owning the gesture.
+                        self.mouse.touch_band_press = None;
+                    } else {
+                        return;
+                    }
+                }
             }
             WMEK::VertWheel(_) | WMEK::HorzWheel(_) => {
                 if self.window_drag.is_window_dragging {
@@ -809,7 +1313,7 @@ impl super::TermWindow {
                         // suppress wheel scrolling forever until a Move event
                         // happens to arrive.
                         self.window_drag.is_window_dragging = false;
-                        self.current_mouse_capture = None;
+                        self.mouse.current_mouse_capture = None;
                     } else {
                         // Drag still in progress; suppress wheel handling.
                         return;
@@ -817,7 +1321,7 @@ impl super::TermWindow {
                 }
                 if event.mouse_buttons != WMB::NONE
                     && !matches!(
-                        self.current_mouse_capture,
+                        self.mouse.current_mouse_capture,
                         Some(MouseCapture::TerminalPane(_))
                     )
                 {
@@ -832,12 +1336,30 @@ impl super::TermWindow {
             }
         }
 
-        let prior_ui_item = self.last_ui_item.clone();
+        let prior_ui_item = self.mouse.last_ui_item.clone();
 
-        let ui_item = if matches!(self.current_mouse_capture, None | Some(MouseCapture::UI)) {
-            let ui_item = self.resolve_ui_item(&event);
+        let ui_item = if matches!(
+            self.mouse.current_mouse_capture,
+            None | Some(MouseCapture::UI)
+        ) {
+            let terminal_bottom = terminal_origin_y + self.terminal_size.pixel_height as isize;
+            let direct_item = self.resolve_ui_item(&event);
+            let touch_band_item = match direct_item {
+                Some(_) => None,
+                None => self.resolve_bottom_tab_bar_touch_item(&event, terminal_bottom),
+            };
+            if let (Some(item), WMEK::Press(press)) = (&touch_band_item, &event.kind) {
+                self.mouse.touch_band_press = Some(*press);
+                self.note_long_press_band_item(item);
+                // The press was counted on the last terminal row; move it off
+                // the grid so it cannot chain into a terminal double-click.
+                if let Some(click) = self.mouse.last_mouse_click.as_mut() {
+                    click.position.row = i64::MIN;
+                }
+            }
+            let ui_item = direct_item.or(touch_band_item);
 
-            match (self.last_ui_item.take(), &ui_item) {
+            match (self.mouse.last_ui_item.take(), &ui_item) {
                 (Some(prior), Some(item)) => {
                     if prior != *item || !self.config.use_fancy_tab_bar {
                         self.leave_ui_item(&prior);
@@ -865,14 +1387,14 @@ impl super::TermWindow {
             ui_item.is_some(),
             event.coords.y,
             terminal_origin_y,
-            self.current_mouse_capture.as_ref(),
+            self.mouse.current_mouse_capture.as_ref(),
         ) {
             MouseDispatchTarget::Ui => {
                 let item = ui_item
                     .clone()
                     .expect("ui item must exist when dispatching to UI");
                 if capture_mouse {
-                    self.current_mouse_capture = Some(MouseCapture::UI);
+                    self.mouse.current_mouse_capture = Some(MouseCapture::UI);
                 }
                 self.mouse_event_ui_item(item, pane, y, event, context);
             }
@@ -893,7 +1415,7 @@ impl super::TermWindow {
                             }
                             return;
                         }
-                        self.current_mouse_capture = Some(MouseCapture::UI);
+                        self.mouse.current_mouse_capture = Some(MouseCapture::UI);
                         self.window_drag.is_window_dragging = true;
                         if should_use_manual_window_drag(self.window_state)
                             || (!maximized && !fullscreen && !cfg!(target_os = "macos"))
@@ -909,7 +1431,7 @@ impl super::TermWindow {
                         }
                         return;
                     }
-                    WMEK::Move if self.current_mouse_capture.is_none() => {
+                    WMEK::Move if self.mouse.current_mouse_capture.is_none() => {
                         // Set Arrow cursor for move events when no capture is active.
                         // Prevents macOS NSTextInputClient from defaulting to IBeam.
                         context.set_cursor(Some(MouseCursor::Arrow));
@@ -946,7 +1468,8 @@ impl super::TermWindow {
     }
 
     pub fn mouse_leave_impl(&mut self, context: &dyn WindowOps) {
-        self.current_mouse_event = None;
+        self.mouse.long_press = None;
+        self.mouse.current_mouse_event = None;
         self.scrollbar.hovering = false;
         self.update_title();
         context.set_cursor(Some(MouseCursor::Arrow));
@@ -960,6 +1483,7 @@ impl super::TermWindow {
         start_event: MouseEvent,
         x: usize,
         y: i64,
+        grab: f32,
         context: &dyn WindowOps,
     ) {
         let mux = Mux::get();
@@ -984,6 +1508,7 @@ impl super::TermWindow {
             };
             self.split_drag_state = Some(super::SplitDragState {
                 tab_id: tab.tab_id(),
+                grab,
             });
             tab
         };
@@ -1058,7 +1583,52 @@ impl super::TermWindow {
     ) {
         match item.item_type {
             UIItemType::Split(split) => {
-                self.drag_split(item, split, start_event, x, y, context);
+                // Measure drags against the drawn line rather than the floored
+                // grid cell; with an even row gutter the line sits on a row
+                // edge (#562). The hit area spans the whole gutter, so offset by
+                // where the drag started instead of snapping to the pointer.
+                let (padding_left, padding_top) = self.padding_left_top();
+                let cell_width = self.render_metrics.cell_size.width as f32;
+                let cell_height = self.render_metrics.cell_size.height as f32;
+                let col_origin = padding_left + self.get_os_border().left.get() as f32;
+                let row_origin = self.terminal_first_row_offset() + padding_top;
+                let row_center = crate::termwindow::render::split::split_row_center_offset(
+                    self.config.split_pane_gap.max(1) as usize,
+                );
+                let pos = |coords: &::window::Point| -> f32 {
+                    match split.direction {
+                        SplitDirection::Horizontal => (coords.x as f32 - col_origin) / cell_width,
+                        SplitDirection::Vertical => (coords.y as f32 - row_origin) / cell_height,
+                    }
+                };
+                let grab = match &self.split_drag_state {
+                    Some(state) => state.grab,
+                    // First frame: `split` is still the line as it was pressed.
+                    None => {
+                        let line = match split.direction {
+                            SplitDirection::Horizontal => split.left as f32 + 0.5,
+                            SplitDirection::Vertical => split.top as f32 + row_center,
+                        };
+                        pos(&start_event.coords) - line
+                    }
+                };
+                let x = match split.direction {
+                    SplitDirection::Horizontal => {
+                        crate::termwindow::render::split::split_drag_col(pos(&event.coords), grab)
+                            .max(0) as usize
+                    }
+                    SplitDirection::Vertical => x,
+                };
+                let y = if y < 0 || split.direction == SplitDirection::Horizontal {
+                    y
+                } else {
+                    crate::termwindow::render::split::split_drag_row(
+                        pos(&event.coords) - grab,
+                        row_center,
+                    )
+                    .max(0)
+                };
+                self.drag_split(item, split, start_event, x, y, grab, context);
             }
             UIItemType::ScrollThumb => {
                 self.drag_scroll_thumb(item, start_event, event, context);
@@ -1077,7 +1647,7 @@ impl super::TermWindow {
         event: MouseEvent,
         context: &dyn WindowOps,
     ) {
-        self.last_ui_item.replace(item.clone());
+        self.mouse.last_ui_item.replace(item.clone());
         match item.item_type.clone() {
             UIItemType::TabBar(tab_bar_item) => {
                 self.mouse_event_tab_bar(tab_bar_item, item, event, context);
@@ -1114,6 +1684,39 @@ impl super::TermWindow {
             _ => {}
         }
         context.set_cursor(Some(MouseCursor::Arrow));
+    }
+
+    /// Opens the tab menu for the clicked tab. Its actions target that tab's
+    /// active pane, so they apply to the tab under the pointer even when it is
+    /// not the active one.
+    fn show_tab_context_menu(
+        &mut self,
+        tab_idx: usize,
+        event: &MouseEvent,
+        context: &dyn WindowOps,
+    ) {
+        #[cfg(target_os = "macos")]
+        {
+            let pane_id = Mux::get()
+                .get_window(self.mux_window_id)
+                .and_then(|window| window.get_by_idx(tab_idx).cloned())
+                .and_then(|tab| tab.get_active_pane())
+                .map(|pane| pane.pane_id().as_usize());
+            if let Some(pane_id) = pane_id {
+                let menu = Menu::new_with_title("");
+                for (title, action) in tab_context_menu_actions() {
+                    if matches!(action, KeyAssignment::CloseCurrentTab { .. }) {
+                        menu.add_item(&MenuItem::new_separator());
+                    }
+                    menu.add_item(&pane_action_menu_item(title, action, pane_id));
+                }
+                self.size_menu_for_touch(&menu);
+                context.show_context_menu(menu, event.screen_coords);
+                return;
+            }
+        }
+        let _ = (tab_idx, event, context);
+        self.show_tab_navigator();
     }
 
     fn do_new_tab_button_click(&mut self, button: MousePress) {
@@ -1270,9 +1873,9 @@ impl super::TermWindow {
                 | TabBarItem::WindowButton(_) => {}
             },
             WMEK::Press(MousePress::Right) => match item {
-                TabBarItem::Tab { .. } => {
+                TabBarItem::Tab { tab_idx, .. } => {
                     self.tab_drag_state = None;
-                    self.show_tab_navigator();
+                    self.show_tab_context_menu(tab_idx, &event, context);
                 }
                 TabBarItem::NewTabButton { .. } => {
                     self.tab_drag_state = None;
@@ -1288,7 +1891,7 @@ impl super::TermWindow {
                     context.set_window_drag_position(event.screen_coords);
                 }
                 TabBarItem::WindowButton(window::IntegratedTitleButton::Maximize) => {
-                    if let Some(item) = self.last_ui_item.clone() {
+                    if let Some(item) = self.mouse.last_ui_item.clone() {
                         let bounds: ::window::ScreenRect = euclid::rect(
                             item.x as isize + event.window_origin.x,
                             item.y as isize + event.window_origin.y,
@@ -1428,7 +2031,7 @@ impl super::TermWindow {
         } = position;
 
         let is_already_captured = matches!(
-            self.current_mouse_capture,
+            self.mouse.current_mouse_capture,
             Some(MouseCapture::TerminalPane(_))
         );
 
@@ -1499,8 +2102,6 @@ impl super::TermWindow {
 
         #[cfg(target_os = "macos")]
         let base_dpi: usize = 72;
-        #[cfg(not(target_os = "macos"))]
-        let base_dpi: usize = 96;
         let resize_zone_pt: usize = 5;
         let resize_zone =
             (resize_zone_pt * self.dimensions.dpi / base_dpi).max(resize_zone_pt) as isize;
@@ -1518,7 +2119,7 @@ impl super::TermWindow {
                     .saturating_sub(resize_zone as usize);
 
         if capture_mouse && !in_resize_zone {
-            self.current_mouse_capture = Some(MouseCapture::TerminalPane(pane.pane_id()));
+            self.mouse.current_mouse_capture = Some(MouseCapture::TerminalPane(pane.pane_id()));
         }
 
         if matches!(event.kind, WMEK::Press(MousePress::Left)) && in_resize_zone {
@@ -1584,6 +2185,9 @@ impl super::TermWindow {
         // which already walks backwards/forwards to cover the full logical line, so
         // passing the hovered row is sufficient even when the URL wraps across physical rows.
         pane.apply_hyperlinks(stable_row..stable_row + 1, &self.config.hyperlink_rules);
+        // A TUI that wraps a long path or URL itself emits a real newline,
+        // so the rule scan above sees each fragment on its own (#547).
+        self.rejoin_wrapped_link(&pane, stable_row, column);
 
         struct FindCurrentLink {
             current: Option<Arc<Hyperlink>>,
@@ -1609,7 +2213,9 @@ impl super::TermWindow {
             column,
         };
         pane.with_lines_mut(stable_row..stable_row + 1, &mut find_link);
-        let new_highlight = find_link.current;
+        let new_highlight = find_link
+            .current
+            .filter(|link| self.hover_shows_link(&pane, link));
 
         match (self.current_highlight.as_ref(), new_highlight) {
             (Some(old_link), Some(new_link)) if Arc::ptr_eq(&old_link, &new_link) => {
@@ -1643,7 +2249,7 @@ impl super::TermWindow {
         let event_trigger_type = match &event.kind {
             WMEK::Press(press) => {
                 let press = mouse_press_to_tmb(press);
-                match self.last_mouse_click.as_ref() {
+                match self.mouse.last_mouse_click.as_ref() {
                     Some(LastMouseClick { streak, button, .. }) if *button == press => {
                         Some(MouseEventTrigger::Down {
                             streak: *streak,
@@ -1655,7 +2261,7 @@ impl super::TermWindow {
             }
             WMEK::Release(press) => {
                 let press = mouse_press_to_tmb(press);
-                match self.last_mouse_click.as_ref() {
+                match self.mouse.last_mouse_click.as_ref() {
                     Some(LastMouseClick { streak, button, .. }) if *button == press => {
                         Some(MouseEventTrigger::Up {
                             streak: *streak,
@@ -1666,12 +2272,16 @@ impl super::TermWindow {
                 }
             }
             WMEK::Move => {
-                if !self.current_mouse_buttons.is_empty() {
+                if !self.mouse.current_mouse_buttons.is_empty() {
                     if let Some(LastMouseClick { streak, button, .. }) =
-                        self.last_mouse_click.as_ref()
+                        self.mouse.last_mouse_click.as_ref()
                     {
                         if Some(*button)
-                            == self.current_mouse_buttons.last().map(mouse_press_to_tmb)
+                            == self
+                                .mouse
+                                .current_mouse_buttons
+                                .last()
+                                .map(mouse_press_to_tmb)
                         {
                             Some(MouseEventTrigger::Drag {
                                 streak: *streak,
@@ -1975,11 +2585,38 @@ impl super::TermWindow {
                     },
                 };
 
-                if let Some(action) = self
+                let mouse_assignment = self
                     .keyboard
                     .input_map
-                    .lookup_mouse(event_trigger_type, mouse_mods)
-                {
+                    .lookup_mouse(event_trigger_type, mouse_mods);
+
+                #[cfg(target_os = "macos")]
+                if should_show_terminal_context_menu(
+                    &event.kind,
+                    event.modifiers,
+                    self.config.bypass_mouse_reporting_modifiers,
+                    pane.is_mouse_grabbed(),
+                    is_already_captured,
+                    mouse_assignment.is_some(),
+                ) {
+                    let target_pane_id = Mux::get()
+                        .get_active_tab_for_window(self.mux_window_id)
+                        .and_then(|tab| tab.get_active_pane())
+                        .map(|pane| pane.pane_id().as_usize());
+                    if let Some(pane_id) = target_pane_id {
+                        let has_selection =
+                            !self.selection(mux::pane::PaneId::new(pane_id)).is_empty();
+                        let menu = Menu::new_with_title("");
+                        for (title, action) in terminal_context_menu_actions(has_selection) {
+                            menu.add_item(&pane_action_menu_item(title, action, pane_id));
+                        }
+                        self.size_menu_for_touch(&menu);
+                        context.show_context_menu(menu, event.screen_coords);
+                        return;
+                    }
+                }
+
+                if let Some(action) = mouse_assignment {
                     if matches!(
                         action,
                         KeyAssignment::SelectTextAtMouseCursor(_)
@@ -1987,7 +2624,7 @@ impl super::TermWindow {
                     ) {
                         // The held left button is genuinely driving a text
                         // selection; wheel events may now scroll-and-extend it.
-                        self.selection_drag_active = true;
+                        self.mouse.selection_drag_active = true;
                     }
                     if let Err(err) = self.perform_key_assignment(&pane, &action) {
                         log::debug!("mouse assignment failed: {err:#}");
@@ -2099,15 +2736,19 @@ fn wmek_to_tmek_and_button(event: &MouseEvent) -> (TMEK, TMB) {
 #[cfg(test)]
 mod tests {
     use super::{
-        manual_drag_window_top_left, mouse_dispatch_target, option_click_cursor_bytes,
+        bottom_tab_bar_touch_extension_px, bottom_tab_bar_touch_y, manual_drag_window_top_left,
+        mouse_dispatch_target, option_click_cursor_bytes, press_takes_touch_extension,
         should_bypass_wheel_assignment_in_alt, should_preserve_tmux_bypass_reporting,
-        should_use_manual_window_drag, should_use_native_maximized_window_drag,
-        should_zoom_title_area, tab_bar_item_starts_window_drag,
+        should_show_terminal_context_menu, should_use_manual_window_drag,
+        should_use_native_maximized_window_drag, should_zoom_title_area,
+        tab_bar_item_starts_window_drag, tab_bar_item_takes_touch_extension,
+        tab_context_menu_actions, terminal_context_menu_actions,
         title_area_double_click_zoom_action, wheel_during_terminal_selection_action,
         MouseDispatchTarget, OptionClickRowInfo, SelectionDragWheelAction, TitleAreaZoomAction,
     };
     use crate::tabbar::TabBarItem;
     use crate::termwindow::MouseCapture;
+    use config::keyassignment::{ClipboardCopyDestination, KeyAssignment};
     use config::SelectionWheelScrollBehavior;
     use mux::pane::PaneId;
     use window::{
@@ -2129,6 +2770,259 @@ mod tests {
             modifiers: Modifiers::NONE,
             platform_click_count: 1,
         }
+    }
+
+    #[test]
+    fn tab_bar_hover_uses_window_pixels_not_terminal_columns() {
+        // The first 10 columns leave room for the native window buttons and the
+        // second tab starts at column 26.
+        // Terminal padding and selection rounding must not move the hovered tab.
+        for cell_width in [10, 20] {
+            for padding in [0, 26, 40] {
+                for mouse_grabbed in [false, true] {
+                    for pixel_x in [26 * cell_width - 1, 26 * cell_width, 27 * cell_width - 1] {
+                        let terminal_x =
+                            (pixel_x as f32 - padding as f32).max(0.) / cell_width as f32;
+                        let terminal_column = if mouse_grabbed {
+                            terminal_x.trunc()
+                        } else {
+                            terminal_x.round()
+                        } as usize;
+                        let mouse = super::MouseInputState {
+                            last_mouse_coords: (terminal_column, 0),
+                            current_mouse_event: Some(drag_event(
+                                (pixel_x as isize, 15),
+                                (0, 0),
+                                (0, 0),
+                            )),
+                            ..Default::default()
+                        };
+                        assert_eq!(
+                            mouse.tab_bar_mouse_column(10., 20., cell_width, false),
+                            Some(pixel_x / cell_width),
+                            "padding={padding}, grabbed={mouse_grabbed}, x={pixel_x}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tab_bar_hover_excludes_pixels_outside_the_bar() {
+        assert_eq!(
+            super::MouseInputState::default().tab_bar_mouse_column(10., 20., 10, false),
+            None
+        );
+        for top in [10, 500] {
+            for (x, y, expected) in [
+                (259, top - 1, None),
+                (259, top, Some(25)),
+                (260, top + 19, Some(26)),
+                (260, top + 20, None),
+                (-1, top, None),
+            ] {
+                let mouse = super::MouseInputState {
+                    current_mouse_event: Some(drag_event((x, y), (0, 0), (0, 0))),
+                    ..Default::default()
+                };
+                assert_eq!(
+                    mouse.tab_bar_mouse_column(top as f32, 20., 10, false),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_tab_drag_ends_when_the_window_changed_under_it() {
+        // Still the pressed tab, same tab count.
+        assert!(super::tab_drag_is_current(2, 4, 2, 4));
+        // Cmd+1 during the drag: the active tab is no longer the dragged one.
+        assert!(!super::tab_drag_is_current(2, 4, 0, 4));
+        // A tab closed with its shell, or a new tab opened.
+        assert!(!super::tab_drag_is_current(2, 4, 2, 3));
+        assert!(!super::tab_drag_is_current(2, 4, 2, 5));
+    }
+
+    #[test]
+    fn tab_bar_hover_preserves_fancy_title_callback_coordinates() {
+        let mouse = super::MouseInputState {
+            last_mouse_coords: (7, 0),
+            current_mouse_event: Some(drag_event((100, 15), (0, 0), (0, 0))),
+            ..Default::default()
+        };
+        assert_eq!(mouse.tab_bar_mouse_column(10., 20., 10, true), Some(7));
+        assert_eq!(mouse.tab_bar_mouse_column(10., 20., 10, false), Some(10));
+        assert_eq!(mouse.tab_bar_mouse_column(500., 20., 10, true), None);
+    }
+
+    fn pending_tab_drag() -> Option<crate::termwindow::TabDragState> {
+        Some(crate::termwindow::TabDragState {
+            tab_idx: 1,
+            tab_count: 3,
+            start_event: drag_event((20, 10), (20, 10), (0, 0)),
+            has_dragged: true,
+            drag_offset_x: 12.0,
+            grab_dx: 4.0,
+            slots: super::TabDragSlots::default(),
+            heading: None,
+            heading_anchor: 0.0,
+        })
+    }
+
+    fn slots(widths: &[f32], gap: f32) -> super::TabDragSlots {
+        let mut x = 10.0;
+        super::TabDragSlots(
+            widths
+                .iter()
+                .map(|&w| {
+                    let slot = (x, w);
+                    x += w + gap;
+                    slot
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn tab_drag_keeps_the_grab_point_under_the_pointer_and_inside_the_tabs() {
+        let s = slots(&[100.0, 60.0, 80.0], 0.0);
+        // Grabbed 30px into the first tab: moving 25px moves its edge 25px.
+        assert_eq!(s.left_for_pointer(0, 65.0, 30.0), Some(35.0));
+        // Never past the first tab's left edge or the last tab's right edge.
+        assert_eq!(s.left_for_pointer(0, -500.0, 30.0), Some(10.0));
+        assert_eq!(s.left_for_pointer(0, 900.0, 30.0), Some(150.0));
+        assert_eq!(s.left_for_pointer(7, 65.0, 30.0), None);
+    }
+
+    #[test]
+    fn tab_drag_swaps_at_two_fifths_of_the_neighbor_and_holds_still() {
+        use super::TabDragHeading::{Left, Right};
+        for gap in [0.0, 2.0] {
+            let mut s = slots(&[100.0, 40.0, 80.0], gap);
+            // Dragging the wide tab right: its right edge must cover two
+            // fifths of the narrow neighbor (110 + gap + 16).
+            let edge = 110.0 + gap + 16.0;
+            assert_eq!(s.swap_target(0, edge - 100.0 - 1.0, Some(Right)), None);
+            assert_eq!(s.swap_target(0, edge - 100.0 + 1.0, Some(Right)), Some(1));
+            // Not without a heading, nor heading the other way.
+            assert_eq!(s.swap_target(0, edge - 100.0 + 1.0, None), None);
+            assert_eq!(s.swap_target(0, edge - 100.0 + 1.0, Some(Left)), None);
+            let left = edge - 100.0 + 1.0;
+            let neighbor_start = s.swap(0, 1);
+            // The neighbor was drawn one dragged width plus gap to the right.
+            assert_eq!(neighbor_start, 100.0 + gap);
+            assert_eq!(s.0[0], (10.0, 40.0));
+            assert_eq!(s.0[1], (50.0 + gap, 100.0));
+            assert_eq!(s.0[2].0, 10.0 + 140.0 + 2.0 * gap);
+            // Below one half the same spot qualifies to swap back, so only
+            // the heading keeps a still pointer from trading them again.
+            assert_eq!(s.swap_target(1, left, Some(Right)), None);
+            assert_eq!(s.swap_target(1, left, Some(Left)), Some(0));
+            // Swapping back left: the neighbor came from the left.
+            let neighbor_start = s.swap(1, 0);
+            assert_eq!(neighbor_start, -(100.0 + gap));
+            assert_eq!(s, slots(&[100.0, 40.0, 80.0], gap));
+        }
+        // Non-adjacent or out-of-range swaps change nothing.
+        let mut s = slots(&[50.0, 50.0, 50.0], 0.0);
+        assert_eq!(s.swap(0, 2), 0.0);
+        assert_eq!(s.swap(2, 3), 0.0);
+        assert_eq!(s, slots(&[50.0, 50.0, 50.0], 0.0));
+    }
+
+    #[test]
+    fn tab_drag_heading_ignores_a_trembling_hand() {
+        use super::tab_drag_heading;
+        use super::TabDragHeading::{Left, Right};
+        assert_eq!(tab_drag_heading(100.0, 101.0, None), (None, 100.0));
+        assert_eq!(tab_drag_heading(100.0, 103.0, None), (Some(Right), 103.0));
+        // A pixel back after heading right keeps heading right.
+        assert_eq!(
+            tab_drag_heading(103.0, 102.0, Some(Right)),
+            (Some(Right), 103.0)
+        );
+        assert_eq!(
+            tab_drag_heading(103.0, 100.0, Some(Right)),
+            (Some(Left), 100.0)
+        );
+        // Slow motion accumulates against the anchor until it counts.
+        let (h, a) = tab_drag_heading(100.0, 101.0, None);
+        assert_eq!(tab_drag_heading(a, 102.0, h), (Some(Right), 102.0));
+    }
+
+    #[test]
+    fn tab_slide_starts_at_its_offset_and_lands_in_the_slot() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let intensity = |elapsed_ms: u64| {
+            super::tab_slide_ease(200, now - Duration::from_millis(elapsed_ms))
+                .intensity_one_shot()
+                .map(|(i, _)| i)
+        };
+        // Drawn offset is start * intensity: it must begin near the full
+        // offset, fall steadily, front-loaded, and finish at the slot.
+        let start = intensity(0).unwrap();
+        assert!(
+            start > 0.95,
+            "slide must start where the tab was: {}",
+            start
+        );
+        let quarter = intensity(50).unwrap();
+        let half = intensity(100).unwrap();
+        assert!(quarter < start && half < quarter);
+        assert!(
+            half < 0.25,
+            "ease-out covers most of the way early: {}",
+            half
+        );
+        assert_eq!(intensity(250), None);
+    }
+
+    #[test]
+    fn tab_drag_lifecycle_clears_motion_without_exclusive_left_button() {
+        for buttons in [
+            MouseButtons::NONE,
+            MouseButtons::RIGHT,
+            MouseButtons::LEFT | MouseButtons::RIGHT,
+        ] {
+            let mut state = pending_tab_drag();
+            let mut event = drag_event((180, 200), (180, 200), (0, 0));
+            event.mouse_buttons = buttons;
+            assert!(super::clear_stale_tab_drag(&mut state, &event));
+            assert!(state.is_none());
+            event.mouse_buttons = MouseButtons::LEFT;
+            assert!(!super::clear_stale_tab_drag(&mut state, &event));
+            assert!(state.is_none());
+        }
+    }
+
+    #[test]
+    fn tab_drag_lifecycle_new_press_cannot_reuse_previous_gesture() {
+        for button in [MousePress::Left, MousePress::Middle, MousePress::Right] {
+            let mut state = pending_tab_drag();
+            let mut event = drag_event((180, 200), (180, 200), (0, 0));
+            event.kind = MouseEventKind::Press(button);
+            assert!(super::clear_stale_tab_drag(&mut state, &event));
+            assert!(state.is_none());
+        }
+    }
+
+    #[test]
+    fn tab_drag_lifecycle_preserves_left_motion_and_release_for_settling() {
+        let mut state = pending_tab_drag();
+        let mut event = drag_event((180, 10), (180, 10), (0, 0));
+        assert!(!super::clear_stale_tab_drag(&mut state, &event));
+        assert_eq!(state.as_ref().unwrap().drag_offset_x, 12.0);
+        event.kind = MouseEventKind::Release(MousePress::Left);
+        event.mouse_buttons = MouseButtons::NONE;
+        assert!(!super::clear_stale_tab_drag(&mut state, &event));
+        // The existing Release arm consumes this state for its settle animation.
+        let finished = state.take().unwrap();
+        assert!(finished.has_dragged);
+        assert_eq!(finished.tab_idx, 1);
+        assert_eq!(finished.drag_offset_x, 12.0);
     }
 
     #[test]
@@ -2310,14 +3204,15 @@ mod tests {
     }
 
     #[test]
-    fn macos_title_window_drag_uses_manual_path_except_fullscreen() {
+    fn macos_title_window_drag_uses_native_path() {
         if cfg!(target_os = "macos") {
-            assert!(should_use_manual_window_drag(WindowState::empty()));
+            assert!(!should_use_manual_window_drag(WindowState::empty()));
             assert!(!should_use_manual_window_drag(WindowState::MAXIMIZED));
             assert!(!should_use_manual_window_drag(
                 WindowState::MAXIMIZED | WindowState::FULL_SCREEN
             ));
         } else {
+            assert!(!should_use_manual_window_drag(WindowState::empty()));
             assert!(!should_use_manual_window_drag(WindowState::MAXIMIZED));
         }
     }
@@ -2505,5 +3400,195 @@ mod tests {
             SelectionWheelScrollBehavior::default(),
             SelectionWheelScrollBehavior::Extend
         );
+    }
+
+    #[test]
+    fn bottom_tab_bar_touch_band_covers_gap_and_part_of_last_row() {
+        // Terminal ends at 1000, 20px of padding, bar starts at 1020, 24px extension.
+        let resolve = |y| bottom_tab_bar_touch_y(y, 1020, 1000, 24);
+        assert_eq!(resolve(1019), Some(1020), "padding strip above the bar");
+        assert_eq!(resolve(1000), Some(1020), "bottom edge of the last row");
+        assert_eq!(resolve(976), Some(1020), "top of the extension");
+        assert_eq!(resolve(975), None, "rest of the last row stays terminal");
+        assert_eq!(resolve(1020), None, "the bar itself resolves directly");
+        // Maximized: no padding strip, only the extension remains.
+        assert_eq!(bottom_tab_bar_touch_y(976, 1000, 1000, 24), Some(1000));
+        assert_eq!(bottom_tab_bar_touch_y(975, 1000, 1000, 24), None);
+    }
+
+    /// #606: outside Touch Mode a mouse click on the lower part of the last
+    /// row went to the tab below it. Only Touch Mode reaches into the row;
+    /// otherwise the band is the padding strip between the row and the bar.
+    #[test]
+    fn only_touch_mode_reaches_into_the_last_row() {
+        // Terminal ends at 1000, 20px of padding, bar starts at 1020, at 2x.
+        let mouse = bottom_tab_bar_touch_extension_px(false, 144);
+        assert_eq!(mouse, 0);
+        assert_eq!(bottom_tab_bar_touch_y(1019, 1020, 1000, mouse), Some(1020));
+        assert_eq!(bottom_tab_bar_touch_y(1000, 1020, 1000, mouse), Some(1020));
+        assert_eq!(
+            bottom_tab_bar_touch_y(999, 1020, 1000, mouse),
+            None,
+            "the last row stays with the terminal"
+        );
+        assert_eq!(bottom_tab_bar_touch_y(999, 1000, 1000, mouse), None);
+
+        let touch = bottom_tab_bar_touch_extension_px(true, 144);
+        assert_eq!(touch, 24, "12pt at 2x");
+        assert_eq!(bottom_tab_bar_touch_y(976, 1020, 1000, touch), Some(1020));
+        assert_eq!(bottom_tab_bar_touch_y(975, 1020, 1000, touch), None);
+        assert_eq!(bottom_tab_bar_touch_extension_px(true, 72), 12);
+    }
+
+    #[test]
+    fn only_a_plain_left_press_takes_the_touch_extension() {
+        assert!(press_takes_touch_extension(
+            &MouseEventKind::Press(MousePress::Left),
+            Modifiers::NONE
+        ));
+        assert!(press_takes_touch_extension(
+            &MouseEventKind::Press(MousePress::Left),
+            Modifiers::ENHANCED_KEY
+        ));
+        for press in [MousePress::Middle, MousePress::Right] {
+            assert!(!press_takes_touch_extension(
+                &MouseEventKind::Press(press),
+                Modifiers::NONE
+            ));
+        }
+        assert!(!press_takes_touch_extension(
+            &MouseEventKind::Press(MousePress::Left),
+            Modifiers::SUPER
+        ));
+        assert!(!press_takes_touch_extension(
+            &MouseEventKind::Move,
+            Modifiers::NONE
+        ));
+    }
+
+    #[test]
+    fn only_tabs_and_new_tab_button_take_the_touch_extension() {
+        use crate::tabbar::TabBarItem;
+        use crate::termwindow::UIItemType;
+        assert!(tab_bar_item_takes_touch_extension(&UIItemType::TabBar(
+            TabBarItem::Tab {
+                tab_idx: 0,
+                active: false
+            }
+        )));
+        assert!(tab_bar_item_takes_touch_extension(&UIItemType::TabBar(
+            TabBarItem::NewTabButton
+        )));
+        for item in [
+            TabBarItem::None,
+            TabBarItem::LeftStatus,
+            TabBarItem::RightStatus,
+        ] {
+            assert!(!tab_bar_item_takes_touch_extension(&UIItemType::TabBar(
+                item
+            )));
+        }
+        assert!(!tab_bar_item_takes_touch_extension(
+            &UIItemType::ScrollThumb
+        ));
+    }
+
+    #[test]
+    fn context_menus_close_without_a_second_confirmation() {
+        use config::keyassignment::SpawnTabDomain;
+        let new_tab = KeyAssignment::SpawnTab(SpawnTabDomain::CurrentPaneDomain);
+        let close_tab = KeyAssignment::CloseCurrentTab { confirm: false };
+        let terminal = terminal_context_menu_actions(false);
+        assert!(terminal.contains(&("New Tab", new_tab.clone())));
+        assert!(terminal.contains(&("Close Tab", close_tab.clone())));
+
+        let tab = tab_context_menu_actions();
+        assert_eq!(
+            tab.iter().map(|(title, _)| *title).collect::<Vec<_>>(),
+            ["New Tab", "Tab Navigator", "Close Tab"]
+        );
+        assert!(tab.contains(&("New Tab", new_tab)));
+        assert!(tab.contains(&("Tab Navigator", KeyAssignment::ShowTabNavigator)));
+        assert!(tab.contains(&("Close Tab", close_tab)));
+    }
+
+    #[test]
+    fn context_menu_respects_mouse_reporting_bypass_configuration() {
+        assert!(should_show_terminal_context_menu(
+            &MouseEventKind::Press(MousePress::Right),
+            Modifiers::ALT,
+            Modifiers::ALT,
+            true,
+            false,
+            false,
+        ));
+        assert!(!should_show_terminal_context_menu(
+            &MouseEventKind::Press(MousePress::Right),
+            Modifiers::SHIFT,
+            Modifiers::ALT,
+            true,
+            false,
+            false,
+        ));
+    }
+
+    #[test]
+    fn context_menu_never_overrides_capture_or_custom_mouse_assignment() {
+        let right_press = MouseEventKind::Press(MousePress::Right);
+        assert!(!should_show_terminal_context_menu(
+            &right_press,
+            Modifiers::NONE,
+            Modifiers::SHIFT,
+            false,
+            true,
+            false,
+        ));
+        assert!(!should_show_terminal_context_menu(
+            &right_press,
+            Modifiers::NONE,
+            Modifiers::SHIFT,
+            false,
+            false,
+            true,
+        ));
+    }
+
+    #[test]
+    fn context_menu_offers_copy_only_with_selection() {
+        let copy = KeyAssignment::CopyTo(ClipboardCopyDestination::Clipboard);
+        let with_selection = terminal_context_menu_actions(true);
+        assert_eq!(with_selection.first(), Some(&("Copy", copy.clone())));
+        assert!(!terminal_context_menu_actions(false)
+            .iter()
+            .any(|(_, action)| *action == copy));
+    }
+
+    #[test]
+    fn context_menu_close_pane_skips_confirmation() {
+        let close = terminal_context_menu_actions(false)
+            .into_iter()
+            .find(|(title, _)| *title == "Close Pane")
+            .map(|(_, action)| action);
+
+        assert_eq!(
+            close,
+            Some(KeyAssignment::CloseCurrentPane { confirm: false })
+        );
+    }
+
+    #[test]
+    fn context_menu_dispatch_retains_stable_pane_id() {
+        // Inspect production code only so these assertions cannot satisfy themselves.
+        let mouse_source = include_str!("mouseevent.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("mouse event production source");
+        let window_source = include_str!("mod.rs");
+
+        assert!(mouse_source
+            .contains("item.set_represented_item(RepresentedItem::KeyAssignmentForPane {"));
+        assert!(window_source
+            .contains("WindowEvent::PerformKeyAssignmentForPane { action, pane_id } =>"));
+        assert!(window_source.contains("if mux.focus_pane_and_containing_tab(pane_id).is_err() {"));
     }
 }

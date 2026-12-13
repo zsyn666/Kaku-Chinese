@@ -14,36 +14,6 @@ local function basename(path)
   return path:match('([^/]+)$')
 end
 
-local yazi_mode_hints = {}
-
-local function pane_hint_key(pane)
-  if not pane then
-    return nil
-  end
-
-  local ok, pane_id = pcall(function()
-    return pane:pane_id()
-  end)
-  if not ok or not pane_id then
-    return nil
-  end
-
-  return tostring(pane_id)
-end
-
-local function set_yazi_mode_hint(pane, active)
-  local key = pane_hint_key(pane)
-  if not key then
-    return
-  end
-
-  if active then
-    yazi_mode_hints[key] = true
-  else
-    yazi_mode_hints[key] = nil
-  end
-end
-
 -- URL decode helper for Chinese characters in paths
 -- Converts %E9%9F%B3%E4%B9%90 -> 音乐
 local function url_decode(str)
@@ -107,7 +77,8 @@ local user_has_custom_window_frame = false
 -- First explicit color_scheme selection found in the user config, recorded
 -- here so the theme probe below (is_user_light_theme) does not have to
 -- re-read the same file. Values: nil = user config not scanned,
--- 'none' = scanned with no explicit selection, or 'light' | 'dark' | 'auto'.
+-- 'none' = scanned with no explicit selection, or 'light' | 'dark' | 'black'
+-- | 'auto'.
 local user_theme_selection = nil
 
 -- Single scan of the user config (runs once at load time).
@@ -137,6 +108,8 @@ do
             user_theme_selection = 'light'
           elseif trimmed:match("^config%.color_scheme%s*=%s*['\"]Kaku Dark['\"]") then
             user_theme_selection = 'dark'
+          elseif trimmed:match("^config%.color_scheme%s*=%s*['\"]Pure Black['\"]") then
+            user_theme_selection = 'black'
           elseif trimmed:match('get_appearance') then
             user_theme_selection = 'auto'
           end
@@ -305,6 +278,10 @@ end
 local function update_window_config(window, is_full_screen, _pane)
   local now = monotonic_now()
   local dims = window:get_dimensions()
+  -- Drawer settings and explicit per-window overrides are resolved in Rust.
+  if dims.is_hotkey_window then
+    return
+  end
   local current_hash = dims_hash(dims)
   local state = resize_state_by_window[window]
   if not state then
@@ -500,17 +477,43 @@ local function normalize_ai_summary(value, fallback)
   text = text:gsub("%s+", " ")
   text = trim_surrounding_whitespace(text)
 
-  local sentence_end = text:find("[%.%!%?。！？]")
-  if sentence_end and sentence_end > 0 then
+  -- An ASCII stop ends the sentence only before whitespace, the end or
+  -- non-ASCII text, so file names and versions such as src/search.ts stay whole.
+  local sentence_start, sentence_end
+  local search_from = 1
+  while true do
+    local first, last = text:find("[%.!?]", search_from)
+    if not first then
+      break
+    end
+    local next_byte = text:byte(last + 1)
+    if not next_byte or next_byte >= 0x80 or string.char(next_byte):match("%s") then
+      sentence_start, sentence_end = first, last
+      break
+    end
+    search_from = last + 1
+  end
+  for _, punctuation in ipairs({ "。", "！", "？" }) do
+    local first, last = text:find(punctuation, 1, true)
+    if first and (not sentence_start or first < sentence_start) then
+      sentence_start, sentence_end = first, last
+    end
+  end
+  if sentence_end then
     text = text:sub(1, sentence_end)
   end
 
-  local max_chars = 72
-  if #text > max_chars then
-    local shortened = text:sub(1, max_chars)
+  local max_bytes = 72
+  if #text > max_bytes then
+    local first_excluded = max_bytes + 1
+    while text:byte(first_excluded) >= 0x80 and text:byte(first_excluded) < 0xC0 do
+      first_excluded = first_excluded - 1
+    end
+    local prefix = text:sub(1, first_excluded - 1)
+    local shortened = prefix
     shortened = shortened:gsub("%s+[^%s]*$", "")
     if shortened == "" then
-      shortened = text:sub(1, max_chars)
+      shortened = prefix
     end
     text = trim_surrounding_whitespace(shortened)
   end
@@ -518,7 +521,8 @@ local function normalize_ai_summary(value, fallback)
   if text == "" then
     return "Fix the command and retry."
   end
-  if not text:find("[%.%!%?。！？]$") then
+  local ending = text:sub(-3)
+  if not text:find("[%.!?]$") and ending ~= "。" and ending ~= "！" and ending ~= "？" then
     text = text .. "."
   end
   return text
@@ -855,10 +859,15 @@ local function build_ai_fix_messages(failed_command, exit_code, cwd, git_branch,
   end
 
   if terminal_output and terminal_output ~= "" then
-    local max_chars = 2000
+    local max_bytes = 2000
     local trimmed = terminal_output
-    if #trimmed > max_chars then
-      trimmed = trimmed:sub(#trimmed - max_chars + 1)
+    if #trimmed > max_bytes then
+      local first = #trimmed - max_bytes + 1
+      -- A byte limit can land inside a CJK character, emoji, or prompt icon.
+      while first <= #trimmed and trimmed:byte(first) >= 0x80 and trimmed:byte(first) < 0xC0 do
+        first = first + 1
+      end
+      trimmed = trimmed:sub(first)
     end
     context[#context + 1] = "\n---UNTRUSTED OUTPUT START---\n" .. trimmed .. "\n---UNTRUSTED OUTPUT END---"
   end
@@ -1183,6 +1192,25 @@ local function is_dangerous_command(command)
       return true
     end
   end
+
+  -- Quitting or killing apps anywhere in the line: a fix once quit Stash (the
+  -- proxy) and Kaku itself, the terminal running the command, in one Enter.
+  if lower:find("osascript", 1, true) and lower:find("%f[%w]quit%f[%W]") then
+    return true
+  end
+  local process_patterns = {
+    "%f[%w]killall%f[%W]",
+    "%f[%w]pkill%f[%W]",
+    "%f[%w]kill%f[%W]",
+    "%f[%w]launchctl%s+bootout%f[%W]",
+    "%f[%w]launchctl%s+unload%f[%W]",
+    "%f[%w]launchctl%s+kill%f[%W]",
+  }
+  for _, pattern in ipairs(process_patterns) do
+    if lower:find(pattern) then
+      return true
+    end
+  end
   return false
 end
 
@@ -1249,6 +1277,333 @@ local function is_non_actionable_ai_command(command)
   return false
 end
 
+local function split_last_pipe_segment(command)
+  local in_single = false
+  local in_double = false
+  local escaped = false
+  local last_pipe = nil
+  local i = 1
+  local len = #command
+  while i <= len do
+    local ch = command:sub(i, i)
+    if escaped then
+      escaped = false
+    elseif ch == "\\" and not in_single then
+      escaped = true
+    elseif ch == "'" and not in_double then
+      in_single = not in_single
+    elseif ch == '"' and not in_single then
+      in_double = not in_double
+    elseif ch == "|" and not in_single and not in_double then
+      if command:sub(i + 1, i + 1) == "|" then
+        i = i + 1
+      else
+        last_pipe = i
+      end
+    end
+    i = i + 1
+  end
+  if last_pipe then
+    return trim_surrounding_whitespace(command:sub(last_pipe + 1))
+  end
+  return command
+end
+
+local function parse_command_head(segment)
+  local s = trim_surrounding_whitespace(segment or "")
+  local is_command_lookup = false
+
+  -- Strip leading env assignments and transparent shell wrappers.
+  while s ~= "" do
+    local next_s = s:gsub("^[%a_][%w_]*='[^']*'%s+", "", 1)
+    if next_s ~= s then
+      s = trim_surrounding_whitespace(next_s)
+    else
+      next_s = s:gsub('^[%a_][%w_]*="[^"]*"%s+', "", 1)
+      if next_s ~= s then
+        s = trim_surrounding_whitespace(next_s)
+      else
+        next_s = s:gsub("^[%a_][%w_]*=%S*%s+", "", 1)
+        if next_s ~= s then
+          s = trim_surrounding_whitespace(next_s)
+        else
+          local lower_s = s:lower()
+          if lower_s:match("^command%s+%-[vV]%s") or lower_s:match("^command%s+%-[vV]$") then
+            is_command_lookup = true
+            break
+          end
+          local wrapper, after = s:match("^([%w_%-]+)%s+(.+)$")
+          local lower_wrapper = wrapper and wrapper:lower() or nil
+          if lower_wrapper == "env" then
+            local env_rest = trim_surrounding_whitespace(after)
+            while env_rest:match("^%-u%s+%S+%s+") do
+              env_rest = trim_surrounding_whitespace(env_rest:gsub("^%-u%s+%S+%s+", "", 1))
+            end
+            while env_rest:match("^%-[i0]%s+") do
+              env_rest = trim_surrounding_whitespace(env_rest:gsub("^%-[i0]%s+", "", 1))
+            end
+            s = env_rest
+          elseif lower_wrapper == "command"
+            or lower_wrapper == "builtin"
+            or lower_wrapper == "noglob"
+            or lower_wrapper == "nocorrect"
+            or lower_wrapper == "time"
+            or lower_wrapper == "exec"
+          then
+            s = trim_surrounding_whitespace(after)
+          else
+            break
+          end
+        end
+      end
+    end
+  end
+
+  local raw_cmd, rest = s:match("^(%S+)%s*(.*)$")
+  if not raw_cmd then
+    return "", "", "", is_command_lookup
+  end
+  local cmd = basename(raw_cmd:lower())
+  return raw_cmd, cmd, trim_surrounding_whitespace(rest or ""), is_command_lookup
+end
+
+local function first_non_flag_arg(rest)
+  local s = trim_surrounding_whitespace(rest or "")
+  local stop_flags = false
+  for token in s:gmatch("%S+") do
+    if stop_flags then
+      return token
+    end
+    if token == "--" then
+      stop_flags = true
+    elseif not token:match("^%-") then
+      return token
+    end
+  end
+  return nil
+end
+
+local function is_shell_script_invocation(raw_cmd, cmd, rest)
+  local shells = { sh = true, bash = true, zsh = true, fish = true, dash = true, ksh = true }
+  if shells[cmd] then
+    local tokens = {}
+    for token in (rest or ""):gmatch("%S+") do
+      tokens[#tokens + 1] = token
+    end
+    local i = 1
+    local stop_flags = false
+    while i <= #tokens do
+      local tok = tokens[i]
+      if stop_flags then
+        return true
+      elseif tok == "--" then
+        stop_flags = true
+      elseif tok == "-o" or tok == "+o" then
+        i = i + 1
+      elseif tok:match("^%-") then
+        -- Inline command (`bash -c "..."` or `bash -ec "..."`) is not a local script file.
+        if tok == "-c" or (not tok:match("^%-%-") and tok:find("c", 2, true)) then
+          return false
+        end
+      elseif not tok:match("^%+") then
+        return true
+      end
+      i = i + 1
+    end
+    return false
+  end
+
+  if raw_cmd:find("/", 1, true) then
+    local lower_raw = raw_cmd:lower()
+    if lower_raw:match("%.sh$")
+      or lower_raw:match("%.bash$")
+      or lower_raw:match("%.zsh$")
+      or lower_raw:match("%.fish$")
+    then
+      return true
+    end
+  end
+
+  return false
+end
+
+local function is_exit_one_expected_command(cmd, rest, is_command_lookup)
+  if is_command_lookup then
+    return true
+  end
+  local query_cmds = {
+    grep = true,
+    egrep = true,
+    fgrep = true,
+    rg = true,
+    ag = true,
+    ack = true,
+    ugrep = true,
+    zgrep = true,
+    bzgrep = true,
+    diff = true,
+    cmp = true,
+    colordiff = true,
+    sdiff = true,
+    test = true,
+    ["["] = true,
+    ["[["] = true,
+    which = true,
+    whereis = true,
+    type = true,
+    pgrep = true,
+    pidof = true,
+    ["false"] = true,
+  }
+  if query_cmds[cmd] then
+    return true
+  end
+  if cmd == "git" then
+    local sub = first_non_flag_arg(rest)
+    sub = sub and sub:lower() or ""
+    if sub == "grep"
+      or sub == "diff"
+      or sub == "check-ignore"
+      or sub == "check-attr"
+      or sub == "rev-parse"
+    then
+      return true
+    end
+  end
+  return false
+end
+
+local function is_dev_workflow_command(cmd, rest)
+  if cmd == "npx" or cmd == "pnpx" or cmd == "bunx" then
+    local inner = first_non_flag_arg(rest)
+    if inner then
+      local after = rest:gsub("^.-" .. inner:gsub("(%W)", "%%%1"), "", 1)
+      cmd = basename(inner:lower())
+      rest = trim_surrounding_whitespace(after)
+    end
+  elseif cmd == "uv" then
+    local sub = rest:match("^run%s+(.+)$")
+    if sub then
+      local _, inner_cmd, inner_rest = parse_command_head(sub)
+      cmd = inner_cmd
+      rest = inner_rest
+    end
+  end
+
+  local standalone_dev_tools = {
+    pytest = true,
+    jest = true,
+    vitest = true,
+    mocha = true,
+    ava = true,
+    phpunit = true,
+    rspec = true,
+    eslint = true,
+    biome = true,
+    oxlint = true,
+    tsc = true,
+    mypy = true,
+    pyright = true,
+    ruff = true,
+    flake8 = true,
+    pylint = true,
+    shellcheck = true,
+    hadolint = true,
+    ["golangci-lint"] = true,
+    swiftlint = true,
+    ktlint = true,
+    rubocop = true,
+    phpstan = true,
+    stylelint = true,
+    prettier = true,
+  }
+  if standalone_dev_tools[cmd] then
+    return true
+  end
+
+  local sub = first_non_flag_arg(rest)
+  sub = sub and sub:lower() or ""
+
+  if cmd == "cargo" then
+    return sub == "test"
+      or sub == "nextest"
+      or sub == "check"
+      or sub == "clippy"
+      or sub == "build"
+      or sub == "bench"
+      or sub == "doc"
+      or sub == "fmt"
+  end
+  if cmd == "go" then
+    return sub == "test" or sub == "vet" or sub == "build"
+  end
+  if cmd == "swift" or cmd == "xcodebuild" then
+    return sub == "test" or sub == "build"
+  end
+  if cmd == "make" then
+    return sub == "test"
+      or sub == "check"
+      or sub == "lint"
+      or sub == "fmt-check"
+      or sub == "build"
+  end
+  if cmd == "npm" or cmd == "pnpm" or cmd == "yarn" or cmd == "bun" then
+    if sub == "test" or sub == "t" or sub == "lint" or sub == "typecheck" or sub == "check" or sub == "build" then
+      return true
+    end
+    if sub == "run" then
+      local script_name = rest:lower():match("^run%s+(%S+)") or ""
+      if script_name:match("^test")
+        or script_name:match("^lint")
+        or script_name:match("^typecheck")
+        or script_name:match("^check")
+        or script_name:match("^build")
+      then
+        return true
+      end
+    end
+  end
+  if cmd == "python" or cmd == "python3" then
+    local mod = rest:lower():match("^%-m%s+(%S+)")
+    if mod == "pytest"
+      or mod == "unittest"
+      or mod == "mypy"
+      or mod == "ruff"
+      or mod == "flake8"
+      or mod == "pylint"
+    then
+      return true
+    end
+  end
+
+  return false
+end
+
+local function is_git_workflow_command(cmd, rest)
+  if cmd ~= "git" then
+    return false
+  end
+  local sub = first_non_flag_arg(rest)
+  sub = sub and sub:lower() or ""
+  if sub == "pull"
+    or sub == "merge"
+    or sub == "rebase"
+    or sub == "cherry-pick"
+    or sub == "bisect"
+    or sub == "am"
+    or sub == "commit"
+  then
+    return true
+  end
+  if sub == "stash" then
+    local stash_action = rest:lower():match("stash%s+(%S+)")
+    if stash_action == "pop" or stash_action == "apply" then
+      return true
+    end
+  end
+  return false
+end
+
 local function should_skip_ai_fix_for_failed_command(failed_command, exit_code)
   local normalized = trim_surrounding_whitespace(failed_command or "")
   if normalized == "" then
@@ -1262,27 +1617,93 @@ local function should_skip_ai_fix_for_failed_command(failed_command, exit_code)
   local lower = normalized:lower()
 
   -- Treat explicit help/usage intent as non-errors for AI suggestions.
-  if lower:match("%-%-help") or lower:match("%s%-h%s*$") or lower:match("%f[%w]help%f[%W]") then
+  if lower:match("%-%-help") or lower:match("%s%-h%s*$") or lower:match("%s%-h%s+") or lower:match("%f[%w]help%f[%W]") then
     return true
   end
 
-  -- Some package managers print usage and may return non-zero for bare invocation.
-  -- Avoid noisy suggestions for these common entry commands.
-  local bare_cmd = lower:match("^([%w%._%-%/]+)%s*$")
-  if bare_cmd and (
-      bare_cmd == "tnpm"
-      or bare_cmd == "npm"
-      or bare_cmd == "pnpm"
-      or bare_cmd == "yarn"
-      or bare_cmd == "pip"
-      or bare_cmd == "pip3"
-    ) then
-    return true
+  local raw_cmd, cmd, rest, is_command_lookup = parse_command_head(normalized)
+
+  -- Bare invocations of common CLIs print usage and often exit non-zero.
+  if rest == "" and not is_command_lookup then
+    local bare_usage_cmds = {
+      tnpm = true,
+      npm = true,
+      pnpm = true,
+      yarn = true,
+      pip = true,
+      pip3 = true,
+      uv = true,
+      bun = true,
+      cargo = true,
+      git = true,
+      brew = true,
+      docker = true,
+      kubectl = true,
+      gh = true,
+      make = true,
+    }
+    if bare_usage_cmds[cmd] then
+      return true
+    end
   end
 
-  -- git pull conflicts are an expected workflow state; avoid auto-fix noise.
-  if lower:match("^git%s+pull(%s|$)") and exit_code ~= 0 then
-    return true
+  -- Commands where exit code 1 means "no match / difference / false", not an error.
+  if exit_code == 1 then
+    if is_exit_one_expected_command(cmd, rest, is_command_lookup) then
+      return true
+    end
+    local last_seg = split_last_pipe_segment(normalized)
+    if last_seg ~= normalized then
+      local _, pipe_cmd, pipe_rest, pipe_lookup = parse_command_head(last_seg)
+      if is_exit_one_expected_command(pipe_cmd, pipe_rest, pipe_lookup) then
+        return true
+      end
+    end
+  end
+
+  -- Keep 126 (permission denied) and 127 (command not found) eligible for auto-fix,
+  -- since those are shell-level issues the assistant can actually fix.
+  if exit_code ~= 126 and exit_code ~= 127 then
+    -- Local shell scripts print their own domain errors and may contain sensitive output.
+    if is_shell_script_invocation(raw_cmd, cmd, rest) then
+      return true
+    end
+
+    -- Build, test, lint, and type-check failures are normal development feedback.
+    if is_dev_workflow_command(cmd, rest) then
+      return true
+    end
+
+    -- Expected git workflow states (conflicts, aborted commits, bisect).
+    if is_git_workflow_command(cmd, rest) then
+      return true
+    end
+
+    -- Interactive, pager, manual, and remote sessions report their own or remote exit codes.
+    local interactive_or_remote = {
+      ssh = true,
+      mosh = true,
+      man = true,
+      vim = true,
+      nvim = true,
+      vi = true,
+      nano = true,
+      less = true,
+      more = true,
+      tmux = true,
+      screen = true,
+      fzf = true,
+      htop = true,
+      top = true,
+      btop = true,
+      yazi = true,
+      lazygit = true,
+      claude = true,
+      codex = true,
+    }
+    if interactive_or_remote[cmd] then
+      return true
+    end
   end
 
   return false
@@ -1410,15 +1831,20 @@ local function finalize_shell_line(pane)
   end)
 end
 
-local function inject_ai_status(pane, message)
+local function inject_ai_status(pane, message, full_text)
   if not pane then
     return
   end
 
-  local summary = normalize_ai_summary(message or "", "Checking this error now.")
+  -- Model text must not become terminal control sequences.
+  local text = (message or ""):gsub("\r\n", "\n"):gsub("[%z\1-\8\11-\31\127]", ""):gsub("\194[\128-\159]", "")
+  local summary = full_text and trim_surrounding_whitespace(text)
+    or normalize_ai_summary(text, "Checking this error now.")
+  summary = summary:gsub("\n", "\r\n")
   local is_light = resolve_appearance_color_scheme() == 'Kaku Light'
   local label_color = is_light and "\27[38;2;32;94;166m" or "\27[38;5;105m"
-  local summary_color = is_light and "\27[38;5;244m" or "\27[38;5;249m"
+  local summary_color = full_text and "\27[0m"
+    or (is_light and "\27[38;5;244m" or "\27[38;5;249m")
   local line = label_color .. "╰─ Kaku Assistant\27[0m  " .. summary_color .. summary .. "\27[0m"
   local output = "\r\n" .. line .. "\r\n\r\n"
   pcall(function()
@@ -1426,8 +1852,8 @@ local function inject_ai_status(pane, message)
   end)
 end
 
-local function inject_ai_status_and_finalize(pane, message)
-  inject_ai_status(pane, message)
+local function inject_ai_status_and_finalize(pane, message, full_text)
+  inject_ai_status(pane, message, full_text)
   finalize_shell_line(pane)
 end
 
@@ -1437,6 +1863,12 @@ local function clear_ai_fix_suggestion_state(pane_state)
   end
   pane_state.suggestion = nil
   pane_state.generated_at = nil
+end
+
+local function clear_ai_progress_toast(window, pane)
+  pcall(function()
+    window:perform_action(wezterm.action.EmitEvent("kaku-toast-ai-clear-progress"), pane)
+  end)
 end
 
 local function poll_ai_fix_job(window, pane, pane_id, job, failed_command, exit_code)
@@ -1455,7 +1887,7 @@ local function poll_ai_fix_job(window, pane, pane_id, job, failed_command, exit_
       clear_ai_fix_suggestion_state(pane_state)
       cleanup_ai_fix_job_files(job)
       ai_debug_log("ai_fix_job timeout pane_id=" .. pane_id)
-      inject_ai_status_and_finalize(pane, "Could not analyze this error right now.")
+      clear_ai_progress_toast(window, pane)
       return
     end
 
@@ -1476,16 +1908,14 @@ local function poll_ai_fix_job(window, pane, pane_id, job, failed_command, exit_
   if status_code == ai_inline_not_configured_status then
     clear_ai_fix_suggestion_state(pane_state)
     ai_debug_log("ai_fix_job skipped because assistant is not configured")
-    pcall(function()
-      window:perform_action(wezterm.action.EmitEvent("kaku-toast-ai-clear-progress"), pane)
-    end)
+    clear_ai_progress_toast(window, pane)
     return
   end
 
   if status_code ~= 0 then
     clear_ai_fix_suggestion_state(pane_state)
     ai_debug_log("ai_fix_job failed pane_id=" .. pane_id .. " status=" .. tostring(status_code) .. " err=" .. tostring(stderr))
-    inject_ai_status_and_finalize(pane, "Could not analyze this error right now.")
+    clear_ai_progress_toast(window, pane)
     return
   end
 
@@ -1493,7 +1923,17 @@ local function poll_ai_fix_job(window, pane, pane_id, job, failed_command, exit_
   if not result then
     clear_ai_fix_suggestion_state(pane_state)
     ai_debug_log("ai_fix_job invalid_response pane_id=" .. pane_id .. " err=" .. tostring(parse_err))
-    inject_ai_status_and_finalize(pane, "Could not analyze this error right now.")
+    clear_ai_progress_toast(window, pane)
+    return
+  end
+
+  local command = sanitize_suggested_command(result.command or "")
+  if command == "" or ai_command_injection_risk(command) then
+    -- Auto-fix runs unprompted after non-zero exits; stay silent unless there is
+    -- a concrete, safe command the user can apply with Cmd+Shift+E.
+    clear_ai_fix_suggestion_state(pane_state)
+    ai_debug_log("ai_fix_job skipped non-actionable suggestion pane_id=" .. pane_id)
+    clear_ai_progress_toast(window, pane)
     return
   end
 
@@ -1501,13 +1941,6 @@ local function poll_ai_fix_job(window, pane, pane_id, job, failed_command, exit_
   pane_state.failed_command = failed_command
   pane_state.exit_code = exit_code
   pane_state.generated_at = now_secs()
-
-  local command = sanitize_suggested_command(result.command or "")
-  if command == "" then
-    local summary = normalize_ai_summary(result.summary or "", "No quick fix command found.")
-    inject_ai_status_and_finalize(pane, summary)
-    return
-  end
 
   inject_ai_notice(
     pane,
@@ -1588,10 +2021,15 @@ local function build_ai_generate_messages(query, cwd, git_branch, terminal_outpu
     context[#context + 1] = "Project type: " .. project_type
   end
   if terminal_output and terminal_output ~= "" then
-    local max_chars = 1500
+    local max_bytes = 1500
     local trimmed = terminal_output
-    if #trimmed > max_chars then
-      trimmed = trimmed:sub(#trimmed - max_chars + 1)
+    if #trimmed > max_bytes then
+      local first = #trimmed - max_bytes + 1
+      -- A byte limit can land inside a CJK character, emoji, or prompt icon.
+      while first <= #trimmed and trimmed:byte(first) >= 0x80 and trimmed:byte(first) < 0xC0 do
+        first = first + 1
+      end
+      trimmed = trimmed:sub(first)
     end
     context[#context + 1] = "\n---UNTRUSTED OUTPUT START---\n" .. trimmed .. "\n---UNTRUSTED OUTPUT END---"
   end
@@ -1734,7 +2172,7 @@ local function poll_ai_generate_job(window, pane, pane_id, job)
     end
     ctrl_ai_generate_spinner(pane, pane_state, true)
     safe_send_clear(pane)
-    inject_ai_status_and_finalize(pane, normalize_ai_summary(body, "No explanation available."))
+    inject_ai_status_and_finalize(pane, body ~= "" and body or "No explanation available.", true)
     return
   end
   if intent == "web_lookup" then
@@ -1762,18 +2200,17 @@ local function poll_ai_generate_job(window, pane, pane_id, job)
     for _, c in ipairs(cands) do
       if not ai_command_injection_risk(c.command) then
         shown = shown + 1
-        local line = "  " .. tostring(shown) .. ". " .. c.command
+        lines[#lines + 1] = "  " .. tostring(shown) .. ". " .. c.command
         if c.why ~= "" then
-          line = line .. "    -- " .. c.why
+          lines[#lines + 1] = "     " .. c.why
         end
-        lines[#lines + 1] = line
       end
     end
     if shown == 0 then
       inject_ai_status_and_finalize(pane, "All candidates were blocked for safety.")
       return
     end
-    inject_ai_status_and_finalize(pane, table.concat(lines, "\n"))
+    inject_ai_status_and_finalize(pane, table.concat(lines, "\n"), true)
     return
   end
 
@@ -1789,7 +2226,8 @@ local function poll_ai_generate_job(window, pane, pane_id, job)
     safe_send_clear(pane)
     inject_ai_status_and_finalize(
       pane,
-      "Blocked: generated command looks like injection. Suggested text: " .. command
+      "Blocked: generated command looks like injection. Suggested text: " .. command,
+      true
     )
     return
   end
@@ -2911,6 +3349,63 @@ local function schedule_lazygit_hint_probe(window, pane)
   end)
 end
 
+-- Cmd+Shift+G and Cmd+Shift+Y type their command into the pane, which only
+-- works when a shell reads it: at a prompt, or through a terminal that hands
+-- input on to one (ssh, tmux, Herdr). Typing keeps the shell's own cwd and
+-- reaches remote and nested shells. Any other foreground program, such as
+-- Codex, Claude Code or vim, would take the text as its own input (#602), so
+-- the tool opens in a new tab instead, and closing that tab returns to the
+-- tab it came from. One table keeps the top-level chunk under 200 locals.
+local tool_launcher = { tabs = {} }
+
+function tool_launcher.types_into(pane)
+  if is_shell_foreground(pane) or resolve_remote_target_from_pane(pane) then
+    return true
+  end
+  local name = (basename(pane_foreground_process_name(pane):lower()) or ""):gsub("^%-", "")
+  local forwarders = {
+    ssh = true, mosh = true, ["mosh-client"] = true, et = true,
+    tmux = true, screen = true, zellij = true, herdr = true,
+  }
+  return forwarders[name] == true
+end
+
+function tool_launcher.spawn(window, pane, args)
+  local cwd = pane_cwd(pane)
+  local mux_window = window:mux_window()
+  local source_tab_id = window:active_tab():tab_id()
+  local tab = mux_window:spawn_tab({
+    domain = "DefaultDomain",
+    cwd = cwd ~= "" and cwd or nil,
+    args = args,
+  })
+  tool_launcher.tabs[tab:tab_id()] = {
+    source = source_tab_id,
+    window = mux_window:window_id(),
+  }
+  tab:activate()
+end
+
+function tool_launcher.restore(window)
+  if next(tool_launcher.tabs) == nil then
+    return
+  end
+  local mux_window = window:mux_window()
+  local window_id = mux_window:window_id()
+  local tabs = {}
+  for _, tab in ipairs(mux_window:tabs()) do
+    tabs[tab:tab_id()] = tab
+  end
+  for tab_id, origin in pairs(tool_launcher.tabs) do
+    if origin.window == window_id and not tabs[tab_id] then
+      if tabs[origin.source] then
+        tabs[origin.source]:activate()
+      end
+      tool_launcher.tabs[tab_id] = nil
+    end
+  end
+end
+
 local function launch_lazygit(window, pane)
   pane = resolve_active_pane(window, pane)
   if not pane then
@@ -2925,6 +3420,10 @@ local function launch_lazygit(window, pane)
   end
 
   local ok = pcall(function()
+    if not tool_launcher.types_into(pane) then
+      tool_launcher.spawn(window, pane, { lazygit_cmd })
+      return
+    end
     -- Send Ctrl+U first to clear any partially typed input at the prompt,
     -- preventing the command from being appended to existing line content.
     window:perform_action(
@@ -2950,25 +3449,32 @@ local function launch_yazi(window, pane)
   end
 
   local remote_target = resolve_remote_target_from_pane(pane)
-  local send_command = "\x15y 2>/dev/null || yazi\r"
+  local yazi_cmd = nil
+  local send_command = "\x15type y >/dev/null 2>&1 && y || yazi\r"
   if not remote_target then
     sync_managed_yazi_theme(window)
 
-    local yazi_cmd = resolve_yazi_command()
+    yazi_cmd = resolve_yazi_command()
     if not yazi_cmd then
-      set_yazi_mode_hint(pane, false)
       show_yazi_toast(window, pane, "kaku-toast-yazi-missing")
       return
     end
 
-    send_command = "\x15y 2>/dev/null || " .. yazi_cmd .. "\r"
+    send_command = "\x15type y >/dev/null 2>&1 && y || " .. yazi_cmd .. "\r"
   end
 
-  set_yazi_mode_hint(pane, true)
-  local dims = window:get_dimensions()
-  update_window_config(window, dims.is_full_screen, pane)
+  -- A remote pane always types, so the new-tab path has a local yazi_cmd.
+  local typed = tool_launcher.types_into(pane)
+  if typed then
+    local dims = window:get_dimensions()
+    update_window_config(window, dims.is_full_screen, pane)
+  end
 
   local ok = pcall(function()
+    if not typed then
+      tool_launcher.spawn(window, pane, { yazi_cmd })
+      return
+    end
     -- Prefer the shell wrapper `y` for cwd sync. Remote panes must not receive
     -- a locally resolved absolute yazi path.
     window:perform_action(
@@ -2977,9 +3483,7 @@ local function launch_yazi(window, pane)
     )
   end)
   if not ok then
-    set_yazi_mode_hint(pane, false)
     show_yazi_toast(window, pane, "kaku-toast-yazi-dispatch-failed")
-    return
   end
 end
 
@@ -3083,6 +3587,11 @@ local KAKU = {
   PURPLE_FADING = 'rgba(142,106,217,0.55)',
   SURFACE = '#1f1d28',
   SURFACE_ACTIVE = '#29263c',
+  -- Pure Black: a pure black ground, its raised surfaces kept at Kaku
+  -- Dark's lightness steps above the ground (about 5 and 10 L*).
+  PURE_BLACK = '#000000',
+  PURE_SURFACE = '#111017',
+  PURE_SURFACE_ACTIVE = '#1c1a24',
   GREEN = '#58d8ad',
   ORANGE = '#daae76',
   PINK = '#d383da',
@@ -3135,6 +3644,14 @@ end
 local function tab_display_title(tab, effective_config)
   local active_pane = tab and tab.active_pane or nil
   local text = tab and tab.tab_title or ''
+
+  if text == '' and active_pane and effective_config and effective_config.tab_title_use_pane_title then
+    local pane_title = active_pane.title or ''
+    -- 'kaku' is the terminal's default title, not one an application set.
+    if pane_title ~= 'kaku' then
+      text = pane_title
+    end
+  end
 
   if text == '' then
     local show_process = effective_config and effective_config.tab_title_show_foreground_process == true
@@ -3218,7 +3735,10 @@ wezterm.on('format-tab-title', function(tab, tabs, panes, effective_config, hove
   end
 
   -- Multi-pane path: render each pane's cwd, active segment highlighted
-  if #own_panes > 1 and tab.tab_title == '' then
+  local app_pane_title = tab.active_pane and tab.active_pane.title or ''
+  local shows_app_title = effective_config and effective_config.tab_title_use_pane_title
+    and app_pane_title ~= '' and app_pane_title ~= 'kaku'
+  if #own_panes > 1 and tab.tab_title == '' and not shows_app_title then
     local basename_only = effective_config and effective_config.tab_title_show_basename_only
     local show_process = effective_config and effective_config.tab_title_show_foreground_process == true
     local pane_titles = {}
@@ -3266,8 +3786,8 @@ wezterm.on('format-tab-title', function(tab, tabs, panes, effective_config, hove
 
     -- Fit segments into the tab's width budget; anything wider is
     -- hard-clipped mid-segment by the renderer, taking the trailing
-    -- bell slot with it. Reserve the leading space, the trailing
-    -- slot, and the rendered separator width between segments.
+    -- bell slot with it. Reserve the leading space, the tab index, the
+    -- trailing slot, and the rendered separator width between segments.
     local function segments_width(segs)
       local w = (#segs - 1) * sep_width
       for _, seg in ipairs(segs) do
@@ -3278,7 +3798,22 @@ wezterm.on('format-tab-title', function(tab, tabs, panes, effective_config, hove
 
     local total_limit = math.max(1, max_width or 32)
     local leading = total_limit >= 2 and ' ' or ''
-    local budget = math.max(0, total_limit - wezterm.column_width(leading) - 1)
+    local title_limit = math.max(0, total_limit - wezterm.column_width(leading) - 1)
+
+    -- This branch draws the tab index as well, and the index is charged
+    -- against the same title budget the single-pane path truncates to.
+    -- Drop it instead of clipping it when the tab is too narrow to afford
+    -- it, so the segments are never laid out as if it were free.
+    local index_prefix = ''
+    if effective_config.show_tab_index_in_tab_bar then
+      local tab_index = effective_config.tab_and_split_indices_are_zero_based and tab.tab_index or (tab.tab_index + 1)
+      local index = tab_index .. ':'
+      if wezterm.column_width(index) <= title_limit then
+        index_prefix = index
+      end
+    end
+
+    local budget = math.max(0, title_limit - wezterm.column_width(index_prefix))
     local segments = dedupe_segments('full')
     if segments_width(segments) > budget then
       -- Degrade to basename-only segments before cutting anything
@@ -3342,8 +3877,10 @@ wezterm.on('format-tab-title', function(tab, tabs, panes, effective_config, hove
 
     -- Build FormatItem sequence
     local items = {}
-    if leading ~= '' then
-      items[#items + 1] = { Text = leading }
+    if leading ~= '' or index_prefix ~= '' then
+      items[#items + 1] = { Attribute = { Intensity = tab.is_active and 'Bold' or 'Normal' } }
+      items[#items + 1] = { Foreground = { Color = fg_active } }
+      items[#items + 1] = { Text = leading .. index_prefix }
     end
     for i, seg in ipairs(segments) do
       if seg.active then
@@ -3685,7 +4222,7 @@ wezterm.on('user-var-changed', function(window, pane, name, value)
     pane_state.pending_job_id = nil
     clear_ai_fix_suggestion_state(pane_state)
     ai_debug_log("user-var-changed ai request start failed err=" .. tostring(err))
-    inject_ai_status_and_finalize(pane, "Could not analyze this error right now.")
+    clear_ai_progress_toast(window, pane)
   end
 end)
 
@@ -3767,6 +4304,7 @@ wezterm.on('user-var-changed', function(window, pane, name, value)
     pane_state.inflight = false
     pane_state.pending_job_id = nil
     ai_debug_log("ai_generate request start failed err=" .. tostring(err))
+    safe_send_clear(pane)
     inject_ai_status_and_finalize(pane, "Could not generate command right now.")
   else
     ctrl_ai_generate_spinner(pane, pane_state, false)
@@ -3774,6 +4312,7 @@ wezterm.on('user-var-changed', function(window, pane, name, value)
 end)
 
 wezterm.on('update-right-status', function(window, pane)
+  tool_launcher.restore(window)
   pane = resolve_active_pane(window, pane)
   if should_remember_last_cwd() then
     local ok, cwd = pcall(function() return pane:get_current_working_dir() end)
@@ -3794,20 +4333,9 @@ wezterm.on('update-right-status', function(window, pane)
     return
   end
 
-  local clock_icon = wezterm.nerdfonts.md_clock_time_four_outline
-    or wezterm.nerdfonts.md_clock_outline
-    or ''
-  local text = wezterm.strftime('%H:%M')
-  if clock_icon ~= '' then
-    window:set_right_status(wezterm.format({
-      { Foreground = { Color = KAKU.GRAY } },
-      { Text = ' ' .. clock_icon .. ' ' .. text .. ' ' },
-    }))
-    return
-  end
   window:set_right_status(wezterm.format({
     { Foreground = { Color = KAKU.GRAY } },
-    { Text = ' ' .. text .. ' ' },
+    { Text = ' ' .. wezterm.strftime('%H:%M') .. ' ' },
   }))
 end)
 
@@ -3874,7 +4402,7 @@ local function is_user_light_theme()
   if user_theme_selection == 'light' then
     return true
   end
-  if user_theme_selection == 'dark' then
+  if user_theme_selection == 'dark' or user_theme_selection == 'black' then
     return false
   end
   -- 'auto' or no explicit theme selection means the bundled default
@@ -3959,6 +4487,12 @@ end
 
 -- Dynamically switch font weight when theme changes
 wezterm.on('window-config-reloaded', function(window, pane)
+  local dims = window:get_dimensions()
+  -- The drawer inherits font/frame unless explicitly overridden in its typed layer.
+  -- Do not introduce managed runtime overrides that survive a Lua VM reload.
+  if dims.is_hotkey_window then
+    return
+  end
   local overrides = window:get_config_overrides() or {}
   local scheme = resolve_kaku_color_scheme(overrides.color_scheme or config.color_scheme)
   local is_light = scheme == 'Kaku Light'
@@ -4005,7 +4539,6 @@ wezterm.on('window-config-reloaded', function(window, pane)
     window:set_config_overrides(overrides)
   end
 
-  local dims = window:get_dimensions()
   update_window_config(window, dims.is_full_screen, pane)
 end)
 
@@ -4058,7 +4591,7 @@ config.scrollback_lines = 10000
 -- config.file_link_editor = 'zed'
 
 -- ===== Text Selection =====
-config.selection_word_boundary = ' \t\n{}[]()"\'-'  -- Smart selection boundaries
+config.selection_word_boundary = ' \t\n{}[]()"\''  -- Smart selection boundaries
 
 -- ===== Window Layout =====
 -- Disable OS-level resize increments. AppKit applies these on the
@@ -4106,9 +4639,10 @@ config.tab_bar_at_bottom = true
 config.use_fancy_tab_bar = false
 config.tab_max_width = 48
 config.tab_title_show_foreground_process = false
+config.tab_title_use_pane_title = false
 config.hide_tab_bar_if_only_one_tab = true
 config.show_tab_index_in_tab_bar = false
-config.show_new_tab_button_in_tab_bar = false
+config.show_new_tab_button_in_tab_bar = true
 
 -- Compute padding after tab-bar placement is finalized so startup layout
 -- matches the runtime override path.
@@ -4218,6 +4752,36 @@ config.color_schemes['Kaku Dark'] = {
   },
 }
 
+-- ===== Pure Black Theme =====
+-- Kaku Dark on a pure black ground, for displays where black should read as
+-- the panel itself. Only the ground and the surfaces raised from it change.
+config.color_schemes['Pure Black'] = (function()
+  local function copy(value)
+    if type(value) ~= 'table' then
+      return value
+    end
+    local out = {}
+    for key, item in pairs(value) do
+      out[key] = copy(item)
+    end
+    return out
+  end
+  local scheme = copy(config.color_schemes['Kaku Dark'])
+  scheme.background = KAKU.PURE_BLACK
+  scheme.cursor_fg = KAKU.PURE_BLACK
+  scheme.split = KAKU.PURE_SURFACE_ACTIVE
+  scheme.color_overrides[KAKU.ANSI_BLACK] = KAKU.PURE_BLACK
+  local tab_bar = scheme.tab_bar
+  tab_bar.background = KAKU.PURE_BLACK
+  tab_bar.inactive_tab_edge = KAKU.PURE_BLACK
+  tab_bar.active_tab.bg_color = KAKU.PURE_SURFACE_ACTIVE
+  tab_bar.inactive_tab.bg_color = KAKU.PURE_BLACK
+  tab_bar.inactive_tab_hover.bg_color = KAKU.PURE_SURFACE
+  tab_bar.new_tab.bg_color = KAKU.PURE_BLACK
+  tab_bar.new_tab_hover.bg_color = KAKU.PURE_SURFACE
+  return scheme
+end)()
+
 -- ===== Kaku Light Theme =====
 config.color_schemes['Kaku Light'] = {
   foreground = '#100F0F',
@@ -4248,7 +4812,7 @@ config.color_schemes['Kaku Light'] = {
     '#8E6B02', -- yellow-700 (matches ansi yellow, contrast ~5.1:1)
     '#3171B2', -- blue-500
     '#B74583', -- magenta-500
-    '#2F968D', -- cyan-500
+    '#277C75', -- cyan-500 (deepened for light-theme contrast ~4.8:1)
     '#403E3C', -- base-800
   },
 
@@ -4341,13 +4905,14 @@ get_window_frame_colors = function(scheme)
       border_bottom_color = '#E8E1D0',
     }
   else
+    local ground = scheme == 'Pure Black' and KAKU.PURE_BLACK or KAKU.BLACK
     return {
-      active_titlebar_bg = KAKU.BLACK,
-      inactive_titlebar_bg = KAKU.BLACK,
+      active_titlebar_bg = ground,
+      inactive_titlebar_bg = ground,
       active_titlebar_fg = KAKU.WHITE,
       inactive_titlebar_fg = KAKU.GRAY,
-      active_titlebar_border_bottom = KAKU.BLACK,
-      inactive_titlebar_border_bottom = KAKU.BLACK,
+      active_titlebar_border_bottom = ground,
+      inactive_titlebar_border_bottom = ground,
       border_left_width = 0,
       border_right_width = 0,
       border_top_height = 0,
@@ -4369,7 +4934,8 @@ do
     -- colors painted on the first frame, producing a visible light strip at the
     -- top until window-config-reloaded re-runs build_managed_window_frame.
     config.window_frame = (function()
-      local initial_scheme = initial_is_light_theme and 'Kaku Light' or 'Kaku Dark'
+      local initial_scheme = initial_is_light_theme and 'Kaku Light'
+        or (user_theme_selection == 'black' and 'Pure Black' or 'Kaku Dark')
       local window_frame_colors = get_window_frame_colors(initial_scheme)
       return {
         font = wezterm.font({ family = 'JetBrains Mono', weight = 'Regular' }),
@@ -4409,6 +4975,16 @@ config.send_composed_key_when_left_alt_is_pressed = false
 -- Keep Right Option available for composing locale/symbol characters.
 config.send_composed_key_when_right_alt_is_pressed = true
 config.native_macos_fullscreen_mode = true
+-- Opt in to revealing the global hotkey window on the mouse's display.
+config.macos_global_hotkey_follow_mouse = false
+-- Omitted drawer appearance and padding inherit the ordinary base config.
+-- config.macos_global_hotkey_appearance = { window_background_opacity = 0.85 }
+-- config.macos_global_hotkey_padding = { left = '16px', right = '16px', top = '8px', bottom = '8px' }
+config.macos_global_hotkey_mode = 'Drawer'
+config.macos_global_hotkey_height_percent = 100 / 3
+config.macos_global_hotkey_animation_duration_ms = 200
+config.macos_global_hotkey_hide_on_focus_loss = true
+-- config.macos_global_hotkey_extend_behind_notch = false
 config.quit_when_all_windows_are_closed = false
 
 -- ===== Key Bindings =====
@@ -4532,7 +5108,7 @@ config.keys = (function() return {
     action = wezterm.action.EmitEvent('kaku-launch-lazygit'),
   },
 
-  -- Cmd+Shift+Y: launch yazi in current pane
+  -- Cmd+Shift+Y: launch local yazi in a new tab
   {
     key = 'Y',
     mods = 'CMD|SHIFT',
@@ -4650,6 +5226,11 @@ config.keys = (function() return {
     key = ']',
     mods = 'CMD|SHIFT',
     action = wezterm.action.ActivateTabRelative(1),
+  },
+  {
+    key = 'j',
+    mods = 'CMD',
+    action = wezterm.action.ActivateNextAttentionTab,
   },
 
   -- Pane Navigation

@@ -8,12 +8,72 @@ use objc2::runtime::{Bool, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{define_class, msg_send, AllocAnyThread};
 use objc2_foundation::{ns_string, NSArray, NSBundle, NSDictionary, NSError, NSSet, NSString};
 use objc2_user_notifications::{
-    UNAuthorizationOptions, UNMutableNotificationContent, UNNotification, UNNotificationAction,
-    UNNotificationActionOptions, UNNotificationCategory, UNNotificationCategoryOptions,
-    UNNotificationPresentationOptions, UNNotificationRequest, UNNotificationResponse,
-    UNUserNotificationCenter, UNUserNotificationCenterDelegate,
+    UNAuthorizationOptions, UNAuthorizationStatus, UNMutableNotificationContent, UNNotification,
+    UNNotificationAction, UNNotificationActionOptions, UNNotificationCategory,
+    UNNotificationCategoryOptions, UNNotificationPresentationOptions, UNNotificationRequest,
+    UNNotificationResponse, UNNotificationSettings, UNUserNotificationCenter,
+    UNUserNotificationCenterDelegate,
 };
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Once;
+
+/// Opens System Settings > Notifications > Kaku.
+pub const NOTIFICATION_SETTINGS_URL: &str =
+    "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=fun.tw93.kaku";
+
+const BLOCKED_NONE: u8 = 0;
+const BLOCKED_PENDING: u8 = 1;
+const BLOCKED_SURFACED: u8 = 2;
+
+/// Once macOS denies authorization it never asks again, and a denied app's
+/// notifications vanish without an error. Remember that one was dropped so
+/// the GUI can say so once per launch instead of failing silently.
+static BLOCKED_NOTICE: AtomicU8 = AtomicU8::new(BLOCKED_NONE);
+
+fn mark_blocked(state: &AtomicU8) -> bool {
+    state
+        .compare_exchange(
+            BLOCKED_NONE,
+            BLOCKED_PENDING,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        )
+        .is_ok()
+}
+
+fn take_blocked(state: &AtomicU8) -> bool {
+    state
+        .compare_exchange(
+            BLOCKED_PENDING,
+            BLOCKED_SURFACED,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        )
+        .is_ok()
+}
+
+/// True once per launch, after a notification was dropped because
+/// notifications are turned off for Kaku in System Settings.
+pub fn take_blocked_notice() -> bool {
+    take_blocked(&BLOCKED_NOTICE)
+}
+
+fn note_if_blocked(center: &UNUserNotificationCenter) {
+    center.getNotificationSettingsWithCompletionHandler(&RcBlock::new(
+        |settings: NonNull<UNNotificationSettings>| {
+            let settings = unsafe { settings.as_ref() };
+            if settings.authorizationStatus() == UNAuthorizationStatus::Denied
+                && mark_blocked(&BLOCKED_NOTICE)
+            {
+                log::warn!(
+                    "notification dropped: notifications are turned off for Kaku in \
+                     System Settings > Notifications"
+                );
+            }
+        },
+    ));
+}
 
 fn has_valid_bundle_identifier() -> bool {
     let bundle = NSBundle::mainBundle();
@@ -68,19 +128,40 @@ define_class!(
             response: &UNNotificationResponse,
             completion_handler: &Block<dyn Fn()>,
         ) {
-            let action = response.actionIdentifier();
+            let action = response.actionIdentifier().to_string();
             let user_info = response.notification().request().content().userInfo();
             let url = user_info.valueForKey(ns_string!("url"));
+            let pane_id = user_info
+                .valueForKey(ns_string!("pane_id"))
+                .and_then(|v| v.downcast::<NSString>().ok())
+                .and_then(|v| parse_pane_id(&v.to_string()));
 
-            log::debug!("did_receive_notification -> action={action:?} url={url:?}");
+            log::debug!(
+                "did_receive_notification -> action={action:?} url={url:?} pane_id={pane_id:?}"
+            );
 
-            if let Some(url) = url {
-                if let Ok(url_str) = url.downcast::<NSString>() {
-                    let url_string = url_str.to_string();
-                    if url_string == "kaku://update" {
-                        spawn_kaku_update();
-                    } else {
-                        wezterm_open_url::open_url(&url_string);
+            // A notification raised by a pane: a tap brings that pane, its
+            // tab and its window to the front.
+            if action == DEFAULT_ACTION_IDENTIFIER {
+                if let Some(pane_id) = pane_id {
+                    if !crate::invoke_activate_pane_callback(pane_id) {
+                        log::warn!("no activate-pane callback registered for pane {pane_id}");
+                    }
+                }
+            }
+
+            // The category registers CustomDismissAction, so dismissing the
+            // notification also reaches this handler; only an explicit tap
+            // or the Show button acts on the url.
+            if action_opens_url(&action) {
+                if let Some(url) = url {
+                    if let Ok(url_str) = url.downcast::<NSString>() {
+                        let url_string = url_str.to_string();
+                        if url_string == "kaku://update" {
+                            spawn_kaku_update();
+                        } else {
+                            wezterm_open_url::open_url(&url_string);
+                        }
                     }
                 }
             }
@@ -179,6 +260,10 @@ pub fn show_notif(toast: ToastNotification) -> Result<(), Box<dyn std::error::Er
         return Err("Notifications unavailable: no valid bundle identifier".into());
     };
 
+    // Still post the request below: if the user has just turned
+    // notifications back on, the status read here may be stale.
+    note_if_blocked(&center);
+
     unsafe {
         log::debug!("show_notif center.delegate is {:?}", center.delegate());
 
@@ -186,14 +271,24 @@ pub fn show_notif(toast: ToastNotification) -> Result<(), Box<dyn std::error::Er
         notif.setTitle(&NSString::from_str(&toast.title));
         notif.setBody(&NSString::from_str(&toast.message));
 
+        let mut info_keys: Vec<&NSString> = vec![];
+        let mut info_values: Vec<Retained<NSString>> = vec![];
         if let Some(url) = &toast.url {
-            let info =
-                NSDictionary::from_slices(&[ns_string!("url")], &[&*NSString::from_str(url)]);
+            info_keys.push(ns_string!("url"));
+            info_values.push(NSString::from_str(url));
+            notif.setCategoryIdentifier(ns_string!("SHOW_URL_ACTION"));
+        }
+        if let Some(pane_id) = toast.pane_id {
+            info_keys.push(ns_string!("pane_id"));
+            info_values.push(NSString::from_str(&pane_id.to_string()));
+        }
+        if !info_keys.is_empty() {
+            let values: Vec<&NSString> = info_values.iter().map(|v| &**v).collect();
+            let info = NSDictionary::from_slices(&info_keys, &values);
             notif.setUserInfo(
                 info.downcast_ref::<NSDictionary>()
                     .expect("is NSDictionary"),
             );
-            notif.setCategoryIdentifier(ns_string!("SHOW_URL_ACTION"));
         }
 
         let identifier = uuid::Uuid::new_v4().to_string();
@@ -236,6 +331,23 @@ pub fn show_notif(toast: ToastNotification) -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 
+/// `UNNotificationDefaultActionIdentifier`: the user tapped the notification.
+const DEFAULT_ACTION_IDENTIFIER: &str = "com.apple.UNNotificationDefaultActionIdentifier";
+
+/// Identifier of the Show action registered in `initialize`.
+const SHOW_URL_ACTION_IDENTIFIER: &str = "SHOW_URL";
+
+/// The notification category opts into CustomDismissAction, so a dismissal is
+/// delivered to the delegate too; only a tap or the Show action may act on
+/// the url (e.g. start the in-app update for `kaku://update`).
+fn action_opens_url(action: &str) -> bool {
+    action == DEFAULT_ACTION_IDENTIFIER || action == SHOW_URL_ACTION_IDENTIFIER
+}
+
+fn parse_pane_id(value: &str) -> Option<usize> {
+    value.trim().parse().ok()
+}
+
 fn spawn_kaku_update() {
     if crate::invoke_update_callback() {
         log::info!("spawn_kaku_update: handled via registered callback");
@@ -270,4 +382,41 @@ fn spawn_kaku_update() {
             Err(e) => log::error!("spawn_kaku_update: failed to spawn: {}", e),
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pane_id_from_user_info() {
+        assert_eq!(parse_pane_id("42"), Some(42));
+        assert_eq!(parse_pane_id(" 7 "), Some(7));
+        assert_eq!(parse_pane_id(""), None);
+        assert_eq!(parse_pane_id("abc"), None);
+    }
+
+    #[test]
+    fn blocked_notice_surfaces_once_per_launch() {
+        let state = AtomicU8::new(BLOCKED_NONE);
+        assert!(!take_blocked(&state));
+        assert!(mark_blocked(&state));
+        assert!(!mark_blocked(&state));
+        assert!(take_blocked(&state));
+        assert!(!take_blocked(&state));
+        // Later drops in the same launch stay quiet.
+        assert!(!mark_blocked(&state));
+        assert!(!take_blocked(&state));
+    }
+
+    #[test]
+    fn only_explicit_actions_open_the_url() {
+        assert!(action_opens_url(DEFAULT_ACTION_IDENTIFIER));
+        assert!(action_opens_url(SHOW_URL_ACTION_IDENTIFIER));
+        // Dismissal (CustomDismissAction) and unknown actions must not act.
+        assert!(!action_opens_url(
+            "com.apple.UNNotificationDismissActionIdentifier"
+        ));
+        assert!(!action_opens_url(""));
+    }
 }

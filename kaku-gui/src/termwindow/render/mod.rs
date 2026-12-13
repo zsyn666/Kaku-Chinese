@@ -37,6 +37,8 @@ use wezterm_term::color::{ColorAttribute, ColorPalette};
 use wezterm_term::{CellAttributes, Line, StableRowIndex};
 use window::color::LinearRgba;
 
+pub mod agent_marks;
+pub mod agent_title;
 pub mod borders;
 pub mod corners;
 pub mod draw;
@@ -58,6 +60,7 @@ pub struct CachedLineState {
 
 #[derive(Debug, Hash, Clone, PartialEq, Eq)]
 pub struct LineQuadCacheKey {
+    pub num_cols: usize,
     pub config_generation: usize,
     pub shape_generation: usize,
     pub quad_generation: usize,
@@ -88,6 +91,7 @@ pub struct LineQuadCacheValue {
 }
 
 pub struct LineToElementParams<'a> {
+    pub num_cols: usize,
     pub line: &'a Line,
     pub config: &'a ConfigHandle,
     pub palette: &'a ColorPalette,
@@ -100,28 +104,102 @@ pub struct LineToElementParams<'a> {
 pub struct LineToEleShapeCacheKey {
     pub shape_hash: [u8; 16],
     pub composing: Option<(usize, String)>,
+    pub num_cols: usize,
     pub shape_generation: usize,
     pub window_is_transparent: bool,
 }
 
 pub(crate) fn forces_opaque_kaku_tui_background(pane: &Arc<dyn Pane>) -> bool {
-    let Some(info) = pane.get_foreground_process_info(mux::pane::CachePolicy::AllowStale) else {
-        return false;
-    };
+    kaku_tui_background_for_process(
+        pane.get_foreground_process_name(mux::pane::CachePolicy::AllowStale)
+            .as_deref(),
+        || {
+            let Some(info) = pane.get_foreground_process_info(mux::pane::CachePolicy::AllowStale)
+            else {
+                return false;
+            };
 
-    let executable = info
-        .executable
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned());
-    if executable.as_deref() != Some("kaku") {
-        return false;
+            let executable = info
+                .executable
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned());
+            if executable.as_deref() != Some("kaku") {
+                return false;
+            }
+
+            info.argv
+                .iter()
+                .skip(1)
+                .map(String::as_str)
+                .any(|arg| matches!(arg, "ai" | "config"))
+        },
+    )
+}
+
+fn kaku_tui_background_for_process(
+    process_name: Option<&str>,
+    check_process_args: impl FnOnce() -> bool,
+) -> bool {
+    // The cached leader path avoids a system-wide process scan on ordinary paints.
+    let is_kaku = process_name
+        .and_then(|path| std::path::Path::new(path).file_name())
+        .is_some_and(|name| name == "kaku");
+    is_kaku && check_process_args()
+}
+
+#[cfg(test)]
+mod kaku_tui_process_tests {
+    use super::kaku_tui_background_for_process;
+
+    #[test]
+    fn other_foreground_processes_never_fetch_process_tree() {
+        for name in [
+            None,
+            Some("/bin/zsh"),
+            Some("/bin/bash"),
+            Some("/usr/bin/tmux"),
+            Some("/opt/bin/claude"),
+            Some("/opt/bin/codex"),
+            Some("/opt/bin/opencode"),
+            Some("/opt/bin/kaku-gui"),
+            Some("/opt/bin/not-kaku"),
+        ] {
+            assert!(!kaku_tui_background_for_process(name, || panic!(
+                "unexpected process tree lookup for {:?}",
+                name
+            )));
+        }
     }
 
-    info.argv
-        .iter()
-        .skip(1)
-        .map(String::as_str)
-        .any(|arg| matches!(arg, "ai" | "config"))
+    #[test]
+    fn kaku_still_requires_process_argument_confirmation() {
+        for name in ["kaku", "/Applications/Kaku.app/Contents/MacOS/kaku"] {
+            assert!(kaku_tui_background_for_process(Some(name), || true));
+            assert!(!kaku_tui_background_for_process(Some(name), || false));
+        }
+    }
+
+    #[test]
+    fn entering_and_leaving_kaku_does_not_latch_opaque_background() {
+        let lookups = std::cell::Cell::new(0);
+        for (name, args_match, expected) in [
+            ("/bin/zsh", false, false),
+            ("/opt/bin/kaku", true, true),
+            // The leader path can be stale after exit; argv must still confirm.
+            ("/opt/bin/kaku", false, false),
+            ("/bin/zsh", false, false),
+            ("/opt/bin/kaku", true, true),
+        ] {
+            assert_eq!(
+                kaku_tui_background_for_process(Some(name), || {
+                    lookups.set(lookups.get() + 1);
+                    args_match
+                }),
+                expected
+            );
+        }
+        assert_eq!(lookups.get(), 3);
+    }
 }
 
 pub(crate) fn forces_opaque_kaku_tui_window_background(panes: &[PositionedPane]) -> bool {
@@ -214,6 +292,8 @@ pub struct ComputeCellFgBgParams<'a> {
     pub cursor: Option<&'a StableCursorPosition>,
     pub fg_color: LinearRgba,
     pub bg_color: LinearRgba,
+    // The resolved foreground already includes Half-intensity dimming.
+    pub is_half_intensity: bool,
     pub is_active_pane: bool,
     pub config: &'a ConfigHandle,
     pub selection_fg: LinearRgba,
@@ -244,7 +324,16 @@ pub struct ComputeCellFgBgResult {
     pub cursor_shape: Option<CursorShape>,
 }
 
-fn edge_to_edge_top_gap(vertical_gap: f32, border_top: f32, border_bottom: f32) -> f32 {
+/// Top share of the space left after whole rows; the bottom gets the rest.
+fn split_row_slack(vertical_gap: f32, window_state: window::WindowState) -> f32 {
+    // Drawer padding is explicit, even when ordinary window padding is managed.
+    if window_state.contains(window::WindowState::HOTKEY_WINDOW) {
+        return 0.;
+    }
+    (vertical_gap / 2.).floor().max(0.)
+}
+
+fn row_slack_inside_os_borders(vertical_gap: f32, border_top: f32, border_bottom: f32) -> f32 {
     (vertical_gap - border_top - border_bottom).max(0.)
 }
 
@@ -376,19 +465,34 @@ impl crate::TermWindow {
             })
     }
 
+    /// Pixel y of the terminal grid's top edge, before top padding: the OS
+    /// top inset plus a top tab bar when one is shown. Pane backgrounds,
+    /// split lines and mouse hit-testing take their origin from here so they
+    /// match where text is drawn; a pane background that skipped the inset
+    /// under a top tab bar sat above its split line (#562).
+    pub fn terminal_first_row_offset(&self) -> f32 {
+        let top_tab_bar_height = if self.show_tab_bar && !self.config.tab_bar_at_bottom {
+            self.tab_bar_pixel_height().unwrap_or(0.)
+        } else {
+            0.
+        };
+        borders::terminal_first_row_offset(top_tab_bar_height, self.get_os_border().top.get())
+    }
+
     pub fn padding_left_top(&self) -> (f32, f32) {
         let h_context = DimensionContext {
             dpi: self.dimensions.dpi as f32,
-            pixel_max: self.terminal_size.pixel_width as f32,
+            pixel_max: super::resize::padding_pixel_max(
+                self.window_state,
+                self.dimensions.pixel_width,
+                self.terminal_size.pixel_width,
+            ),
             pixel_cell: self.render_metrics.cell_size.width as f32,
         };
 
-        let padding_left = self
-            .config
-            .window_padding
-            .left
-            .evaluate_as_pixels(h_context);
-        let padding_right = self.config.window_padding.right;
+        let padding = super::resize::effective_window_padding(&self.config, self.window_state);
+        let padding_left = padding.left.evaluate_as_pixels(h_context);
+        let padding_right = padding.right;
         let tab_bar_height = if self.show_tab_bar {
             self.tab_bar_pixel_height().unwrap_or(0.) as usize
         } else {
@@ -422,10 +526,26 @@ impl crate::TermWindow {
         };
         let top_gap = if self.layout_uses_edge_to_edge_padding() {
             let border = self.get_os_border();
-            edge_to_edge_top_gap(
+            row_slack_inside_os_borders(
                 vertical_gap,
                 border.top.get() as f32,
                 border.bottom.get() as f32,
+            )
+        } else if self.config.window_content_alignment.vertical
+            == VerticalWindowContentAlignment::Top
+            && !super::resize::user_has_custom_window_padding_assignment()
+        {
+            // Rows rarely fill the height exactly. Share the leftover evenly
+            // between the configured top and bottom gaps rather than adding
+            // the entire remainder below the output, fullscreen included.
+            let border = self.get_os_border();
+            split_row_slack(
+                row_slack_inside_os_borders(
+                    vertical_gap,
+                    border.top.get() as f32,
+                    border.bottom.get() as f32,
+                ),
+                self.window_state,
             )
         } else {
             match self.config.window_content_alignment.vertical {
@@ -735,10 +855,24 @@ impl crate::TermWindow {
             _ => (params.fg_color, params.bg_color, params.cursor_border_color),
         };
 
+        // Selection and block cursors supply their own foreground colors.
+        let preserve_dim = params.is_half_intensity
+            && !params.selected
+            && !(focused_and_active
+                && visibility == CursorVisibility::Visible
+                && matches!(
+                    cursor_shape,
+                    CursorShape::BlinkingBlock | CursorShape::SteadyBlock
+                ));
         let fg_color = if params.is_block_glyph {
             fg_color
         } else {
-            self.ensure_min_contrast(fg_color, bg_color)
+            ensure_contrast_preserving_dim(
+                fg_color,
+                bg_color,
+                self.config.text_min_contrast_ratio,
+                preserve_dim,
+            )
         };
 
         let blinking = params.cursor.is_some()
@@ -987,11 +1121,38 @@ impl crate::TermWindow {
 
 const HALF_INTENSITY_DIM_FACTOR: f32 = 0.75;
 
+fn ensure_contrast_preserving_dim(
+    color: LinearRgba,
+    background: LinearRgba,
+    min_ratio: Option<f32>,
+    is_half_intensity: bool,
+) -> LinearRgba {
+    min_ratio
+        .and_then(|ratio| color.ensure_contrast_ratio(&background, ratio))
+        // Contrast correction can replace both normal and dim text with the
+        // same white. Preserve Half intensity on the replacement color, but
+        // never dim an unchanged foreground a second time.
+        .map(|adjusted| {
+            if is_half_intensity {
+                let dim = dim_color(adjusted);
+                if dim.contrast_ratio(&background) >= min_ratio.unwrap_or(0.0) {
+                    return dim;
+                }
+            }
+            adjusted
+        })
+        .unwrap_or(color)
+}
+
 fn dim_color_for_half_intensity(attrs: &CellAttributes, color: LinearRgba) -> LinearRgba {
     if attrs.intensity() != wezterm_term::Intensity::Half {
         return color;
     }
 
+    dim_color(color)
+}
+
+fn dim_color(color: LinearRgba) -> LinearRgba {
     let (r, g, b, a) = color.tuple();
     LinearRgba::with_components(
         r * HALF_INTENSITY_DIM_FACTOR,
@@ -1003,18 +1164,42 @@ fn dim_color_for_half_intensity(attrs: &CellAttributes, color: LinearRgba) -> Li
 
 #[cfg(test)]
 mod tests {
-    use super::{dim_color_for_half_intensity, edge_to_edge_top_gap, resolve_fg_color_attr};
+    use super::{
+        dim_color_for_half_intensity, ensure_contrast_preserving_dim, resolve_fg_color_attr,
+        row_slack_inside_os_borders, split_row_slack,
+    };
     use config::{configuration, use_test_configuration, TextStyle};
     use wezterm_term::color::{ColorAttribute, ColorPalette};
     use wezterm_term::{CellAttributes, Intensity};
 
     #[test]
-    fn edge_to_edge_top_gap_excludes_os_borders() {
-        assert_eq!(edge_to_edge_top_gap(18.0, 2.0, 2.0), 14.0);
+    fn row_slack_splits_between_top_and_bottom() {
+        // A 58px row leaves 0..57px; neither edge takes it all.
+        assert_eq!(split_row_slack(0., window::WindowState::empty()), 0.);
+        assert_eq!(split_row_slack(40., window::WindowState::empty()), 20.);
+        assert_eq!(split_row_slack(57., window::WindowState::empty()), 28.);
+        assert_eq!(split_row_slack(-3., window::WindowState::empty()), 0.);
+    }
+
+    #[test]
+    fn hotkey_row_slack_preserves_explicit_top_padding() {
+        for slack in [0., 4., 40., 57.] {
+            assert_eq!(
+                split_row_slack(slack, window::WindowState::HOTKEY_WINDOW),
+                0.
+            );
+        }
+        assert_eq!(split_row_slack(40., window::WindowState::FULL_SCREEN), 20.);
+    }
+
+    #[test]
+    fn row_slack_excludes_os_borders() {
+        assert_eq!(row_slack_inside_os_borders(18.0, 2.0, 2.0), 14.0);
     }
 
     #[test]
     fn half_intensity_dims_resolved_foreground_color() {
+        let _config = crate::tabbar::test::CONFIG_TEST_LOCK.lock();
         use_test_configuration();
         let config = configuration();
         let palette: ColorPalette = config.resolved_palette.clone().into();
@@ -1043,6 +1228,56 @@ mod tests {
         let (half_r, half_g, half_b, half_a) = half.tuple();
         assert!(half_r < normal_r || half_g < normal_g || half_b < normal_b);
         assert_eq!(half_a, normal_a);
+    }
+
+    #[test]
+    fn contrast_correction_preserves_dim_on_dark_backgrounds() {
+        use window::color::LinearRgba;
+        let original = LinearRgba::with_srgba(0x10, 0x0f, 0x0f, 0xff);
+        let mut half_attrs = CellAttributes::blank();
+        half_attrs.set_intensity(Intensity::Half);
+        for value in [0, 30] {
+            let background = LinearRgba::with_srgba(value, value, value, 0xff);
+            let normal = ensure_contrast_preserving_dim(original, background, Some(3.0), false);
+            let dim = ensure_contrast_preserving_dim(
+                dim_color_for_half_intensity(&half_attrs, original),
+                background,
+                Some(3.0),
+                true,
+            );
+            assert!(
+                dim.relative_luminance() < normal.relative_luminance(),
+                "contrast correction erased dim on background {}",
+                value
+            );
+            assert_eq!(dim.tuple().3, normal.tuple().3);
+            assert!(dim.contrast_ratio(&background) >= 3.0);
+        }
+    }
+
+    #[test]
+    fn contrast_correction_does_not_dim_twice_or_change_normal_text() {
+        use window::color::LinearRgba;
+        let background = LinearRgba::with_srgba(0, 0, 0, 255);
+        let original = LinearRgba::with_srgba(213, 212, 214, 255);
+        let mut attrs = CellAttributes::blank();
+        attrs.set_intensity(Intensity::Half);
+        let dim = dim_color_for_half_intensity(&attrs, original);
+        assert_eq!(
+            ensure_contrast_preserving_dim(dim, background, Some(3.0), true),
+            dim
+        );
+        let dark = LinearRgba::with_srgba(16, 15, 15, 255);
+        assert_eq!(
+            ensure_contrast_preserving_dim(dark, background, None, true),
+            dark
+        );
+        assert_eq!(
+            ensure_contrast_preserving_dim(dark, background, Some(3.0), false),
+            dark.ensure_contrast_ratio(&background, 3.0).unwrap()
+        );
+        let strict = ensure_contrast_preserving_dim(dark, background, Some(20.0), true);
+        assert!(strict.contrast_ratio(&background) >= 20.0);
     }
 
     #[test]

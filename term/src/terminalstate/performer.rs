@@ -24,7 +24,8 @@ use wezterm_escape_parser::csi::{
 };
 use wezterm_escape_parser::osc::{
     ChangeColorPair, ColorOrQuery, FinalTermSemanticPrompt, ITermProprietary,
-    ITermUnicodeVersionOp, Selection,
+    ITermUnicodeVersionOp, ProgramBlockedKind, ProgramState, ProgramStatus, ProgramStatusReport,
+    Selection,
 };
 use wezterm_escape_parser::{
     Action, ControlCode, DeviceControlMode, Esc, EscCode, OperatingSystemCommand, CSI,
@@ -83,6 +84,29 @@ fn log_pty_write_error_throttled(
                 "{context}: {kind} failed: {err:#} (suppressed {suppressed_count} similar errors)"
             );
         }
+    }
+}
+
+/// Whether performing `action` can change what the terminal draws.
+/// Only sequences that reach the GUI through an alert are excluded:
+/// titles, user vars, the working directory and progress all trigger
+/// `update_title`, which repaints whatever shows them (#585). Everything
+/// else, including cursor movement and palette changes, counts as visible.
+pub(crate) fn action_changes_display(action: &Action) -> bool {
+    match action {
+        Action::OperatingSystemCommand(osc) => !matches!(
+            **osc,
+            OperatingSystemCommand::SetIconName(_)
+                | OperatingSystemCommand::SetIconNameSun(_)
+                | OperatingSystemCommand::SetWindowTitle(_)
+                | OperatingSystemCommand::SetWindowTitleSun(_)
+                | OperatingSystemCommand::SetIconNameAndWindowTitle(_)
+                | OperatingSystemCommand::CurrentWorkingDirectory(_)
+                | OperatingSystemCommand::ConEmuProgress(_)
+                | OperatingSystemCommand::ProgramResume(_)
+                | OperatingSystemCommand::ITermProprietary(ITermProprietary::SetUserVar { .. })
+        ),
+        _ => true,
     }
 }
 
@@ -211,6 +235,9 @@ impl<'a> Performer<'a> {
 
             let mut print_width = grapheme_column_width(g, Some(&self.unicode_version));
             if print_width == 0 {
+                if self.append_kitty_placeholder_diacritics(g) {
+                    continue;
+                }
                 // We got a zero-width grapheme.
 
                 // Relevant reading:
@@ -326,6 +353,9 @@ impl<'a> Performer<'a> {
 
     pub fn perform(&mut self, action: Action) {
         debug!("perform {:?}", action);
+        if action_changes_display(&action) {
+            self.visible_seqno = self.seqno;
+        }
         if self.suppress_initial_title_change {
             if let Action::OperatingSystemCommand(osc) = &action {
                 if let OperatingSystemCommand::SetIconNameAndWindowTitle(_) = **osc {
@@ -777,10 +807,12 @@ impl<'a> Performer<'a> {
                 self.application_keypad = false;
                 self.bracketed_paste = false;
                 self.focus_tracking = false;
+                self.color_scheme_reported_palette = None;
                 self.mouse_tracking = false;
                 self.alternate_scroll = false;
                 self.mouse_encoding = MouseEncoding::X10;
                 self.keyboard_encoding = KeyboardEncoding::Xterm;
+                self.modify_other_keys = None;
                 self.sixel_scrolls_right = false;
                 self.any_event_mouse = false;
                 self.button_event_mouse = false;
@@ -794,12 +826,17 @@ impl<'a> Performer<'a> {
                 self.palette.take();
                 self.top_and_bottom_margins = 0..self.screen().physical_rows as VisibleRowIndex;
                 self.left_and_right_margins = 0..self.screen().physical_cols;
+                self.left_and_right_margin_mode = false;
+                self.bidi_enabled.take();
+                self.bidi_hint.take();
                 self.unicode_version = self.config.unicode_version();
                 self.unicode_version_stack.clear();
                 self.suppress_initial_title_change = false;
                 self.accumulating_title.take();
                 self.progress = Progress::default();
+                self.program_status = None;
 
+                self.kitty_img = Default::default();
                 self.screen.full_reset();
                 self.screen.activate_alt_screen(seqno);
                 self.erase_in_display(EraseInDisplay::EraseDisplay);
@@ -953,27 +990,38 @@ impl<'a> Performer<'a> {
                 self.fresh_line();
             }
             OperatingSystemCommand::FinalTermSemanticPrompt(
-                FinalTermSemanticPrompt::FreshLineAndStartPrompt { .. },
+                FinalTermSemanticPrompt::FreshLineAndStartPrompt { redraw, .. },
             ) => {
+                self.shell_redraws_prompt = redraw;
+                // Clear output_start so session restore knows no command is running;
+                // keep last_command_status because shells emit OSC 133;D;<status>
+                // immediately before OSC 133;A when returning to the prompt.
+                self.finish_command_output();
                 self.fresh_line();
                 self.pen.set_semantic_type(SemanticType::Prompt);
-                // Reset per-command state so stale exit code + output can't mismatch
-                // between the end of the previous command and the start of the next.
-                self.last_command_status = None;
-                self.last_command_output_start = None;
+                self.mark_prompt_start();
+                self.drop_live_program_status();
             }
             OperatingSystemCommand::FinalTermSemanticPrompt(
-                FinalTermSemanticPrompt::StartPrompt(_),
+                FinalTermSemanticPrompt::StartPrompt(_, redraw),
             ) => {
+                // P inside bash's PS1 states nothing and keeps what its A
+                // said; Kaku's zsh hook states it, so a pane back in zsh
+                // after a bash session redraws again.
+                if let Some(redraw) = redraw {
+                    self.shell_redraws_prompt = redraw;
+                }
+                self.finish_command_output();
                 self.pen.set_semantic_type(SemanticType::Prompt);
-                self.last_command_status = None;
-                self.last_command_output_start = None;
+                self.mark_prompt_start();
+                self.drop_live_program_status();
             }
             OperatingSystemCommand::FinalTermSemanticPrompt(
                 FinalTermSemanticPrompt::MarkEndOfCommandWithFreshLine { .. },
             ) => {
                 self.fresh_line();
                 self.pen.set_semantic_type(SemanticType::Prompt);
+                self.mark_prompt_start();
             }
             OperatingSystemCommand::FinalTermSemanticPrompt(
                 FinalTermSemanticPrompt::MarkEndOfPromptAndStartOfInputUntilNextMarker,
@@ -990,9 +1038,8 @@ impl<'a> Performer<'a> {
                 FinalTermSemanticPrompt::MarkEndOfInputAndStartOfOutput { .. },
             ) => {
                 self.pen.set_semantic_type(SemanticType::Output);
-                let screen = self.screen();
-                self.last_command_output_start =
-                    Some(screen.visible_row_to_stable_row(self.cursor.y));
+                self.last_command_status = None;
+                self.begin_command_output();
             }
 
             OperatingSystemCommand::FinalTermSemanticPrompt(
@@ -1015,8 +1062,10 @@ impl<'a> Performer<'a> {
             OperatingSystemCommand::RxvtExtension(params) => {
                 if let Some("notify") = params.first().map(String::as_str) {
                     let title = params.get(1);
-                    let body = params.get(2);
-                    let (title, body) = match (title.cloned(), body.cloned()) {
+                    // The body is the rest of the sequence; `;` inside it was
+                    // split off as extra params and silently cut.
+                    let body = (params.len() > 2).then(|| params[2..].join(";"));
+                    let (title, body) = match (title.cloned(), body) {
                         (Some(title), None) => (None, title),
                         (Some(title), Some(body)) => (Some(title), body),
                         _ => {
@@ -1201,6 +1250,101 @@ impl<'a> Performer<'a> {
                     }
                 }
             }
+            OperatingSystemCommand::ProgramStatus(ProgramStatus::Query) => {
+                // Programs such as Claude Code only send reports once this is
+                // answered. Replies go out in the order the queries arrived, so
+                // this one lands before the DA1 reply the program asks for next.
+                self.write_fmt_to_pty(
+                    "osc program status query response",
+                    format_args!(
+                        "{}",
+                        OperatingSystemCommand::ProgramStatus(ProgramStatus::Query)
+                    ),
+                );
+                self.flush_pty("osc program status query response");
+            }
+            OperatingSystemCommand::ProgramStatus(ProgramStatus::Report(report)) => {
+                self.program_status_report(report);
+            }
+            OperatingSystemCommand::ProgramResume(_) => {
+                // OSC 7577 is authenticated and stored per-pane in mux
+                // (`LocalPane::perform_actions`) where the secret per-PTY
+                // token lives. `7577;?` is reserved and MUST be ignored with
+                // no reply, and reports must never be cleared by terminal
+                // resets or prompt marks.
+            }
+        }
+    }
+
+    /// A program reaching blocked, done or error becomes the same
+    /// notification as OSC 9, so the tab gets its attention dot and the
+    /// system notification follows `notification_handling`.
+    fn program_status_report(&mut self, report: ProgramStatusReport) {
+        // Only the root record speaks for the program as a whole; child
+        // records (sub-agents, background tasks) are not surfaced.
+        if report.id.is_some() {
+            return;
+        }
+        let previous = match report.state {
+            ProgramState::Clear => self.program_status.take(),
+            state => self.program_status.replace(state),
+        };
+        if previous == Some(report.state) {
+            return;
+        }
+        let default_body = match (report.state, report.kind) {
+            (ProgramState::Blocked, Some(ProgramBlockedKind::Permission)) => {
+                "Needs your permission"
+            }
+            (ProgramState::Blocked, Some(ProgramBlockedKind::Question)) => "Has a question for you",
+            (ProgramState::Blocked, Some(ProgramBlockedKind::Auth)) => "Needs you to sign in",
+            (ProgramState::Blocked, None) => "Waiting for you",
+            (ProgramState::Done, _) => "Done",
+            (ProgramState::Error, _) => "Stopped with an error",
+            _ => return,
+        };
+        let title = report.app.as_deref().map(|app| match app {
+            "claude-code" => "Claude Code".to_string(),
+            "codex" => "Codex".to_string(),
+            app => app.to_string(),
+        });
+        if let Some(handler) = self.alert_handler.as_mut() {
+            handler.alert(Alert::ToastNotification {
+                title,
+                body: report.msg.unwrap_or_else(|| default_body.to_string()),
+                focus: true,
+            });
+        }
+    }
+
+    fn mark_prompt_start(&mut self) {
+        let row = self.screen().visible_row_to_stable_row(self.cursor.y);
+        self.last_prompt_start = Some((row, self.cursor.x));
+        // A prompt starts a new logical line. zsh's PROMPT_SP pads the row
+        // before it with spaces until it soft-wraps; left joined, a later
+        // rewrap would pull the prompt onto that row, and session restore
+        // would keep it as history.
+        if self.cursor.x == 0 {
+            let seqno = self.seqno;
+            let y = self.cursor.y;
+            let screen = self.screen_mut();
+            let phys = screen.phys_row(y);
+            if phys > 0 {
+                screen
+                    .line_mut(phys - 1)
+                    .set_last_cell_was_wrapped(false, seqno);
+            }
+        }
+    }
+
+    /// A new prompt means the program that reported working or blocked has
+    /// gone; done and error stay until the program replaces them.
+    fn drop_live_program_status(&mut self) {
+        if matches!(
+            self.program_status,
+            Some(ProgramState::Working | ProgramState::Blocked)
+        ) {
+            self.program_status = None;
         }
     }
 }

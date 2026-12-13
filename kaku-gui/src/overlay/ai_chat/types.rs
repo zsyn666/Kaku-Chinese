@@ -112,6 +112,15 @@ impl ChatPalette {
     pub fn border_dim_cell(&self) -> CellAttributes {
         self.make_attrs(self.border_attr(), self.bg_attr())
     }
+    /// Frame edges, rules and quote bars. Labels set into a frame edge keep
+    /// `border_dim_cell` so they stay readable.
+    pub fn rule_cell(&self) -> CellAttributes {
+        let rule = crate::overlay::divider_color(self.bg, self.fg);
+        self.make_attrs(
+            ColorAttribute::TrueColorWithDefaultFallback(rule),
+            self.bg_attr(),
+        )
+    }
     pub fn plain_cell(&self) -> CellAttributes {
         self.make_attrs(self.fg_attr(), self.bg_attr())
     }
@@ -135,6 +144,21 @@ impl ChatPalette {
     }
     pub fn input_cell(&self) -> CellAttributes {
         self.make_attrs(self.fg_attr(), self.bg_attr())
+    }
+    pub fn composer_cell(&self) -> CellAttributes {
+        self.make_attrs(
+            self.fg_attr(),
+            ColorAttribute::TrueColorWithDefaultFallback(palette_blend(self.bg, self.fg, 0.06)),
+        )
+    }
+    pub fn composer_padding_cell(&self) -> CellAttributes {
+        self.make_attrs(self.composer_cell().background(), self.bg_attr())
+    }
+    pub fn toolbar_cell(&self) -> CellAttributes {
+        self.make_attrs(
+            ColorAttribute::TrueColorWithDefaultFallback(palette_blend(self.bg, self.fg, 0.70)),
+            self.bg_attr(),
+        )
     }
     /// Cursor highlight used in pickers (e.g., resume list, model dropdown).
     /// Uses the accent color as background so it adapts to both dark and light themes.
@@ -417,6 +441,10 @@ pub(crate) enum BlockStyle {
 
 #[derive(Clone)]
 pub(crate) enum DisplayLine {
+    CodeActions {
+        text: String,
+        can_insert: bool,
+    },
     Header {
         role: Role,
         /// Tool calls attached to this AI header row. Always empty for User headers.
@@ -471,6 +499,8 @@ pub(crate) enum MdBlock {
         text: String,
         diff: DiffKind,
         lang: String,
+        group: usize,
+        closed: bool,
     },
     Hr,
 }
@@ -480,4 +510,19 @@ pub(crate) enum MdBlock {
 pub(crate) enum Action {
     Continue,
     Quit,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChatControl {
+    History,
+    Context,
+    Model,
+    Stop,
+    Latest,
+    Approve,
+    Deny,
+    CopyCode(usize),
+    InsertCode(usize),
+    Resume(usize),
+    Pick(usize),
 }

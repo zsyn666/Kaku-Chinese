@@ -6,6 +6,7 @@ use crate::line::clusterline::ClusteredLine;
 use crate::SEQ_ZERO;
 use alloc::sync::Arc;
 use k9::assert_equal as assert_eq;
+use unicode_segmentation::UnicodeSegmentation;
 use wezterm_cell::{Cell, CellAttributes};
 
 /// There are 4 double-wide graphemes that occupy 2 cells each.
@@ -149,48 +150,54 @@ fn apply_hyperlink_rules_does_not_join_hard_newline_rows() {
     // Adjacent rows without a wrap attribute may belong to different commands.
     // Scanning them as one string can manufacture a destination the terminal
     // never emitted.
-    let url_part1 = "https://accounts.example.com/o";
-    let url_part2 = "/oauth2?code=abc123&state=xyz";
-    let indent = "  ";
+    for indent in ["", "  "] {
+        let url_part1 = "https://accounts.example.com/o";
+        let url_part2 = "/oauth2?code=abc123&state=xyz";
 
-    let rules = vec![Rule::new(r"\b\w+://\S+[_/a-zA-Z0-9-]", "$0").unwrap()];
+        let rules = vec![Rule::new(r"\b\w+://\S+[_/a-zA-Z0-9-]", "$0").unwrap()];
 
-    let mut line1: Line = url_part1.into();
-    let mut line2: Line = format!("{indent}{url_part2}").as_str().into();
+        let mut line1: Line = url_part1.into();
+        let mut line2: Line = format!("{indent}{url_part2}").as_str().into();
 
-    let mut lines: [&mut Line; 2] = [&mut line1, &mut line2];
-    Line::apply_hyperlink_rules(&rules, &mut lines);
+        let mut lines: [&mut Line; 2] = [&mut line1, &mut line2];
+        Line::apply_hyperlink_rules(&rules, &mut lines);
 
-    let fabricated = Arc::new(Hyperlink::new_implicit(&format!(
-        "{}{}",
-        url_part1, url_part2
-    )));
+        let fabricated = Arc::new(Hyperlink::new_implicit(&format!(
+            "{}{}",
+            url_part1, url_part2
+        )));
 
-    assert_ne!(
-        line1.get_cell(0).unwrap().attrs().hyperlink().cloned(),
-        Some(fabricated.clone()),
-        "first row must not point at a cross-row URL"
-    );
-    assert_eq!(
-        line2.get_cell(0).unwrap().attrs().hyperlink().cloned(),
-        None,
-        "indent cell stays unlinked"
-    );
-    assert_ne!(
-        line2
-            .get_cell(indent.len())
-            .unwrap()
-            .attrs()
-            .hyperlink()
-            .cloned(),
-        Some(fabricated),
-        "continuation must not point at a cross-row URL"
-    );
-    assert_eq!(
-        line2.len(),
-        indent.len() + url_part2.len(),
-        "hard-newline scan preserves the original row"
-    );
+        assert_eq!(
+            line1.get_cell(0).unwrap().attrs().hyperlink().cloned(),
+            Some(Arc::new(Hyperlink::new_implicit(url_part1))),
+            "the original URL is still recognized"
+        );
+        assert_ne!(
+            line1.get_cell(0).unwrap().attrs().hyperlink().cloned(),
+            Some(fabricated.clone()),
+            "first row must not point at a cross-row URL"
+        );
+        assert_eq!(
+            line2.get_cell(0).unwrap().attrs().hyperlink().cloned(),
+            None,
+            "unrelated row stays unlinked"
+        );
+        assert_ne!(
+            line2
+                .get_cell(indent.len())
+                .unwrap()
+                .attrs()
+                .hyperlink()
+                .cloned(),
+            Some(fabricated),
+            "continuation must not point at a cross-row URL"
+        );
+        assert_eq!(
+            line2.len(),
+            indent.len() + url_part2.len(),
+            "hard-newline scan preserves the original row"
+        );
+    }
 }
 
 #[test]
@@ -705,4 +712,34 @@ Line {
 }
 "#
     );
+}
+
+/// A cell whose text unicode-segmentation splits into two graphemes leaves
+/// the line string with more graphemes than cells. The implicit hyperlink
+/// scan used to index past the last cell and panic inside the paint path,
+/// which aborted the whole app (#608). It must stop at the last cell instead.
+#[test]
+fn apply_hyperlink_rules_survives_more_graphemes_than_cells() {
+    let rules = vec![Rule::new(r"\b\w+://\S+[_/a-zA-Z0-9-]", "$0").unwrap()];
+
+    let mut cells = vec![Cell::new_grapheme_with_width(
+        "ab",
+        1,
+        CellAttributes::default(),
+    )];
+    for c in " http://example.com".chars() {
+        cells.push(Cell::new(c, CellAttributes::default()));
+    }
+    let mut line = Line::from_cells(cells, SEQ_ZERO);
+    let cell_count = line.len();
+    assert!(
+        line.as_str().graphemes(true).count() > cell_count,
+        "fixture must hold more graphemes than cells"
+    );
+
+    let mut lines: [&mut Line; 1] = [&mut line];
+    Line::apply_hyperlink_rules(&rules, &mut lines);
+
+    assert_eq!(line.len(), cell_count);
+    assert!(line.has_hyperlink());
 }

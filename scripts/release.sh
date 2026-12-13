@@ -154,6 +154,52 @@ check_build_validation() {
     esac
 }
 
+# cargo audit runs weekly and on dependency changes, not on every push, so a
+# RustSec advisory can sit red on main without blocking anything else.
+check_security_audit() {
+    log_info "Checking latest Security Audit workflow run..."
+
+    local line
+    line=$(gh run list \
+        --workflow 'Security Audit' \
+        --branch main \
+        --limit 1 \
+        --json conclusion,url \
+        --jq '.[0] | "\(.conclusion)|\(.url)"' 2>/dev/null || true)
+
+    local conclusion="${line%%|*}"
+    local url="${line##*|}"
+    case "$conclusion" in
+        failure)
+            die "Latest Security Audit run failed ($url). Update the flagged crates or rerun it before releasing."
+            ;;
+        "" | null)
+            if [[ -n "$url" && "$url" != null ]]; then
+                log_warn "Security Audit run still in progress: $url"
+            else
+                log_warn "No Security Audit run found on main."
+            fi
+            ;;
+        *)
+            log_info "Security Audit: $conclusion ($url)"
+            ;;
+    esac
+}
+
+# CI Checks already ran fmt, clippy and the full test suite on this exact
+# commit when it is green; check_clean_git guarantees HEAD is what CI saw.
+checks_passed_in_ci() {
+    local head conclusion
+    head=$(git rev-parse HEAD)
+    conclusion=$(gh run list \
+        --workflow 'Checks' \
+        --commit "$head" \
+        --limit 1 \
+        --json conclusion \
+        --jq '.[0].conclusion' 2>/dev/null || true)
+    [[ "$conclusion" == "success" ]]
+}
+
 extract_release_title() {
     local release_notes_file="$REPO_ROOT/.github/RELEASE_NOTES.md"
     local title
@@ -270,17 +316,26 @@ check_notarization_creds() {
 
 # Run all quality checks
 run_checks() {
-    log_info "Running format check..."
-    make fmt-check
+    local ci_green=0
+    if checks_passed_in_ci; then
+        ci_green=1
+        log_info "CI Checks passed on $(git rev-parse --short HEAD); skipping local fmt, check and tests."
+    else
+        log_info "Running format check..."
+        make fmt-check
 
-    log_info "Running compilation check..."
-    make check
+        log_info "Running compilation check..."
+        make check
+    fi
 
     if [[ "$RUN_CLIPPY" == "1" ]]; then
         log_info "Running clippy..."
         cargo clippy --locked --all-targets -- -D warnings
     fi
 
+    if [[ "$ci_green" == "1" ]]; then
+        return 0
+    fi
     if [[ "$SKIP_TESTS" == "0" ]]; then
         log_info "Running tests..."
         make test
@@ -293,6 +348,9 @@ run_checks() {
 build_release() {
     log_info "Building release (PROFILE=$PROFILE, ARCH=$BUILD_ARCH)..."
 
+    # Releases ship the default features only; a CARGO_FEATURES left in the
+    # shell must not change them, since build.sh passes it straight to cargo.
+    unset CARGO_FEATURES
     export KAKU_SIGNING_IDENTITY
     export KAKU_REQUIRE_SIGNED_RELEASE=1
     export PROFILE
@@ -498,6 +556,9 @@ update_homebrew_tap() {
     if [[ "$REQUIRE_HOMEBREW_TAP_UPDATE" == "1" ]]; then
         local expected_version="$version"
         local remote_version=""
+        local cask_output=""
+        local network_failures=0
+        local network_error_pattern="error connecting to|dial tcp|TLS handshake timeout|i/o timeout|connection reset|no such host|context deadline exceeded"
         local attempt=0
         local max_attempts="${HOMEBREW_TAP_VERIFY_ATTEMPTS:-12}"
         local sleep_seconds="${HOMEBREW_TAP_VERIFY_SLEEP_SECONDS:-15}"
@@ -507,9 +568,20 @@ update_homebrew_tap() {
             # download_url points at raw.githubusercontent.com behind Fastly
             # (cache-control max-age=300), which serves the previous version for
             # the whole polling window and causes false-negative timeouts.
-            remote_version=$(gh api "repos/${HOMEBREW_TAP_REPO}/contents/Casks/kakuku.rb?ref=main" \
-                -H "Accept: application/vnd.github.raw" 2>/dev/null \
-                | sed -n 's/^  version "\([^"]*\)"$/\1/p' | head -n1 || true)
+            while ! cask_output=$(gh api "repos/${HOMEBREW_TAP_REPO}/contents/Casks/kakuku.rb?ref=main" \
+                -H "Accept: application/vnd.github.raw" 2>&1); do
+                log_warn "$cask_output"
+                if ! grep -Eqi "$network_error_pattern" <<<"$cask_output"; then
+                    die "Homebrew tap API request failed; resolve the API error before resuming"
+                fi
+                network_failures=$((network_failures + 1))
+                if (( network_failures >= 2 )); then
+                    die "Homebrew tap network failure persisted; resolve the network before resuming"
+                fi
+                log_warn "Homebrew tap network request failed; retrying once in ${sleep_seconds}s"
+                sleep "$sleep_seconds"
+            done
+            remote_version=$(sed -n 's/^  version "\([^"]*\)"$/\1/p' <<<"$cask_output" | head -n1)
             if [[ "$remote_version" == "$expected_version" ]]; then
                 log_info "Homebrew tap verified at version ${remote_version}"
                 break
@@ -548,6 +620,7 @@ main() {
         check_release_notes
         check_release_config
         check_build_validation
+        check_security_audit
         validate_release_profile
         detect_signing_identity
         check_notarization_creds

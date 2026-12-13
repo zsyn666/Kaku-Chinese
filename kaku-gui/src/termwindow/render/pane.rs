@@ -183,26 +183,8 @@ impl crate::TermWindow {
         let (_, padding_top) = self.padding_left_top();
         let content_left = self.content_left_inset();
 
-        let tab_bar_height = if self.show_tab_bar {
-            self.tab_bar_pixel_height()
-                .context("tab_bar_pixel_height")?
-        } else {
-            0.
-        };
-        let top_bar_height = if self.config.tab_bar_at_bottom {
-            0.0
-        } else {
-            tab_bar_height
-        };
         let border = self.get_os_border();
-        // When tab bar is at top, it covers the titlebar area, so don't add
-        // border.top which includes the integrated buttons inset.
-        let effective_border_top = if self.show_tab_bar && !self.config.tab_bar_at_bottom {
-            0.0
-        } else {
-            border.top.get() as f32
-        };
-        let top_pixel_y = top_bar_height + padding_top + effective_border_top;
+        let top_pixel_y = self.terminal_first_row_offset() + padding_top;
 
         let cursor = pos.pane.get_cursor_position();
         if pos.is_active {
@@ -276,10 +258,15 @@ impl crate::TermWindow {
                 )
             };
 
-            // Calculate the width - respect right padding
+            // Calculate the width. Like the left edge above, the right-most pane
+            // fills the right padding unless transparent fill strips paint it,
+            // so a dimmed inactive pane does not leave an undimmed strip (#562).
             let width = if pos.left + pos.width >= self.terminal_size.cols as usize {
-                // Right-most pane: extend to split center but respect window padding
-                let padding_right = self.effective_right_padding(&config) as f32;
+                let padding_right = if transparent_fill_strips_active {
+                    self.effective_right_padding(&config) as f32
+                } else {
+                    0.0
+                };
                 self.dimensions.pixel_width as f32 - x - padding_right - border.right.get() as f32
             } else {
                 (pos.width as f32 * cell_width) + width_delta
@@ -288,12 +275,19 @@ impl crate::TermWindow {
             // Calculate the height - respect bottom padding
             let height = if pos.top + pos.height >= self.terminal_size.rows as usize {
                 // Bottom-most pane: extend to split center but respect window padding.
-                // effective_vertical_padding already accounts for bottom tab bar height
-                // (it subtracts tab_bar_height from bottom padding), so we should not
-                // subtract bottom_bar_height again here to avoid a gap.
+                // With a bottom tab bar the bottom padding is the gap above the
+                // bar; the bar paints over the rest, so bottom_bar_height is not
+                // subtracted again.
                 // When tab bar is at bottom, it covers the bottom border area, so
                 // don't subtract border.bottom which would create a gap.
-                let padding_bottom = effective_padding_bottom;
+                // Same as the right edge: fill the bottom padding unless a
+                // transparent fill strip or a bottom tab bar owns it.
+                let bottom_tab_bar = self.show_tab_bar && self.config.tab_bar_at_bottom;
+                let padding_bottom = if transparent_fill_strips_active || bottom_tab_bar {
+                    effective_padding_bottom
+                } else {
+                    0.0
+                };
                 let effective_border_bottom = if self.show_tab_bar && self.config.tab_bar_at_bottom
                 {
                     0.0
@@ -466,6 +460,25 @@ impl crate::TermWindow {
                 Some(top) => top..top + dims.viewport_rows as StableRowIndex,
                 None => dims.physical_top..dims.physical_top + dims.viewport_rows as StableRowIndex,
             };
+            // A browser can size the tab taller than this window. Draw the rows
+            // that fit, keeping the bottom where the cursor and newest output
+            // are, instead of running over the tab bar. Only for web-sized tabs:
+            // a window mid-resize briefly has the same mismatch and must not jump.
+            #[cfg(feature = "remote")]
+            let stable_range = {
+                let fits = (self.terminal_size.rows as isize - pos.top as isize).max(0);
+                let overflow = dims.viewport_rows as isize - fits;
+                let web_sized = || {
+                    mux::Mux::get()
+                        .resolve_pane_id(pane_id)
+                        .is_some_and(|(_, _, tab_id)| kaku_remote::tab_is_web_sized(tab_id.into()))
+                };
+                if overflow > 0 && web_sized() {
+                    (stable_range.start + overflow)..stable_range.end
+                } else {
+                    stable_range
+                }
+            };
 
             pos.pane
                 .apply_hyperlinks(stable_range.clone(), &self.config.hyperlink_rules);
@@ -603,6 +616,7 @@ impl crate::TermWindow {
                         pane_is_active: pane_is_active_for_cursor,
                         config_generation: self.term_window.config.generation(),
                         shape_generation: self.term_window.shape_generation,
+                        num_cols: self.dims.cols,
                         quad_generation: self.term_window.quad_generation,
                         composing: composing.clone(),
                         selection: selrange.clone(),
@@ -648,6 +662,7 @@ impl crate::TermWindow {
                     let shape_key = LineToEleShapeCacheKey {
                         shape_hash,
                         shape_generation: quad_key.shape_generation,
+                        num_cols: self.dims.cols,
                         window_is_transparent: self.window_is_transparent,
                         composing: if self.cursor.y == stable_row && pane_is_active_for_cursor {
                             if let DeadKeyStatus::Composing(composing) =

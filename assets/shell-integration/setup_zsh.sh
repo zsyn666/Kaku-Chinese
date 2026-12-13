@@ -106,6 +106,34 @@ backup_tmuxrc_once() {
 	fi
 }
 
+# Keep dotfile links intact and replace their final target only after a complete
+# write. Copy its permissions before writing into a temporary sibling file.
+write_through() {
+	if [[ ! -L "$2" ]]; then
+		mv "$1" "$2"
+		return
+	fi
+	local target="$2" link tmp hops=0
+	while [[ -L "$target" ]]; do
+		hops=$((hops + 1))
+		[[ "$hops" -le 40 ]] || return 1
+		link="$(readlink "$target")" || return 1
+		if [[ "$link" == /* ]]; then
+			target="$link"
+		else
+			target="$(dirname "$target")/$link"
+		fi
+	done
+	tmp="$(mktemp "$(dirname "$target")/.kaku-write.XXXXXX")" || return 1
+	if { [[ ! -e "$target" ]] || cp -p "$target" "$tmp"; } &&
+		cat "$1" >"$tmp" && mv "$tmp" "$target"; then
+		rm -f "$1"
+	else
+		rm -f "$tmp"
+		return 1
+	fi
+}
+
 default_kaku_config_path() {
 	if [[ -n "${XDG_CONFIG_HOME:-}" ]]; then
 		printf '%s\n' "${XDG_CONFIG_HOME}/kaku/kaku.lua"
@@ -214,7 +242,7 @@ migrate_yazi_schema_headers() {
 			-e 's|^[[:space:]]*"?\$schema"?[[:space:]]*=[[:space:]]*"([^"]+)".*$|#:schema \1|' \
 			-e '/^[[:space:]]*"?\$schema"?[[:space:]]*=/d' \
 			"$file" >"$tmp_file"; then
-			mv "$tmp_file" "$file"
+			write_through "$tmp_file" "$file"
 			echo -e "  ${GREEN}✓${NC} ${BOLD}Config${NC}      Migrated yazi \$schema key to #:schema comment ${NC}($(basename "$file"))${NC}"
 		else
 			rm -f "$tmp_file"
@@ -254,6 +282,10 @@ sync_kaku_yazi_flavors() {
 
 ensure_kaku_yazi_theme() {
 	mkdir -p "$YAZI_CONFIG_DIR"
+	if [[ -e "$YAZI_THEME_FILE" && ! -w "$YAZI_THEME_FILE" ]]; then
+		echo -e "  ${YELLOW}!${NC} ${BOLD}Config${NC}      Skipped yazi theme ${NC}($YAZI_THEME_FILE is read-only)${NC}"
+		return
+	fi
 	local managed_flavor
 	managed_flavor="$(current_kaku_yazi_flavor)"
 
@@ -294,8 +326,12 @@ EOF
 		printf '\n'
 	} >"${tmp_theme}.next"
 
-	mv "${tmp_theme}.next" "$YAZI_THEME_FILE"
 	rm -f "$tmp_theme"
+	if cmp -s "${tmp_theme}.next" "$YAZI_THEME_FILE"; then
+		rm -f "${tmp_theme}.next"
+		return
+	fi
+	write_through "${tmp_theme}.next" "$YAZI_THEME_FILE"
 	echo -e "  ${GREEN}✓${NC} ${BOLD}Config${NC}      Updated yazi theme ${NC}(managed Kaku flavor: $managed_flavor)${NC}"
 }
 
@@ -380,6 +416,34 @@ current_flavor() {
 	resolve_kaku_flavor_from_config "$(active_kaku_config_path)"
 }
 
+# Keep dotfile links intact and replace their final target only after a complete
+# write. Copy its permissions before writing into a temporary sibling file.
+write_through() {
+	if [[ ! -L "$2" ]]; then
+		mv "$1" "$2"
+		return
+	fi
+	local target="$2" link tmp hops=0
+	while [[ -L "$target" ]]; do
+		hops=$((hops + 1))
+		[[ "$hops" -le 40 ]] || return 1
+		link="$(readlink "$target")" || return 1
+		if [[ "$link" == /* ]]; then
+			target="$link"
+		else
+			target="$(dirname "$target")/$link"
+		fi
+	done
+	tmp="$(mktemp "$(dirname "$target")/.kaku-write.XXXXXX")" || return 1
+	if { [[ ! -e "$target" ]] || cp -p "$target" "$tmp"; } &&
+		cat "$1" >"$tmp" && mv "$tmp" "$target"; then
+		rm -f "$1"
+	else
+		rm -f "$tmp"
+		return 1
+	fi
+}
+
 managed_block() {
 	local flavor="$1"
 	cat <<BLOCK
@@ -394,6 +458,9 @@ BLOCK
 ensure_theme() {
 	local flavor="$1"
 	mkdir -p "$(dirname "$YAZI_THEME_FILE")"
+	if [[ -e "$YAZI_THEME_FILE" && ! -w "$YAZI_THEME_FILE" ]]; then
+		return
+	fi
 
 	if [[ ! -f "$YAZI_THEME_FILE" ]]; then
 		cat <<BLOCK >"$YAZI_THEME_FILE"
@@ -428,8 +495,12 @@ BLOCK
 		printf '\n'
 	} >"${tmp_theme}.next"
 
-	mv "${tmp_theme}.next" "$YAZI_THEME_FILE"
 	rm -f "$tmp_theme"
+	if cmp -s "${tmp_theme}.next" "$YAZI_THEME_FILE"; then
+		rm -f "${tmp_theme}.next"
+		return
+	fi
+	write_through "${tmp_theme}.next" "$YAZI_THEME_FILE"
 }
 
 # yazi >= 26.5.6 rejects a `$schema` key in its config files; older Kaku
@@ -444,7 +515,7 @@ migrate_schema_headers() {
 			-e 's|^[[:space:]]*"?\$schema"?[[:space:]]*=[[:space:]]*"([^"]+)".*$|#:schema \1|' \
 			-e '/^[[:space:]]*"?\$schema"?[[:space:]]*=/d' \
 			"$file" >"$tmp_file"; then
-			mv "$tmp_file" "$file"
+			write_through "$tmp_file" "$file"
 		else
 			rm -f "$tmp_file"
 		fi
@@ -510,23 +581,29 @@ install_kaku_terminfo() {
 		return
 	fi
 
-	# If available in system/user databases already, no-op.
-	if infocmp kaku >/dev/null 2>&1; then
-		return
-	fi
-
 	local target_dir="$HOME/.terminfo"
 	local compiled_entry="$RESOURCES_DIR/terminfo/6b/kaku"
 	local source_entry=""
 
+	# Skip when kaku terminfo is already present and up to date.
+	if infocmp kaku >/dev/null 2>&1; then
+		if [[ -f "$compiled_entry" && -f "$target_dir/6b/kaku" ]]; then
+			cmp -s "$compiled_entry" "$target_dir/6b/kaku" && return
+		elif [[ ! -f "$target_dir/6b/kaku" ]] || [[ "$(infocmp kaku 2>/dev/null)" == *'Se=\E[0 q'* ]]; then
+			return
+		fi
+	fi
+
 	# App bundles include compiled terminfo entries under Resources/terminfo.
 	if [[ -f "$compiled_entry" ]]; then
-		if mkdir -p "$target_dir/6b" 2>/dev/null && cp "$compiled_entry" "$target_dir/6b/kaku" 2>/dev/null; then
+		local tmp_entry="$target_dir/6b/.kaku.$$"
+		if mkdir -p "$target_dir/6b" 2>/dev/null && cp "$compiled_entry" "$tmp_entry" 2>/dev/null && mv -f "$tmp_entry" "$target_dir/6b/kaku" 2>/dev/null; then
 			if infocmp kaku >/dev/null 2>&1; then
 				echo -e "  ${GREEN}✓${NC} ${BOLD}Config${NC}      Installed kaku terminfo ${NC}(~/.terminfo)${NC}"
 				return
 			fi
 		else
+			rm -f "$tmp_entry" 2>/dev/null || true
 			echo -e "${YELLOW}Warning: could not copy compiled terminfo entry to ~/.terminfo, continuing.${NC}"
 		fi
 	fi
@@ -610,6 +687,17 @@ if [[ ! -f "$STARSHIP_CONFIG" ]]; then
 			echo -e "  ${GREEN}✓${NC} ${BOLD}Config${NC}      Initialized starship.toml ${NC}(~/.config/starship.toml)${NC}"
 		fi
 	fi
+# Kaku V0.10.0 to V0.22.0 shipped starship.toml with its Nerd Font icons
+# stripped (#573). A copy still byte-identical to one of those is Kaku's own
+# file, not the user's, so replace it; an edited or symlinked file stays.
+elif [[ -f "$VENDOR_DIR/starship.toml" && ! -L "$STARSHIP_CONFIG" ]]; then
+	case "$(shasum -a 256 "$STARSHIP_CONFIG" 2>/dev/null | cut -d' ' -f1)" in
+	caa19df094ad871e773ec5746f8a2eade7d9136968e66f5145fe05126d60b987 | 4a2e314883441596c25e7fe6a37dd10a18421c774bee2217f41239a3790c0637)
+		if cp "$VENDOR_DIR/starship.toml" "$STARSHIP_CONFIG"; then
+			echo -e "  ${GREEN}✓${NC} ${BOLD}Config${NC}      Restored starship.toml icons ${NC}(~/.config/starship.toml)${NC}"
+		fi
+		;;
+	esac
 fi
 
 # Repair yazi configs written by older Kaku versions before touching them.
@@ -650,6 +738,10 @@ ensure_yazi_preview_size_defaults() {
 		/^[[:space:]]*\[[^]]+\][[:space:]]*$/ { in_preview = 0 }
 		in_preview { print }
 	' "$YAZI_CONFIG_FILE")"
+
+	if [[ -e "$YAZI_CONFIG_FILE" && ! -w "$YAZI_CONFIG_FILE" ]]; then
+		return
+	fi
 
 	local has_preview_section=false
 	local has_max_width=false
@@ -697,7 +789,7 @@ EOF
 		{ print }
 	' "$YAZI_CONFIG_FILE" >"$tmp_yazi"
 
-	mv "$tmp_yazi" "$YAZI_CONFIG_FILE"
+	write_through "$tmp_yazi" "$YAZI_CONFIG_FILE"
 	echo -e "  ${GREEN}✓${NC} ${BOLD}Config${NC}      Completed Yazi preview size defaults ${NC}(2000x2400)${NC}"
 }
 
@@ -710,6 +802,10 @@ ensure_yazi_edit_opener() {
 
 	# Only skip if the user already has an edit opener defined.
 	if grep -Eq '^[[:space:]]*edit[[:space:]]*=' "$YAZI_CONFIG_FILE"; then
+		return
+	fi
+	if [[ -e "$YAZI_CONFIG_FILE" && ! -w "$YAZI_CONFIG_FILE" ]]; then
+		echo -e "  ${YELLOW}!${NC} ${BOLD}Config${NC}      Skipped yazi edit opener ${NC}($YAZI_CONFIG_FILE is read-only)${NC}"
 		return
 	fi
 
@@ -725,7 +821,7 @@ ensure_yazi_edit_opener() {
 			next
 		}
 		{ print }' "$YAZI_CONFIG_FILE" >"$tmp_yazi"
-		mv "$tmp_yazi" "$YAZI_CONFIG_FILE"
+		write_through "$tmp_yazi" "$YAZI_CONFIG_FILE"
 		echo -e "  ${GREEN}✓${NC} ${BOLD}Config${NC}      Added default Yazi edit opener under existing [opener] section"
 		return
 	fi
@@ -741,6 +837,31 @@ EOF
 }
 
 ensure_yazi_edit_opener
+
+# Add breathing room below the path without replacing user customizations.
+if [[ ! -e "$YAZI_CONFIG_DIR/init.lua" && ! -L "$YAZI_CONFIG_DIR/init.lua" && ! -L "$YAZI_CONFIG_DIR" ]]; then
+	mkdir -p "$YAZI_CONFIG_DIR"
+	if [[ -w "$YAZI_CONFIG_DIR" ]]; then
+		cat <<'EOF' >"$YAZI_CONFIG_DIR/init.lua"
+-- Leave one row between the path and file columns.
+local root_layout = Root.layout
+function Root:layout()
+  root_layout(self)
+  local body = #self._chunks - 1
+  if self._chunks[body].h < 2 then
+    return
+  end
+  for i = 2, body do
+    local area = self._chunks[i]
+    self._chunks[i] = ui.Rect {
+      x = area.x, y = area.y + 1, w = area.w,
+      h = area.h - (i == body and 1 or 0),
+    }
+  end
+end
+EOF
+	fi
+fi
 
 # Initialize Yazi keymap tweaks if the user has not created one yet.
 if [[ ! -f "$YAZI_KEYMAP_FILE" ]]; then
@@ -816,9 +937,26 @@ export KAKU_ZSH_DIR="\$HOME/.config/kaku/zsh"
 # Add Kaku managed bin to PATH (kaku wrapper and user tools)
 export PATH="\$KAKU_ZSH_DIR/bin:\$PATH"
 
-# Initialize Starship only inside Kaku. The managed file is sourced by every
-# zsh so PATH and shared helpers remain available in IDE and system terminals.
-if [[ "\${TERM_PROGRAM:-}" == "Kaku" ]] && command -v starship &> /dev/null; then
+# Which shells count as "inside Kaku". TERM_PROGRAM alone is not enough: tmux
+# rewrites it to "tmux", so a tmux session started from Kaku lost the prompt
+# and Smart Tab. KAKU_SESSION is exported in a Kaku shell and inherited by
+# that tmux server. Any other terminal sets its own TERM_PROGRAM, so a value
+# that leaked through (VS Code launched from Kaku) is dropped here (#503).
+if [[ "\${TERM_PROGRAM:-}" == "Kaku" ]]; then
+    export KAKU_SESSION=1
+elif [[ -z "\${TMUX:-}" ]]; then
+    unset KAKU_SESSION
+fi
+_kaku_in_kaku=0
+if [[ "\${TERM_PROGRAM:-}" == "Kaku" ]] || [[ -n "\${TMUX:-}" && -n "\${KAKU_SESSION:-}" ]]; then
+    _kaku_in_kaku=1
+fi
+
+# Initialize Starship inside Kaku by default. The managed file is sourced by
+# every zsh so PATH and shared helpers remain available in IDE and system
+# terminals. KAKU_PROMPT_EVERYWHERE=1 opts the prompt into all of them, for
+# people who use Kaku's Starship as their one prompt (#503).
+if { (( _kaku_in_kaku )) || [[ -n "\${KAKU_PROMPT_EVERYWHERE:-}" ]]; } && command -v starship &> /dev/null; then
     # Cache the full starship init script. Plain \`starship init zsh\` forks
     # starship on every new shell (twice: the stub it prints re-runs
     # \`starship init zsh --print-full-init\`), and that fork+exec is the
@@ -1150,7 +1288,11 @@ alias egrep='grep -E --color=auto'
 alias fgrep='grep -F --color=auto'
 
 # Common Git Aliases (The Essentials)
-alias g='git'
+# Only alias 'g' to 'git' when 'g' is not already an installed command, function, or alias
+# (e.g. the Go version manager 'g').
+if ! (( \$+commands[g] || \$+functions[g] || \$+aliases[g] )); then
+    alias g='git'
+fi
 alias ga='git add'
 alias gaa='git add --all'
 alias gb='git branch'
@@ -1226,10 +1368,17 @@ fi
 # - If completion system is already initialized by user config/plugin manager, skip.
 # - Otherwise use cache and only rebuild when needed.
 autoload -Uz compinit
+# The (#q...) age test needs EXTENDED_GLOB; without it the test is always
+# true and every shell rebuilds. Scope the option so it does not leak.
+_kaku_zcompdump_stale() {
+    setopt local_options extended_glob
+    [[ -n "\${ZDOTDIR:-\$HOME}/.zcompdump"(#qN.mh+24) ]]
+}
 if ! (( \${+functions[_main_complete]} )) || ! (( \${+_comps} )); then
-    if [[ -n "\${ZDOTDIR:-\$HOME}/.zcompdump"(#qN.mh+24) ]]; then
-        # Rebuild completion cache if older than 24 hours
-        compinit
+    if _kaku_zcompdump_stale; then
+        # Recheck after 24 hours. An unchanged dump keeps its old mtime,
+        # so mark a successful check to use the cache in the next shell.
+        compinit && touch "\${ZDOTDIR:-\$HOME}/.zcompdump"
     else
         # Load from cache (much faster)
         compinit -C
@@ -1316,7 +1465,7 @@ unset -f _kaku_has_autosuggest_system 2>/dev/null
 # - Without KAKU_TAB_ACCEPT_SUGGEST_FIRST, prefer completion so Tab reveals
 #   candidates instead of accepting recent-history suggestions
 # - Only claim Tab inside Kaku sessions unless explicitly disabled
-if [[ -z "\${KAKU_SMART_TAB_DISABLE:-}" ]] && [[ "\${TERM_PROGRAM:-}" == "Kaku" ]]; then
+if [[ -z "\${KAKU_SMART_TAB_DISABLE:-}" ]] && (( _kaku_in_kaku )); then
     _kaku_tab_widget() {
         emulate -L zsh
 
@@ -1360,7 +1509,26 @@ fi
 if ! (( \${+functions[_zsh_highlight]} )) && [[ -f "\$KAKU_ZSH_DIR/plugins/fast-syntax-highlighting/fast-syntax-highlighting.plugin.zsh" ]]; then
     # Defer loading until first prompt display
     fast_syntax_highlighting_defer() {
-        source "\$KAKU_ZSH_DIR/plugins/fast-syntax-highlighting/fast-syntax-highlighting.plugin.zsh"
+        # On its first load the plugin fetches share/free_theme.zsh from
+        # GitHub's master branch with a curl that has no timeout, to source
+        # it later as its secondary theme. Where raw.githubusercontent.com
+        # is unreachable, the first shell hung for minutes and ran nothing
+        # typed into it. Put the bundled copy of that file where the plugin
+        # looks, resolving its work directory the way it does, so it never
+        # goes to the network.
+        local kaku_fsh_plugin="\$KAKU_ZSH_DIR/plugins/fast-syntax-highlighting"
+        local kaku_fsh_work="\${FAST_WORK_DIR:-\${XDG_CACHE_HOME:-\$HOME/.cache}/fast-syntax-highlighting}"
+        kaku_fsh_work="\${~kaku_fsh_work}"
+        if [[ ! -w "\$kaku_fsh_work" ]]; then
+            kaku_fsh_work="\${XDG_CACHE_HOME:-\$HOME/.cache}/fsh"
+            command mkdir -p "\$kaku_fsh_work" 2>/dev/null
+        fi
+        if [[ ! -e "\$kaku_fsh_work/secondary_theme.zsh" ]]; then
+            command cp "\$kaku_fsh_plugin/share/free_theme.zsh" "\$kaku_fsh_work/secondary_theme.zsh" 2>/dev/null \\
+                || : > "\$kaku_fsh_work/secondary_theme.zsh"
+        fi
+
+        source "\$kaku_fsh_plugin/fast-syntax-highlighting.plugin.zsh"
 
         # Override comment color: fsh default (fg=8) is invisible on dark backgrounds.
         typeset -gA FAST_HIGHLIGHT_STYLES
@@ -1372,12 +1540,83 @@ if ! (( \${+functions[_zsh_highlight]} )) && [[ -f "\$KAKU_ZSH_DIR/plugins/fast-
         # the magenta color so a valid directory still reads as a path.
         FAST_HIGHLIGHT_STYLES[path-to-dir]='fg=magenta'
 
+        # Disable FSH git chroma: its ZLE hook runs git subprocesses synchronously
+        # on every keystroke while typing refs like "git checkout <branch>" (#647).
+        # General command/option/path highlighting remains active.
+        unset 'FAST_HIGHLIGHT[chroma-git]'
+
         # Remove this hook after first run
         precmd_functions=("\${precmd_functions[@]:#fast_syntax_highlighting_defer}")
     }
 
     # Hook into precmd (runs before prompt is displayed)
     precmd_functions+=(fast_syntax_highlighting_defer)
+fi
+
+# Recover the shell after a TUI or SSH session exits without restoring input
+# modes (#551) or the cursor (a Claude Code stopped with Ctrl+C leaves it hidden). Run at the next prompt, never on wake while a TUI is still alive.
+# The initial prompt is inside Powerlevel10k's instant-prompt output capture.
+# There is nothing to recover until a command has run (#561).
+_kaku_mouse_tracking_preexec() {
+    _kaku_mouse_tracking_needs_reset=1
+}
+_kaku_reset_mouse_tracking() {
+    if [[ "\${_kaku_mouse_tracking_needs_reset:-0}" != "1" ]]; then
+        return 0
+    fi
+    _kaku_mouse_tracking_needs_reset=0
+    if [[ "\${TERM_PROGRAM:-}" == "Kaku" || ( -n "\${TMUX:-}" && -n "\${KAKU_SESSION:-}" ) ]]; then
+        printf '\033[?1000;1002;1003;1004;1005;1006;1007;1016l\033[?25h'
+    fi
+    return 0
+}
+if [[ \${preexec_functions[(Ie)_kaku_mouse_tracking_preexec]} -eq 0 ]]; then
+    preexec_functions+=(_kaku_mouse_tracking_preexec)
+fi
+if [[ \${precmd_functions[(Ie)_kaku_reset_mouse_tracking]} -eq 0 ]]; then
+    precmd_functions+=(_kaku_reset_mouse_tracking)
+fi
+
+# OSC 133 semantic prompt zones, as the fish integration emits: where each
+# prompt starts and where command output begins. Session restore saves the
+# history above the current prompt, so a two-line prompt is no longer saved
+# half and shown again above the new one. P rather than A: zsh's PROMPT_SP
+# has already moved to a fresh line before precmd. Powerlevel10k's instant
+# prompt still captures stdout at the first precmd (#561); that prompt stays
+# unmarked unless p10k emits its own marks (POWERLEVEL9K_TERM_SHELL_INTEGRATION).
+# D carries the exit status of a command that ran, for
+# "kaku cli get-text --last-command --json"; an empty Enter sends none.
+_kaku_semantic_precmd() {
+    local last_status="\$?"
+    (( \${+__p9k_instant_prompt_active} )) && return 0
+    if [[ "\${TERM_PROGRAM:-}" == "Kaku" || ( -n "\${TMUX:-}" && -n "\${KAKU_SESSION:-}" ) ]]; then
+        if [[ "\${_kaku_semantic_command_ran:-0}" == "1" ]]; then
+            printf '\033]133;D;%s\007' "\$last_status"
+        fi
+        printf '\033]133;P;k=i;redraw=1\007'
+    fi
+    _kaku_semantic_command_ran=0
+    return 0
+}
+_kaku_semantic_preexec() {
+    _kaku_semantic_command_ran=1
+    if [[ "\${TERM_PROGRAM:-}" == "Kaku" || ( -n "\${TMUX:-}" && -n "\${KAKU_SESSION:-}" ) ]]; then
+        printf '\033]133;C\007'
+    fi
+    return 0
+}
+if [[ \${precmd_functions[(Ie)_kaku_semantic_precmd]} -eq 0 ]]; then
+    precmd_functions+=(_kaku_semantic_precmd)
+fi
+if [[ \${preexec_functions[(Ie)_kaku_semantic_preexec]} -eq 0 ]]; then
+    preexec_functions+=(_kaku_semantic_preexec)
+fi
+# Powerlevel10k's instant prompt draws the first prompt before any precmd,
+# so the hooks above cannot mark it, and a resize right after launch then
+# reflows its two-line prompt into stacked copies. p10k marks its own
+# prompts, instant prompt included, when asked; a value the user set wins.
+if [[ "\${TERM_PROGRAM:-}" == "Kaku" || ( -n "\${TMUX:-}" && -n "\${KAKU_SESSION:-}" ) ]]; then
+    (( \${+POWERLEVEL9K_TERM_SHELL_INTEGRATION} )) || typeset -g POWERLEVEL9K_TERM_SHELL_INTEGRATION=true
 fi
 
 # Kaku AI fix hooks (error-only):
@@ -1527,7 +1766,8 @@ _kaku_ai_query_accept_line() {
         body="\${body# }"
         if [[ -n "\$body" ]]; then
             print -s -- "\${BUFFER}"
-            if _kaku_set_ai_user_var "kaku_ai_query" "[mode:\${mode}] \${body}"; then
+            # Identical requests still need a fresh user-var change event.
+            if _kaku_set_ai_user_var "kaku_ai_query" "" && _kaku_set_ai_user_var "kaku_ai_query" "[mode:\${mode}] \${body}"; then
                 _kaku_ai_waiting=1
                 _kaku_ai_waiting_ts=\$EPOCHSECONDS
                 # Keep # query visible; Lua sends \x15 to clear it when result arrives.
@@ -1717,6 +1957,8 @@ write_kaku_tmux_file() {
 # This file is managed by Kaku.app. Any changes may be overwritten.
 
 set -g mouse on
+# Panes opened after attaching from Kaku keep the Kaku prompt (#503)
+set -ga update-environment KAKU_SESSION
 bind-key -n S-WheelUpPane if-shell -F '#{pane_in_mode}' 'send-keys -X -N 5 scroll-up' 'copy-mode -e -u'
 bind-key -n S-WheelDownPane if-shell -F '#{pane_in_mode}' 'send-keys -X -N 5 scroll-down' ''
 EOF
@@ -1725,6 +1967,9 @@ EOF
 
 normalize_kaku_tmux_source_line() {
 	if [[ ! -f "$TMUXRC" ]]; then
+		return
+	fi
+	if [[ -e "$TMUXRC" && ! -w "$TMUXRC" ]]; then
 		return
 	fi
 
@@ -1763,7 +2008,7 @@ END {
 ' "$TMUXRC" >"$tmp_file"; then
 		if ! cmp -s "$TMUXRC" "$tmp_file"; then
 			backup_tmuxrc_once
-			mv "$tmp_file" "$TMUXRC"
+			write_through "$tmp_file" "$TMUXRC"
 			echo -e "  ${GREEN}✓${NC} ${BOLD}Integrate${NC}   Updated Kaku source line in .tmux.conf"
 		else
 			rm -f "$tmp_file"
@@ -1773,7 +2018,7 @@ END {
 		if [[ "$awk_status" == "2" ]]; then
 			if ! cmp -s "$TMUXRC" "$tmp_file"; then
 				backup_tmuxrc_once
-				mv "$tmp_file" "$TMUXRC"
+				write_through "$tmp_file" "$TMUXRC"
 				echo -e "  ${GREEN}✓${NC} ${BOLD}Integrate${NC}   Removed duplicate Kaku source line(s) from .tmux.conf"
 			else
 				rm -f "$tmp_file"
@@ -1823,6 +2068,9 @@ ensure_kaku_tmux_integration() {
 
 	if has_kaku_tmux_source_line; then
 		echo -e "  ${GREEN}✓${NC} ${BOLD}Integrate${NC}   Already linked in .tmux.conf"
+	elif [[ -e "$TMUXRC" && ! -w "$TMUXRC" ]]; then
+		echo -e "  ${YELLOW}!${NC} ${BOLD}Integrate${NC}   .tmux.conf is read-only (symlink or permission). Add manually:"
+		echo -e "              $TMUX_SOURCE_LINE"
 	else
 		backup_tmuxrc_once
 		if [[ -f "$TMUXRC" && -s "$TMUXRC" ]]; then
@@ -1995,6 +2243,9 @@ cleanup_legacy_inline_block() {
 	if [[ ! -f "$ZSHRC" ]]; then
 		return
 	fi
+	if [[ -e "$ZSHRC" && ! -w "$ZSHRC" ]]; then
+		return
+	fi
 
 	if ! grep -q "^# Kaku Shell Integration$" "$ZSHRC"; then
 		return
@@ -2071,7 +2322,7 @@ cleanup_legacy_inline_block() {
 
 	if ! cmp -s "$ZSHRC" "$tmp_file"; then
 		backup_zshrc_once
-		mv "$tmp_file" "$ZSHRC"
+		write_through "$tmp_file" "$ZSHRC"
 		if [[ "$removed_block" == "1" ]]; then
 			echo -e "  ${GREEN}✓${NC} ${BOLD}Migrate${NC}     Removed legacy inline Kaku block from .zshrc"
 		fi
@@ -2092,6 +2343,9 @@ cleanup_legacy_inline_block
 
 normalize_kaku_path_line() {
 	if [[ ! -f "$ZSHRC" ]]; then
+		return
+	fi
+	if [[ -e "$ZSHRC" && ! -w "$ZSHRC" ]]; then
 		return
 	fi
 
@@ -2134,7 +2388,7 @@ END {
 ' "$ZSHRC" >"$tmp_file"; then
 		if ! cmp -s "$ZSHRC" "$tmp_file"; then
 			backup_zshrc_once
-			mv "$tmp_file" "$ZSHRC"
+			write_through "$tmp_file" "$ZSHRC"
 			echo -e "  ${GREEN}✓${NC} ${BOLD}Integrate${NC}   Updated Kaku PATH line in .zshrc"
 		else
 			rm -f "$tmp_file"
@@ -2144,7 +2398,7 @@ END {
 		if [[ "$awk_status" == "2" ]]; then
 			if ! cmp -s "$ZSHRC" "$tmp_file"; then
 				backup_zshrc_once
-				mv "$tmp_file" "$ZSHRC"
+				write_through "$tmp_file" "$ZSHRC"
 				echo -e "  ${GREEN}✓${NC} ${BOLD}Integrate${NC}   Removed duplicate Kaku PATH line(s) from .zshrc"
 			else
 				rm -f "$tmp_file"
@@ -2162,6 +2416,9 @@ normalize_kaku_path_line
 
 normalize_kaku_source_line() {
 	if [[ ! -f "$ZSHRC" ]]; then
+		return
+	fi
+	if [[ -e "$ZSHRC" && ! -w "$ZSHRC" ]]; then
 		return
 	fi
 
@@ -2202,7 +2459,7 @@ END {
 ' "$ZSHRC" >"$tmp_file"; then
 		if ! cmp -s "$ZSHRC" "$tmp_file"; then
 			backup_zshrc_once
-			mv "$tmp_file" "$ZSHRC"
+			write_through "$tmp_file" "$ZSHRC"
 			echo -e "  ${GREEN}✓${NC} ${BOLD}Integrate${NC}   Updated Kaku source line in .zshrc"
 		else
 			rm -f "$tmp_file"
@@ -2213,7 +2470,7 @@ END {
 		if [[ "$awk_status" == "2" ]]; then
 			if ! cmp -s "$ZSHRC" "$tmp_file"; then
 				backup_zshrc_once
-				mv "$tmp_file" "$ZSHRC"
+				write_through "$tmp_file" "$ZSHRC"
 				echo -e "  ${GREEN}✓${NC} ${BOLD}Integrate${NC}   Removed duplicate Kaku source line(s) from .zshrc"
 			else
 				rm -f "$tmp_file"
@@ -2310,20 +2567,27 @@ configure_touchid() {
 		return 0
 	fi
 	echo "" # Move to next line for result display
+	# Writing under /etc/pam.d is a protected change, so macOS asks once to let
+	# Kaku administer the computer; say so before its dialog appears.
+	echo -e "  macOS may ask to let Kaku administer this Mac. Allow it to add Touch ID to sudo."
 
+	local pam_target pam_tmp
+	pam_tmp=$(mktemp)
 	# Try the modern sudo_local method (macOS Sonoma+)
 	if grep -q "sudo_local" "$PAM_SUDO_FILE" 2>/dev/null; then
-		echo "# sudo_local: local customizations for sudo" | sudo tee "$PAM_SUDO_LOCAL_FILE" >/dev/null
-		echo "$PAM_TID_LINE" | sudo tee -a "$PAM_SUDO_LOCAL_FILE" >/dev/null
-		sudo chmod 444 "$PAM_SUDO_LOCAL_FILE"
-		sudo chown root:wheel "$PAM_SUDO_LOCAL_FILE"
-		echo -e "  ${GREEN}✓${NC} ${BOLD}Sudo${NC}        Enabled via sudo_local"
+		pam_target="$PAM_SUDO_LOCAL_FILE"
+		printf '%s\n' "# sudo_local: local customizations for sudo" "$PAM_TID_LINE" >"$pam_tmp"
 	else
 		# Fallback to editing /etc/pam.d/sudo
-		sudo awk -v line="$PAM_TID_LINE" 'NR==2{print line} 1' "$PAM_SUDO_FILE" >"${PAM_SUDO_FILE}.tmp" &&
-			sudo mv "${PAM_SUDO_FILE}.tmp" "$PAM_SUDO_FILE"
-		echo -e "  ${GREEN}✓${NC} ${BOLD}Sudo${NC}        Enabled via /etc/pam.d/sudo"
+		pam_target="$PAM_SUDO_FILE"
+		awk -v line="$PAM_TID_LINE" 'NR==2{print line} 1' "$PAM_SUDO_FILE" >"$pam_tmp"
 	fi
+	if sudo install -m 444 -o root -g wheel "$pam_tmp" "$pam_target"; then
+		echo -e "  ${GREEN}✓${NC} ${BOLD}Sudo${NC}        Enabled via ${pam_target}"
+	else
+		echo -e "  ${YELLOW}!${NC} ${BOLD}Sudo${NC}        Touch ID not enabled, ${pam_target} was not changed"
+	fi
+	rm -f "$pam_tmp"
 }
 
 if [[ "$UPDATE_ONLY" != "true" ]]; then

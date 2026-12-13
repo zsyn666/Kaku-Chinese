@@ -25,13 +25,11 @@ use std::time::{Duration, Instant};
 mod providers;
 mod ui;
 
+use providers::assistant::*;
+use providers::codex::*;
 use providers::*;
 
 const FOLLOW_CODEX_MODEL: &str = "Follow Codex";
-fn codex_home_dir() -> PathBuf {
-    kaku_ai_utils::codex_home_dir(&config::HOME_DIR)
-}
-
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Tool {
     KakuAssistant,
@@ -839,123 +837,6 @@ impl Default for KakuAssistantConfig {
     }
 }
 
-/// Parses a KakuAssistantConfig from TOML content.
-///
-/// This function gracefully handles malformed TOML by using default values
-/// for any missing or invalid fields.
-fn parse_kaku_assistant_config(raw: &str) -> KakuAssistantConfig {
-    let parsed = raw.parse::<toml::Value>().unwrap_or_else(|e| {
-        log::warn!("failed to parse assistant.toml: {}", e);
-        push_ui_error("Kaku Assistant config TOML is malformed");
-        toml::Value::Table(Default::default())
-    });
-
-    let enabled = parsed
-        .get("enabled")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
-    let api_key = parsed.get("api_key").and_then(|v| v.as_str()).unwrap_or("");
-    let model = parsed.get("model").and_then(|v| v.as_str()).unwrap_or("");
-    let base_url = parsed
-        .get("base_url")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let stored_auth_type = parsed
-        .get("auth_type")
-        .and_then(|v| v.as_str())
-        .unwrap_or("api_key");
-    let api_mode = parsed
-        .get("api_mode")
-        .and_then(|v| v.as_str())
-        .filter(|value| matches!(*value, "chat_completions" | "responses"))
-        .unwrap_or("chat_completions");
-    let native_web_search = parsed
-        .get("native_web_search")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let custom_headers = parse_custom_headers_toml(parsed.get("custom_headers"));
-    let auto_fix_ignored_exit_codes =
-        parse_exit_codes_toml(parsed.get("auto_fix_ignored_exit_codes"));
-
-    let web_search_provider = parsed
-        .get("web_search_provider")
-        .and_then(|v| v.as_str())
-        .filter(|s| matches!(*s, "brave" | "pipellm" | "tavily"))
-        .unwrap_or("none")
-        .to_string();
-
-    let web_search_api_key = parsed
-        .get("web_search_api_key")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-
-    let fast_model = parsed
-        .get("fast_model")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-
-    let chat_model = parsed
-        .get("chat_model")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-
-    let chat_model_choices = parsed
-        .get("chat_model_choices")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .filter(|s| !s.trim().is_empty())
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-
-    let simple_model = if fast_model.trim().is_empty() {
-        model
-    } else {
-        fast_model.as_str()
-    };
-    let deep_model = if chat_model.trim().is_empty()
-        && !fast_model.trim().is_empty()
-        && !model.trim().is_empty()
-        && model.trim() != simple_model.trim()
-    {
-        model.to_string()
-    } else {
-        chat_model
-    };
-
-    let mut cfg = KakuAssistantConfig::new(enabled, api_key, simple_model, base_url)
-        .with_custom_headers(custom_headers)
-        .with_auto_fix_ignored_exit_codes(auto_fix_ignored_exit_codes)
-        .with_web_search(web_search_provider, web_search_api_key);
-    cfg.auth_type = stored_auth_type.to_string();
-    cfg.api_mode = api_mode.to_string();
-    cfg.native_web_search = native_web_search;
-    cfg.chat_model = deep_model;
-    cfg.chat_model_choices = chat_model_choices;
-    cfg
-}
-
-fn get_kaku_assistant_api_key() -> Option<String> {
-    let path = assistant_config::ensure_assistant_toml_exists()
-        .map_err(|e| log::debug!("assistant config not available: {}", e))
-        .ok()?;
-    let raw = std::fs::read_to_string(&path)
-        .map_err(|e| log::debug!("failed to read assistant config: {}", e))
-        .ok()?;
-    let cfg = parse_kaku_assistant_config(&raw);
-    if cfg.api_key().trim().is_empty() {
-        log::debug!("assistant config has no api_key set");
-        None
-    } else {
-        Some(cfg.api_key().to_string())
-    }
-}
-
 // Delegated to kaku-ai-utils crate to avoid cross-binary drift.
 
 fn parse_assistant_models_cache(path: &Path, base_url: &str) -> Option<Vec<String>> {
@@ -1148,516 +1029,8 @@ fn assistant_model_options_for_config_remote(cfg: &KakuAssistantConfig) -> Vec<S
     normalize_assistant_model_options(models, cfg.model(), cfg.deep_model())
 }
 
-fn extract_kaku_assistant_fields_with_model_options(
-    raw: &str,
-    model_options: Vec<String>,
-) -> Vec<FieldEntry> {
-    let cfg = parse_kaku_assistant_config(raw);
-    let auth_type = cfg.auth_type();
-    let is_codex = auth_type == "codex";
-
-    // Auth Type sits right after Enabled because it decides whether Base URL and
-    // API Key are even relevant below.
-    let mut fields = vec![
-        FieldEntry {
-            key: "Enabled".into(),
-            value: if cfg.is_enabled() { "On" } else { "Off" }.into(),
-            options: vec!["On".into(), "Off".into()],
-            editable: true,
-        },
-        FieldEntry {
-            key: "Auth Type".into(),
-            value: auth_type.to_string(),
-            // api_key = configure Kaku directly; codex = follow the user Codex connection.
-            options: vec!["api_key".into(), "codex".into()],
-            editable: true,
-        },
-    ];
-
-    if !is_codex {
-        fields.push(FieldEntry {
-            key: "API Mode".into(),
-            value: cfg.api_mode().to_string(),
-            options: vec!["chat_completions".into(), "responses".into()],
-            editable: true,
-        });
-        if cfg.api_mode() == "responses" {
-            fields.push(FieldEntry {
-                key: "Native Web Search".into(),
-                value: if cfg.native_web_search() { "On" } else { "Off" }.into(),
-                options: vec!["On".into(), "Off".into()],
-                editable: true,
-            });
-        }
-    }
-
-    fields.extend([
-        FieldEntry {
-            key: "Simple Model".into(),
-            value: cfg.model().to_string(),
-            options: model_options.clone(),
-            editable: true,
-        },
-        FieldEntry {
-            key: "Deep Model".into(),
-            value: cfg.deep_model().to_string(),
-            options: model_options.clone(),
-            editable: true,
-        },
-    ]);
-
-    // Codex follows the user Codex provider, so assistant.toml's Base URL and
-    // API Key do not apply there.
-    if !is_codex {
-        fields.push(FieldEntry {
-            key: "Base URL".into(),
-            value: cfg.base_url().to_string(),
-            options: vec![],
-            editable: true,
-        });
-        fields.push(FieldEntry {
-            key: "API Key".into(),
-            value: mask_key(cfg.api_key()),
-            options: vec![],
-            editable: true,
-        });
-    }
-
-    fields.push(FieldEntry {
-        key: "Web Search".into(),
-        value: cfg.web_search_provider().to_string(),
-        options: vec![
-            "none".into(),
-            "brave".into(),
-            "pipellm".into(),
-            "tavily".into(),
-        ],
-        editable: true,
-    });
-
-    // Show Search Key entry only when a provider is selected.
-    if cfg.web_search_provider() != "none" {
-        fields.push(FieldEntry {
-            key: "Search Key".into(),
-            value: mask_key(cfg.web_search_api_key()),
-            options: vec![],
-            editable: true,
-        });
-    }
-
-    fields
-}
-
-fn extract_kaku_assistant_fields(raw: &str) -> Vec<FieldEntry> {
-    let cfg = parse_kaku_assistant_config(raw);
-    // codex's own model catalog (from the CLI cache), not the OpenAI-API list.
-    let model_options = if cfg.auth_type() == "codex" {
-        let mut options = read_codex_model_options();
-        if !options.iter().any(|option| option == FOLLOW_CODEX_MODEL) {
-            options.insert(0, FOLLOW_CODEX_MODEL.to_string());
-        }
-        options
-    } else {
-        assistant_model_options_for_config(&cfg)
-    };
-    extract_kaku_assistant_fields_with_model_options(raw, model_options)
-}
-
 fn render_toml_string(value: &str) -> String {
     toml::Value::String(value.to_string()).to_string()
-}
-
-fn render_kaku_assistant_config(cfg: &KakuAssistantConfig) -> String {
-    let mut out = String::new();
-    out.push_str("# Kaku Assistant configuration\n");
-    out.push_str(
-        "# enabled: true enables command analysis suggestions; false disables requests.\n",
-    );
-    out.push_str("# api_key: provider API key, example: \"sk-xxxx\".\n");
-    out.push_str("# model: Simple Model for quick command generation and lightweight chat.\n");
-    out.push_str(
-        "# chat_model: Deep Model for Cmd+L, k, and tool-using chat. Omit to reuse model.\n",
-    );
-    out.push_str(
-        "# auto_fix_ignored_exit_codes: optional exit codes that should not trigger automatic command-fix suggestions.\n",
-    );
-    out.push_str("# base_url: OpenAI-compatible API root URL.\n");
-    out.push_str("# api_mode: chat_completions (default) or responses for /responses endpoints.\n");
-    out.push_str(
-        "# native_web_search: add the provider-hosted web_search tool in responses mode.\n",
-    );
-    out.push_str(
-        "# custom_headers: optional extra HTTP headers for enterprise proxies or API gateways.\n",
-    );
-    out.push_str("#                 format: [\"Header-Name: value\", \"Another-Header: value\"]\n");
-    out.push_str("#                 note: Authorization and Content-Type are reserved and cannot be overridden.\n\n");
-    out.push_str(if cfg.is_enabled() {
-        "enabled = true\n"
-    } else {
-        "enabled = false\n"
-    });
-    if cfg.api_key().trim().is_empty() {
-        out.push_str("# api_key = \"<your_api_key>\"\n");
-    } else {
-        out.push_str(&format!(
-            "api_key = {}\n",
-            render_toml_string(cfg.api_key().trim())
-        ));
-    }
-    out.push_str(&format!(
-        "model = {}\n",
-        render_toml_string(cfg.model().trim())
-    ));
-    // Round-trip deep-model choices so the GUI overlay's model picker is preserved.
-    if !cfg.chat_model().trim().is_empty() {
-        out.push_str(&format!(
-            "chat_model = {}\n",
-            render_toml_string(cfg.chat_model().trim())
-        ));
-    }
-    if !cfg.chat_model_choices().is_empty() {
-        let arr = toml::Value::Array(
-            cfg.chat_model_choices()
-                .iter()
-                .map(|item| toml::Value::String(item.clone()))
-                .collect(),
-        );
-        out.push_str(&format!("chat_model_choices = {}\n", arr));
-    }
-    if !cfg.auto_fix_ignored_exit_codes().is_empty() {
-        let arr = toml::Value::Array(
-            cfg.auto_fix_ignored_exit_codes()
-                .iter()
-                .map(|item| toml::Value::Integer(i64::from(*item)))
-                .collect(),
-        );
-        out.push_str(&format!("auto_fix_ignored_exit_codes = {}\n", arr));
-    }
-    out.push_str(&format!(
-        "base_url = {}\n",
-        render_toml_string(cfg.base_url().trim())
-    ));
-    if cfg.api_mode() == "responses" {
-        out.push_str("api_mode = \"responses\"\n");
-    } else {
-        out.push_str("# api_mode = \"responses\"\n");
-    }
-    if cfg.native_web_search() {
-        out.push_str("native_web_search = true\n");
-    } else {
-        out.push_str("# native_web_search = true\n");
-    }
-    // Persist auth_type only when it differs from "api_key" so the Codex provider
-    // (same base_url as OpenAI) can be reliably identified on next load.
-    if cfg.auth_type() != "api_key" {
-        out.push_str(&format!(
-            "auth_type = {}\n",
-            render_toml_string(cfg.auth_type())
-        ));
-    }
-    if cfg.custom_headers().is_empty() {
-        out.push_str("# custom_headers = [\"X-Customer-ID: your-customer-id\"]\n");
-    } else {
-        let arr = toml::Value::Array(
-            cfg.custom_headers()
-                .iter()
-                .map(|item| toml::Value::String(item.clone()))
-                .collect(),
-        );
-        out.push_str(&format!("custom_headers = {}\n", arr));
-    }
-    // Web search: comment out when not configured to keep the file clean.
-    let provider = cfg.web_search_provider();
-    if provider == "none" || provider.is_empty() {
-        out.push_str("# web_search_provider = \"brave\"  # or pipellm, tavily\n");
-        out.push_str("# web_search_api_key = \"...\"\n");
-    } else {
-        out.push_str(&format!(
-            "web_search_provider = {}\n",
-            render_toml_string(provider)
-        ));
-        if cfg.web_search_api_key().trim().is_empty() {
-            out.push_str("# web_search_api_key = \"...\"\n");
-        } else {
-            out.push_str(&format!(
-                "web_search_api_key = {}\n",
-                render_toml_string(cfg.web_search_api_key().trim())
-            ));
-        }
-    }
-    out
-}
-
-#[cfg(test)]
-fn write_kaku_assistant_config(path: &Path, cfg: &KakuAssistantConfig) -> anyhow::Result<()> {
-    let out = render_kaku_assistant_config(cfg);
-    write_atomic(path, out.as_bytes()).with_context(|| format!("write {}", path.display()))
-}
-
-/// Update the fields owned by the TUI while retaining runtime-only and future
-/// top-level keys. Reconstructing the whole file used to silently turn
-/// `chat_tools_enabled = false` back into the GUI default and dropped custom
-/// integrations whenever an unrelated field was edited.
-fn write_kaku_assistant_config_preserving(
-    path: &Path,
-    cfg: &KakuAssistantConfig,
-    original_raw: &str,
-) -> anyhow::Result<()> {
-    const TUI_MANAGED_KEYS: &[&str] = &[
-        "enabled",
-        "api_key",
-        "model",
-        "fast_model",
-        "chat_model",
-        "chat_model_choices",
-        "auto_fix_ignored_exit_codes",
-        "base_url",
-        "api_mode",
-        "native_web_search",
-        "auth_type",
-        "custom_headers",
-        "web_search_provider",
-        "web_search_api_key",
-    ];
-
-    let canonical = render_kaku_assistant_config(cfg);
-    // toml_edit keeps the user's comments, ordering, and formatting for every
-    // line the TUI does not own; plain `toml` re-serialization stripped all
-    // template comments on each save.
-    let Ok(mut original) = original_raw.parse::<toml_edit::DocumentMut>() else {
-        return write_atomic(path, canonical.as_bytes())
-            .with_context(|| format!("write {}", path.display()));
-    };
-    let canonical_doc = canonical
-        .parse::<toml_edit::DocumentMut>()
-        .context("parse generated assistant config")?;
-
-    for key in TUI_MANAGED_KEYS {
-        match canonical_doc.get(key) {
-            Some(item) => {
-                original[*key] = item.clone();
-            }
-            None => {
-                original.remove(key);
-            }
-        }
-    }
-
-    write_atomic(path, original.to_string().as_bytes())
-        .with_context(|| format!("write {}", path.display()))
-}
-
-fn save_kaku_assistant_field(field_key: &str, new_val: &str) -> anyhow::Result<()> {
-    let path = assistant_config::ensure_assistant_toml_exists()?;
-    save_kaku_assistant_field_to_path(&path, field_key, new_val)
-}
-
-fn save_kaku_assistant_field_to_path(
-    path: &Path,
-    field_key: &str,
-    new_val: &str,
-) -> anyhow::Result<()> {
-    let raw = match std::fs::read_to_string(path) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            log::debug!(
-                "assistant config missing when saving; recreating {}",
-                path.display()
-            );
-            String::new()
-        }
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidData
-            ) =>
-        {
-            log::warn!("failed to read assistant config {}: {}", path.display(), e);
-            push_ui_error(format!(
-                "cannot read {}. Check file permission or encoding.",
-                path.display()
-            ));
-            String::new()
-        }
-        Err(e) => {
-            log::debug!("failed to read assistant config {}: {}", path.display(), e);
-            String::new()
-        }
-    };
-    let cfg = parse_kaku_assistant_config(&raw);
-
-    // Build updated config based on which field changed.
-    // Every arm must round-trip ALL fields to avoid losing values not in the changed arm,
-    // including chat_model_choices (via with_chat_model_passthrough).
-    // auth_type is copied after the match to preserve round-trip for power-user hand-edited toml.
-    let mut updated = match field_key {
-        "Enabled" => {
-            let enabled = matches!(new_val.trim(), "On" | "on" | "true" | "1");
-            KakuAssistantConfig::new(enabled, cfg.api_key(), cfg.model(), cfg.base_url())
-                .with_custom_headers(cfg.custom_headers().to_vec())
-                .with_web_search(cfg.web_search_provider(), cfg.web_search_api_key())
-                .with_chat_model_passthrough(&cfg)
-        }
-        "Simple Model" | "Model" => {
-            let model = if new_val.trim().is_empty() || new_val == "-" {
-                assistant_config::DEFAULT_MODEL
-            } else {
-                new_val.trim()
-            };
-            KakuAssistantConfig::new(cfg.is_enabled(), cfg.api_key(), model, cfg.base_url())
-                .with_custom_headers(cfg.custom_headers().to_vec())
-                .with_web_search(cfg.web_search_provider(), cfg.web_search_api_key())
-                .with_chat_model_passthrough(&cfg)
-        }
-        "Deep Model" | "Chat Model" => {
-            let chat_model = if new_val.trim().is_empty() || new_val == "-" {
-                ""
-            } else {
-                new_val.trim()
-            };
-            // Use choices-only passthrough: the user's explicit choice (including
-            // empty) must not be overwritten by the full passthrough's restore logic.
-            KakuAssistantConfig::new(cfg.is_enabled(), cfg.api_key(), cfg.model(), cfg.base_url())
-                .with_custom_headers(cfg.custom_headers().to_vec())
-                .with_chat_model(chat_model)
-                .with_web_search(cfg.web_search_provider(), cfg.web_search_api_key())
-                .with_chat_model_choices_passthrough(&cfg)
-        }
-        "Base URL" => {
-            let base_url = if new_val.trim().is_empty() || new_val == "-" {
-                assistant_config::DEFAULT_BASE_URL
-            } else {
-                new_val.trim()
-            };
-            KakuAssistantConfig::new(cfg.is_enabled(), cfg.api_key(), cfg.model(), base_url)
-                .with_custom_headers(cfg.custom_headers().to_vec())
-                .with_web_search(cfg.web_search_provider(), cfg.web_search_api_key())
-                .with_chat_model_passthrough(&cfg)
-        }
-        "API Mode" => {
-            KakuAssistantConfig::new(cfg.is_enabled(), cfg.api_key(), cfg.model(), cfg.base_url())
-                .with_custom_headers(cfg.custom_headers().to_vec())
-                .with_web_search(cfg.web_search_provider(), cfg.web_search_api_key())
-                .with_chat_model_passthrough(&cfg)
-        }
-        "Native Web Search" => {
-            KakuAssistantConfig::new(cfg.is_enabled(), cfg.api_key(), cfg.model(), cfg.base_url())
-                .with_custom_headers(cfg.custom_headers().to_vec())
-                .with_web_search(cfg.web_search_provider(), cfg.web_search_api_key())
-                .with_chat_model_passthrough(&cfg)
-        }
-        "API Key" => KakuAssistantConfig::new(
-            cfg.is_enabled(),
-            new_val.trim(),
-            cfg.model(),
-            cfg.base_url(),
-        )
-        .with_custom_headers(cfg.custom_headers().to_vec())
-        .with_web_search(cfg.web_search_provider(), cfg.web_search_api_key())
-        .with_chat_model_passthrough(&cfg),
-        "Web Search" => {
-            const VALID: &[&str] = &["none", "brave", "pipellm", "tavily"];
-            let provider = if VALID.contains(&new_val.trim()) {
-                new_val.trim()
-            } else {
-                "none"
-            };
-            // Clearing to "none" also wipes the key to avoid stale credentials.
-            let key = if provider == "none" {
-                String::new()
-            } else {
-                cfg.web_search_api_key().to_string()
-            };
-            KakuAssistantConfig::new(cfg.is_enabled(), cfg.api_key(), cfg.model(), cfg.base_url())
-                .with_custom_headers(cfg.custom_headers().to_vec())
-                .with_web_search(provider, key)
-                .with_chat_model_passthrough(&cfg)
-        }
-        "Search Key" => {
-            KakuAssistantConfig::new(cfg.is_enabled(), cfg.api_key(), cfg.model(), cfg.base_url())
-                .with_custom_headers(cfg.custom_headers().to_vec())
-                .with_web_search(cfg.web_search_provider(), new_val.trim())
-                .with_chat_model_passthrough(&cfg)
-        }
-        "Auth Type" if new_val.trim() == "codex" => {
-            let simple_model = if cfg.model() == assistant_config::DEFAULT_MODEL {
-                FOLLOW_CODEX_MODEL
-            } else {
-                cfg.model()
-            };
-            let chat_model = if cfg.chat_model() == assistant_config::DEFAULT_CHAT_MODEL {
-                FOLLOW_CODEX_MODEL
-            } else {
-                cfg.chat_model()
-            };
-            KakuAssistantConfig::new(
-                cfg.is_enabled(),
-                cfg.api_key(),
-                simple_model,
-                cfg.base_url(),
-            )
-            .with_custom_headers(cfg.custom_headers().to_vec())
-            .with_chat_model(chat_model)
-            .with_web_search(cfg.web_search_provider(), cfg.web_search_api_key())
-            .with_chat_model_choices_passthrough(&cfg)
-        }
-        "Auth Type" => {
-            let simple_model = if cfg.model() == FOLLOW_CODEX_MODEL {
-                assistant_config::DEFAULT_MODEL
-            } else {
-                cfg.model()
-            };
-            let chat_model = if cfg.chat_model() == FOLLOW_CODEX_MODEL {
-                assistant_config::DEFAULT_CHAT_MODEL
-            } else {
-                cfg.chat_model()
-            };
-            KakuAssistantConfig::new(
-                cfg.is_enabled(),
-                cfg.api_key(),
-                simple_model,
-                cfg.base_url(),
-            )
-            .with_custom_headers(cfg.custom_headers().to_vec())
-            .with_web_search(cfg.web_search_provider(), cfg.web_search_api_key())
-            .with_chat_model(chat_model)
-            .with_chat_model_choices_passthrough(&cfg)
-        }
-        _ => return Ok(()),
-    };
-    // auth_type follows the Auth Type field when that is what changed; otherwise
-    // it round-trips (migrating legacy "gemini_key" to "api_key" so users stuck
-    // on the removed Gemini provider can recover through the TUI).
-    updated.auth_type = if field_key == "Auth Type" {
-        if new_val.trim() == "codex" {
-            "codex".to_string()
-        } else {
-            "api_key".to_string()
-        }
-    } else if cfg.auth_type() == "gemini_key" {
-        "api_key".to_string()
-    } else {
-        cfg.auth_type().to_string()
-    };
-    updated.api_mode = if field_key == "API Mode" {
-        if new_val.trim() == "responses" {
-            "responses".to_string()
-        } else {
-            "chat_completions".to_string()
-        }
-    } else {
-        cfg.api_mode().to_string()
-    };
-    updated.native_web_search = if updated.api_mode != "responses" {
-        false
-    } else if field_key == "Native Web Search" {
-        matches!(new_val.trim(), "On" | "on" | "true" | "1")
-    } else {
-        cfg.native_web_search()
-    };
-    updated.auto_fix_ignored_exit_codes = cfg.auto_fix_ignored_exit_codes().to_vec();
-
-    write_kaku_assistant_config_preserving(path, &updated, &raw)
 }
 
 /// Get Gemini account email from google_accounts.json
@@ -1670,196 +1043,6 @@ fn get_gemini_account() -> Option<String> {
 
     // Extract "active" field
     parsed.get("active")?.as_str().map(|s| s.to_string())
-}
-
-/// Get Codex account email and ChatGPT plan tier from the JWT token in
-/// `auth.json`. Plan is `None` for non-ChatGPT-tied tokens (e.g. enterprise
-/// API keys) so the caller can omit the trailing "· Plan" suffix.
-fn get_codex_account() -> Option<(String, Option<String>)> {
-    let auth_path = codex_home_dir().join("auth.json");
-    let auth_json = read_json_file_with_debug(&auth_path, "codex account")?;
-
-    let token = auth_json.get("tokens")?.get("access_token")?.as_str()?;
-    let jwt_data = decode_jwt_payload_with_debug(token, "codex account")?;
-
-    let email = jwt_data
-        .get("https://api.openai.com/profile")?
-        .get("email")?
-        .as_str()?
-        .to_string();
-
-    // ChatGPT plan lives in the OpenAI auth claim. Field examples observed:
-    // "free", "plus", "pro", "team", "enterprise", "edu".
-    let plan = jwt_data
-        .get("https://api.openai.com/auth")
-        .and_then(|v| v.get("chatgpt_plan_type"))
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string());
-
-    Some((email, plan))
-}
-
-fn codex_connection_is_configured() -> bool {
-    codex_connection_is_configured_at(&codex_home_dir(), |name| std::env::var(name).ok())
-}
-
-fn codex_connection_is_configured_at<F>(home: &Path, env: F) -> bool
-where
-    F: Fn(&str) -> Option<String>,
-{
-    let auth_path = home.join("auth.json");
-    let auth = read_json_file_with_debug(&auth_path, "codex readiness");
-    if auth_path.exists() && auth.is_none() {
-        return false;
-    }
-    let auth_ready = || {
-        let auth = auth.as_ref()?;
-        match auth.get("auth_mode").and_then(|value| value.as_str()) {
-            Some("apikey") | Some("api-key") | Some("api_key") => auth
-                .get("OPENAI_API_KEY")
-                .and_then(|value| value.as_str())
-                .is_some_and(|value| !value.trim().is_empty())
-                .then_some(()),
-            Some("chatgpt") => auth
-                .get("tokens")
-                .and_then(|tokens| tokens.get("access_token"))
-                .or_else(|| auth.get("access_token"))
-                .and_then(|value| value.as_str())
-                .is_some_and(|value| !value.trim().is_empty())
-                .then_some(()),
-            _ => None,
-        }
-    };
-
-    let raw = match std::fs::read_to_string(home.join("config.toml")) {
-        Ok(raw) => raw,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return auth_ready().is_some()
-        }
-        Err(_) => return false,
-    };
-    let parsed = match raw.parse::<toml::Value>() {
-        Ok(parsed) => parsed,
-        Err(_) => return false,
-    };
-    for field in [
-        "model",
-        "model_reasoning_effort",
-        "model_reasoning_summary",
-        "openai_base_url",
-        "chatgpt_base_url",
-        "model_provider",
-    ] {
-        if parsed.get(field).is_some_and(|value| !value.is_str()) {
-            return false;
-        }
-    }
-    let provider_id = parsed
-        .get("model_provider")
-        .and_then(|value| value.as_str())
-        .unwrap_or("openai");
-    if provider_id == "openai" {
-        let valid_override = |field: &str| {
-            parsed
-                .get(field)
-                .and_then(|value| value.as_str())
-                .is_none_or(codex_base_url_is_valid)
-        };
-        return valid_override("openai_base_url")
-            && valid_override("chatgpt_base_url")
-            && auth_ready().is_some();
-    }
-    let Some(provider) = parsed
-        .get("model_providers")
-        .and_then(|value| value.get(provider_id))
-        .and_then(|value| value.as_table())
-    else {
-        return false;
-    };
-    if ["experimental_bearer_token", "aws", "auth"]
-        .iter()
-        .any(|field| provider.contains_key(*field))
-    {
-        return false;
-    }
-    if provider
-        .get("wire_api")
-        .is_some_and(|value| value.as_str() != Some("responses"))
-    {
-        return false;
-    }
-    let Some(base_url) = provider.get("base_url").and_then(|value| value.as_str()) else {
-        return false;
-    };
-    if !codex_base_url_is_valid(base_url)
-        || !codex_string_table_is_valid(provider.get("http_headers"))
-        || !codex_string_table_is_valid(provider.get("query_params"))
-        || !codex_env_header_table_is_ready(provider.get("env_http_headers"), &env)
-        || !codex_optional_retry_is_valid(provider.get("request_max_retries"))
-        || !codex_optional_retry_is_valid(provider.get("stream_max_retries"))
-        || !codex_optional_non_negative_integer_is_valid(provider.get("stream_idle_timeout_ms"))
-    {
-        return false;
-    }
-    let requires_openai_auth = match provider.get("requires_openai_auth") {
-        Some(value) => match value.as_bool() {
-            Some(value) => value,
-            None => return false,
-        },
-        None => false,
-    };
-    if let Some(env_key) = provider.get("env_key") {
-        let Some(env_key) = env_key.as_str() else {
-            return false;
-        };
-        return env(env_key).is_some_and(|value| !value.is_empty());
-    }
-    if requires_openai_auth {
-        return auth_ready().is_some();
-    }
-    true
-}
-
-fn codex_base_url_is_valid(value: &str) -> bool {
-    url::Url::parse(value)
-        .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
-}
-
-fn codex_string_table_is_valid(value: Option<&toml::Value>) -> bool {
-    value.is_none_or(|value| {
-        value
-            .as_table()
-            .is_some_and(|table| table.values().all(toml::Value::is_str))
-    })
-}
-
-fn codex_env_header_table_is_ready<F>(value: Option<&toml::Value>, env: &F) -> bool
-where
-    F: Fn(&str) -> Option<String>,
-{
-    value.is_none_or(|value| {
-        value.as_table().is_some_and(|table| {
-            table.values().all(|value| {
-                value
-                    .as_str()
-                    .and_then(env)
-                    .is_some_and(|value| !value.is_empty())
-            })
-        })
-    })
-}
-
-fn codex_optional_non_negative_integer_is_valid(value: Option<&toml::Value>) -> bool {
-    value.is_none_or(|value| value.as_integer().is_some_and(|value| value >= 0))
-}
-
-fn codex_optional_retry_is_valid(value: Option<&toml::Value>) -> bool {
-    value.is_none_or(|value| {
-        value
-            .as_integer()
-            .is_some_and(|value| (0..=10).contains(&value))
-    })
 }
 
 /// Get GitHub Copilot username from gh CLI
@@ -2240,74 +1423,6 @@ fn extract_claude_code_fields(val: &serde_json::Value) -> Vec<FieldEntry> {
     fields
 }
 
-fn extract_codex_fields(raw: &str) -> Vec<FieldEntry> {
-    let mut fields = Vec::new();
-    let mut has_model = false;
-
-    // Read available models from Codex model cache
-    let model_options = read_codex_model_options();
-
-    // Parse TOML manually for the fields we care about
-    for line in raw.lines() {
-        let line = line.trim();
-        if line.starts_with('[') || line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if let Some((key, val)) = line.split_once('=') {
-            let key = key.trim().trim_matches('"');
-            let val = val.trim().trim_matches('"');
-            match key {
-                "model" => {
-                    has_model = true;
-                    fields.push(FieldEntry {
-                        key: "Model".into(),
-                        value: val.to_string(),
-                        options: model_options.clone(),
-                        ..Default::default()
-                    });
-                }
-                _ => {}
-            }
-        }
-    }
-
-    if !has_model {
-        let default_model = model_options
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "default".into());
-        fields.insert(
-            0,
-            FieldEntry {
-                key: "Model".into(),
-                value: default_model,
-                options: model_options.clone(),
-                ..Default::default()
-            },
-        );
-    }
-
-    // Check auth status from auth.json
-    let auth_path = codex_home_dir().join("auth.json");
-    if let Some(auth) = read_json_file_with_debug(&auth_path, "codex auth status") {
-        let auth_mode = auth.get("auth_mode").and_then(|v| v.as_str()).unwrap_or("");
-        if !auth_mode.is_empty() {
-            let (account, plan) = match get_codex_account() {
-                Some((email, plan)) => (Some(email), plan),
-                None => (None, None),
-            };
-            fields.push(FieldEntry {
-                key: "Auth".into(),
-                value: format_auth_status(account, auth_mode, plan.as_deref()),
-                options: vec![],
-                editable: false,
-            });
-        }
-    }
-
-    fields
-}
-
 fn extract_kimi_fields(raw: &str) -> Vec<FieldEntry> {
     let parsed = raw.parse::<toml::Value>().ok();
     let model_options = parsed
@@ -2386,40 +1501,6 @@ fn extract_antigravity_fields(snapshot: Option<&AntigravityUsageSnapshot>) -> Ve
     }
 
     fields
-}
-
-/// Read model slugs from Codex's own cache. A custom provider's catalog must
-/// never be replaced with the generic OpenAI list from models.dev.
-fn read_codex_model_options() -> Vec<String> {
-    let cache_path = codex_home_dir().join("models_cache.json");
-    if let Some(parsed) = read_json_file_with_debug(&cache_path, "codex model cache") {
-        let mut models: Vec<(String, usize)> = parsed
-            .get("models")
-            .and_then(|m| m.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter(|m| {
-                        m.get("visibility")
-                            .and_then(|v| v.as_str())
-                            .map(|v| v == "list")
-                            .unwrap_or(false)
-                    })
-                    .filter_map(|m| {
-                        let slug = m.get("slug").and_then(|v| v.as_str())?;
-                        let priority =
-                            m.get("priority").and_then(|v| v.as_u64()).unwrap_or(999) as usize;
-                        Some((slug.to_string(), priority))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        if !models.is_empty() {
-            models.sort_by_key(|(_, p)| *p);
-            return models.into_iter().map(|(s, _)| s).collect();
-        }
-    }
-
-    Vec::new()
 }
 
 fn extract_gemini_fields(val: &serde_json::Value) -> Vec<FieldEntry> {
@@ -2638,6 +1719,39 @@ fn save_factory_droid_field(
     }
 
     Ok(())
+}
+
+fn save_gemini_model(obj: &mut serde_json::Map<String, serde_json::Value>, new_val: &str) {
+    let clear = new_val == "-" || new_val.is_empty();
+    if let Some(model) = obj.get_mut("model").and_then(|m| m.as_object_mut()) {
+        // Only touch `name` so other model settings (e.g. maxSessionTurns) survive.
+        if clear {
+            model.remove("name");
+            if model.is_empty() {
+                obj.remove("model");
+            }
+        } else {
+            model.insert(
+                "name".to_string(),
+                serde_json::Value::String(new_val.to_string()),
+            );
+        }
+        return;
+    }
+
+    if clear {
+        obj.remove("model");
+    } else {
+        let keep_string_shape = obj.get("model").is_some_and(|m| m.is_string());
+        if keep_string_shape {
+            obj.insert(
+                "model".to_string(),
+                serde_json::Value::String(new_val.to_string()),
+            );
+        } else {
+            obj.insert("model".to_string(), serde_json::json!({"name": new_val}));
+        }
+    }
 }
 
 fn extract_openclaw_fields(val: &serde_json::Value) -> Vec<FieldEntry> {
@@ -3344,19 +2458,7 @@ impl App {
         if !field.editable {
             if field.key == "Auth" || (field.value.starts_with('✓') && !field.key.contains(" ▸ "))
             {
-                let cmd = match tool.tool {
-                    Tool::KakuAssistant => None,
-                    Tool::Gemini => Some("gemini auth login"),
-                    Tool::Codex => Some("codex auth login"),
-                    Tool::Kimi => Some("kimi login"),
-                    Tool::Antigravity => Some("open -a Antigravity"),
-                    Tool::Copilot => Some("gh auth login"),
-                    Tool::FactoryDroid => Some("droid"),
-                    Tool::ClaudeCode => Some("claude auth login"),
-                    Tool::OpenClaw => None,
-                };
-
-                if let Some(auth_cmd) = cmd {
+                if let Some(auth_cmd) = reauth_command(tool.tool) {
                     self.open_in_terminal(auth_cmd);
                 } else if tool.tool == Tool::OpenClaw {
                     self.set_status("OpenClaw uses API keys, check config file");
@@ -3440,7 +2542,7 @@ impl App {
         }
         let status_val = status_value_for_display(&field_key, &new_val);
         match save_field(tool_kind, &field_key, &new_val) {
-            Ok(()) => self.set_status(format!("Saved {} → {}", field_key, status_val)),
+            Ok(()) => self.set_status(format!("Saved {} as {}", field_key, status_val)),
             Err(e) => {
                 self.set_status(format!("Save failed: {}", e));
                 self.set_error(format!("Save failed: {}", e));
@@ -3502,7 +2604,7 @@ impl App {
 
         let status_val = status_value_for_display(&field_key, &new_val);
         match save_field(tool_kind, &field_key, &new_val) {
-            Ok(()) => self.set_status(format!("Saved {} → {}", field_key, status_val)),
+            Ok(()) => self.set_status(format!("Saved {} as {}", field_key, status_val)),
             Err(e) => {
                 self.set_status(format!("Save failed: {}", e));
                 self.set_error(format!("Save failed: {}", e));
@@ -3635,6 +2737,23 @@ impl App {
     }
 }
 
+/// The command opened in a terminal to sign in again from an auth field. Each
+/// must be a real subcommand: an unknown word such as `codex auth` is taken as
+/// a prompt and starts a session instead of a login.
+fn reauth_command(tool: Tool) -> Option<&'static str> {
+    match tool {
+        Tool::KakuAssistant | Tool::OpenClaw => None,
+        // Gemini CLI has no auth subcommand; it signs in when launched.
+        Tool::Gemini => Some("gemini"),
+        Tool::Codex => Some("codex login"),
+        Tool::Kimi => Some("kimi login"),
+        Tool::Antigravity => Some("open -a Antigravity"),
+        Tool::Copilot => Some("gh auth login"),
+        Tool::FactoryDroid => Some("droid"),
+        Tool::ClaudeCode => Some("claude auth login"),
+    }
+}
+
 fn save_field(tool: Tool, field_key: &str, new_val: &str) -> anyhow::Result<()> {
     if tool == Tool::KakuAssistant {
         return save_kaku_assistant_field(field_key, new_val);
@@ -3663,19 +2782,7 @@ fn save_field(tool: Tool, field_key: &str, new_val: &str) -> anyhow::Result<()> 
         Tool::Gemini => {
             if field_key == "Model" {
                 if let Some(obj) = parsed.as_object_mut() {
-                    if new_val == "-" || new_val.is_empty() {
-                        obj.remove("model");
-                    } else {
-                        let keep_string_shape = obj.get("model").is_some_and(|m| m.is_string());
-                        if keep_string_shape {
-                            obj.insert(
-                                "model".to_string(),
-                                serde_json::Value::String(new_val.to_string()),
-                            );
-                        } else {
-                            obj.insert("model".to_string(), serde_json::json!({"name": new_val}));
-                        }
-                    }
+                    save_gemini_model(obj, new_val);
                 }
             } else {
                 return Ok(());
@@ -3876,67 +2983,9 @@ fn save_field(tool: Tool, field_key: &str, new_val: &str) -> anyhow::Result<()> 
     Ok(())
 }
 
-/// Save a field to Codex TOML config (~/.codex/config.toml)
-fn save_codex_field(field_key: &str, new_val: &str) -> anyhow::Result<()> {
-    let path = Tool::Codex.config_path();
-    save_codex_field_at(&path, field_key, new_val)
-}
-
 fn save_kimi_field(field_key: &str, new_val: &str) -> anyhow::Result<()> {
     let path = Tool::Kimi.config_path();
     save_kimi_field_at(&path, field_key, new_val)
-}
-
-fn save_codex_field_at(path: &Path, field_key: &str, new_val: &str) -> anyhow::Result<()> {
-    let toml_key = match field_key {
-        "Model" => "model",
-        "Reasoning Effort" => "model_reasoning_effort",
-        _ => return Ok(()),
-    };
-
-    let raw = if path.exists() {
-        std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?
-    } else {
-        String::new()
-    };
-
-    let mut lines: Vec<String> = raw.lines().map(|l| l.to_string()).collect();
-    let target = format!("{} = ", toml_key);
-    let new_line = format!("{} = \"{}\"", toml_key, new_val);
-
-    let mut found = false;
-    let mut in_top_level = true;
-    for line in &mut lines {
-        let trimmed = line.trim_start();
-        // Entering a table section: [section] or [[array-of-tables]]
-        if trimmed.starts_with('[') {
-            in_top_level = false;
-        }
-        if in_top_level && trimmed.starts_with(&target) {
-            if new_val == "-" || new_val.is_empty() {
-                *line = String::new();
-            } else {
-                *line = new_line.clone();
-            }
-            found = true;
-            break;
-        }
-    }
-
-    if !found && !new_val.is_empty() && new_val != "-" {
-        // Insert before the first [section] or at the end
-        let insert_pos = lines
-            .iter()
-            .position(|l| l.trim_start().starts_with('['))
-            .unwrap_or(lines.len());
-        lines.insert(insert_pos, new_line);
-    }
-
-    // Remove empty lines that resulted from deletion
-    let output: Vec<&str> = lines.iter().map(|l| l.as_str()).collect();
-    let result = output.join("\n");
-    write_atomic(path, result.as_bytes()).with_context(|| format!("write {}", path.display()))?;
-    Ok(())
 }
 
 fn save_kimi_field_at(path: &Path, field_key: &str, new_val: &str) -> anyhow::Result<()> {
@@ -4330,6 +3379,16 @@ mod tests {
     use base64::Engine;
     use tempfile::tempdir;
 
+    #[test]
+    fn reauth_commands_use_real_login_subcommands() {
+        // `codex auth login` and `gemini auth login` are not subcommands; both
+        // CLIs read the words as a prompt and start a session instead.
+        assert_eq!(reauth_command(Tool::Codex), Some("codex login"));
+        assert_eq!(reauth_command(Tool::Gemini), Some("gemini"));
+        assert_eq!(reauth_command(Tool::ClaudeCode), Some("claude auth login"));
+        assert_eq!(reauth_command(Tool::KakuAssistant), None);
+    }
+
     fn encode_varint(mut value: u64) -> Vec<u8> {
         let mut out = Vec::new();
         loop {
@@ -4388,44 +3447,6 @@ mod tests {
         let curl_config = curl_config_header("x-codeium-csrf-token", token);
         assert!(curl_config.contains(token));
         assert!(curl_config.contains("x-codeium-csrf-token"));
-    }
-
-    #[test]
-    fn codex_save_round_trip_for_model_and_reasoning_effort() {
-        let dir = tempdir().expect("tempdir");
-        let path = dir.path().join("config.toml");
-
-        std::fs::write(
-            &path,
-            "model = \"old\"\nmodel_reasoning_effort = \"low\"\n\n[projects.\"/tmp\"]\ntrust_level = \"trusted\"\n",
-        )
-        .expect("seed config");
-
-        save_codex_field_at(&path, "Model", "gpt-5").expect("update model");
-        save_codex_field_at(&path, "Reasoning Effort", "high").expect("update effort");
-        let saved = std::fs::read_to_string(&path).expect("read config");
-        assert!(saved.contains("model = \"gpt-5\""));
-        assert!(saved.contains("model_reasoning_effort = \"high\""));
-        assert!(saved.contains("[projects.\"/tmp\"]"));
-
-        save_codex_field_at(&path, "Model", "").expect("remove model");
-        let saved = std::fs::read_to_string(&path).expect("read config");
-        assert!(!saved.contains("model = \"gpt-5\""));
-        assert!(saved.contains("model_reasoning_effort = \"high\""));
-        assert!(saved.contains("[projects.\"/tmp\"]"));
-    }
-
-    #[test]
-    fn codex_save_creates_new_top_level_entry_before_sections() {
-        let dir = tempdir().expect("tempdir");
-        let path = dir.path().join("config.toml");
-        std::fs::write(&path, "[profiles.default]\nfoo = \"bar\"\n").expect("seed config");
-
-        save_codex_field_at(&path, "Model", "gpt-5").expect("insert model");
-        let saved = std::fs::read_to_string(&path).expect("read config");
-        let model_pos = saved.find("model = \"gpt-5\"").expect("model line");
-        let section_pos = saved.find("[profiles.default]").expect("section");
-        assert!(model_pos < section_pos);
     }
 
     #[test]
@@ -4671,7 +3692,7 @@ mod tests {
             },
             FieldEntry {
                 key: "Auth".into(),
-                value: "✓ hitw93@gmail.com".into(),
+                value: "✓ user@example.com".into(),
                 options: vec![],
                 editable: false,
             },
@@ -5197,15 +4218,15 @@ mod tests {
     #[test]
     fn parse_claude_keychain_account_extracts_account_name() {
         let raw = r#"
-keychain: "/Users/tw93/Library/Keychains/login.keychain-db"
+keychain: "/Users/alice/Library/Keychains/login.keychain-db"
 version: 512
 class: "genp"
 attributes:
-    "acct"<blob>="tw93"
+    "acct"<blob>="alice"
     "svce"<blob>="Claude Code-credentials"
 "#;
 
-        assert_eq!(parse_claude_keychain_account(raw), Some("tw93".into()));
+        assert_eq!(parse_claude_keychain_account(raw), Some("alice".into()));
     }
 
     #[test]
@@ -5237,17 +4258,6 @@ attributes:
         let snapshot = parse_copilot_usage_snapshot(&parsed).expect("snapshot");
         let summary = snapshot.summary.expect("summary");
         assert!(summary.starts_with("298 left this month · reset "));
-    }
-
-    #[test]
-    fn codex_extract_adds_default_model_when_missing() {
-        let fields = extract_codex_fields("");
-        let model = fields
-            .iter()
-            .find(|field| field.key == "Model")
-            .expect("model field");
-        assert!(!model.value.is_empty());
-        assert!(!model.value.ends_with(" (default)"));
     }
 
     #[test]
@@ -5559,6 +4569,63 @@ provider = "managed:kimi-code"
         assert!(saved.contains("base_url = \"https://my-proxy.example.com/v1\""));
     }
 
+    /// The GUI reads what `kaku ai` writes; both sides assert this fixture.
+    /// The CLI half also re-reads its own rendered file, so a rewrite through
+    /// the TUI must not drop anything the GUI depends on.
+    #[test]
+    fn kaku_assistant_config_matches_shared_gui_contract() {
+        let cases: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../tests/fixtures/assistant-config.json"
+        )))
+        .expect("shared assistant config fixtures");
+        for case in cases.as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let parsed = parse_kaku_assistant_config(case["toml"].as_str().unwrap());
+            let rewritten = parse_kaku_assistant_config(&render_kaku_assistant_config(&parsed));
+            for (stage, cfg) in [("parse", &parsed), ("rewrite", &rewritten)] {
+                let ctx = format!("{} ({})", name, stage);
+                assert_eq!(
+                    cfg.model(),
+                    case["simple_model"].as_str().unwrap(),
+                    "{}",
+                    ctx
+                );
+                assert_eq!(
+                    cfg.deep_model(),
+                    case["deep_model"].as_str().unwrap(),
+                    "{}",
+                    ctx
+                );
+                assert_eq!(
+                    cfg.base_url().trim_end_matches('/'),
+                    case["base_url"].as_str().unwrap(),
+                    "{}",
+                    ctx
+                );
+                assert_eq!(
+                    cfg.api_mode(),
+                    case["api_mode"].as_str().unwrap(),
+                    "{}",
+                    ctx
+                );
+                assert_eq!(
+                    cfg.auth_type(),
+                    case["auth_type"].as_str().unwrap(),
+                    "{}",
+                    ctx
+                );
+                let choices: Vec<&str> = case["chat_model_choices"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_str().unwrap())
+                    .collect();
+                assert_eq!(cfg.chat_model_choices(), choices.as_slice(), "{}", ctx);
+            }
+        }
+    }
+
     #[test]
     fn kaku_assistant_save_auth_type_codex_round_trip() {
         let dir = tempdir().expect("tempdir");
@@ -5632,52 +4699,6 @@ provider = "managed:kimi-code"
         assert!(saved.contains("auth_type = \"codex\""));
         assert!(saved.contains("model = \"provider-fast\""));
         assert!(saved.contains("chat_model = \"provider-deep\""));
-    }
-
-    #[test]
-    fn codex_readiness_matches_runtime_provider_validation() {
-        let dir = tempdir().expect("tempdir");
-        let config_path = dir.path().join("config.toml");
-        std::fs::write(
-            &config_path,
-            r#"
-model = "custom-chat"
-model_provider = "custom"
-
-[model_providers.custom]
-base_url = "http://127.0.0.1:58424/v1"
-wire_api = "responses"
-env_key = "CUSTOM_TOKEN"
-request_max_retries = 2
-
-[model_providers.custom.env_http_headers]
-x-tenant = "CUSTOM_TENANT"
-"#,
-        )
-        .expect("write Codex config");
-
-        let env = |name: &str| match name {
-            "CUSTOM_TOKEN" => Some("token".to_string()),
-            "CUSTOM_TENANT" => Some("tenant".to_string()),
-            _ => None,
-        };
-        assert!(codex_connection_is_configured_at(dir.path(), env));
-
-        assert!(!codex_connection_is_configured_at(dir.path(), |name| {
-            (name == "CUSTOM_TOKEN").then(|| "token".to_string())
-        }));
-
-        std::fs::write(
-            &config_path,
-            r#"
-model_provider = "custom"
-[model_providers.custom]
-base_url = "not-a-url"
-experimental_bearer_token = "unsafe"
-"#,
-        )
-        .expect("write invalid Codex config");
-        assert!(!codex_connection_is_configured_at(dir.path(), |_| None));
     }
 
     #[test]
@@ -5896,6 +4917,51 @@ experimental_bearer_token = "unsafe"
         );
     }
 
+    const MALFORMED_ASSISTANT_TOML: &str =
+        "model = \"a\"\nmodel = \"b\"\napi_key = \"sk-x\"\nchat_tools_enabled = false\n";
+
+    const MALFORMED_ASSISTANT_TOML_SAVES: &[(&str, &str)] = &[
+        ("Enabled", "Off"),
+        ("Simple Model", "gpt-5.4"),
+        ("Deep Model", "gpt-5.5"),
+        ("Base URL", "https://proxy.example.com/v1"),
+        ("API Key", "sk-new"),
+    ];
+
+    #[test]
+    fn kaku_assistant_save_errors_on_malformed_toml() {
+        for (field, value) in MALFORMED_ASSISTANT_TOML_SAVES {
+            let dir = tempdir().expect("tempdir");
+            let path = dir.path().join("assistant.toml");
+            std::fs::write(&path, MALFORMED_ASSISTANT_TOML).expect("write temp config");
+
+            let result = save_kaku_assistant_field_to_path(&path, field, value);
+            assert!(
+                result.is_err(),
+                "saving {} over malformed assistant.toml must fail",
+                field
+            );
+        }
+    }
+
+    #[test]
+    fn kaku_assistant_save_leaves_malformed_toml_bytes_unchanged() {
+        for (field, value) in MALFORMED_ASSISTANT_TOML_SAVES {
+            let dir = tempdir().expect("tempdir");
+            let path = dir.path().join("assistant.toml");
+            std::fs::write(&path, MALFORMED_ASSISTANT_TOML).expect("write temp config");
+
+            let _ = save_kaku_assistant_field_to_path(&path, field, value);
+            let after = std::fs::read(&path).expect("read after save");
+            assert_eq!(
+                String::from_utf8_lossy(&after),
+                MALFORMED_ASSISTANT_TOML,
+                "saving {} must not rewrite malformed assistant.toml",
+                field
+            );
+        }
+    }
+
     #[test]
     fn kaku_assistant_save_omits_chat_model_when_unset() {
         // When the user has no chat_model, neither key should appear in the
@@ -5962,5 +5028,40 @@ experimental_bearer_token = "unsafe"
         let summary = snapshot.summary.expect("summary");
         assert!(summary.starts_with("5h remain 37.3% · reset "));
         assert!(summary.contains("  |  7d remain 82% · reset "));
+    }
+
+    #[test]
+    fn gemini_save_model_updates_name_and_keeps_other_model_settings() {
+        let mut parsed = serde_json::json!({"model": {"name": "a", "maxSessionTurns": 5}});
+        let obj = parsed.as_object_mut().expect("settings object");
+
+        save_gemini_model(obj, "b");
+
+        assert_eq!(
+            parsed.pointer("/model/name").and_then(|v| v.as_str()),
+            Some("b")
+        );
+        assert_eq!(
+            parsed
+                .pointer("/model/maxSessionTurns")
+                .and_then(|v| v.as_i64()),
+            Some(5)
+        );
+    }
+
+    #[test]
+    fn gemini_clear_model_removes_name_and_keeps_other_model_settings() {
+        let mut parsed = serde_json::json!({"model": {"name": "a", "maxSessionTurns": 5}});
+        let obj = parsed.as_object_mut().expect("settings object");
+
+        save_gemini_model(obj, "-");
+
+        assert_eq!(parsed.pointer("/model/name"), None);
+        assert_eq!(
+            parsed
+                .pointer("/model/maxSessionTurns")
+                .and_then(|v| v.as_i64()),
+            Some(5)
+        );
     }
 }

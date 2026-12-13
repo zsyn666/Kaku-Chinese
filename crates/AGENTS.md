@@ -14,15 +14,16 @@ Key groups:
 | Platform and process | `pty`, `filedescriptor`, `procinfo`, `env-bootstrap`, `umask`, `async_ossl` |
 | Lua and config support | `luahelper`, `wezterm-dynamic` |
 | Shared utilities | `promise`, `base91`, `bidi`, `bintree`, `frecency`, `lfucache`, `rangeset`, `ratelim`, `tabout`, `wezterm-blob-leases`, `wezterm-char-props`, `wezterm-version` |
-| Kaku-specific utilities | `kaku-ai-utils` |
+| Kaku-specific utilities | `kaku-ai-utils`, `kaku-unicode-names` (Unicode name table for the character selector, a zstd-compressed `src/names.tsv.zst` decoded on first use; regenerate with `regenerate.sh`, do not hand-edit) |
 
 ## Practical Rules
 
-- Prefer reusing existing workspace crates before adding new ones.
-- Preserve public API stability for cross-crate consumers.
 - For macOS notification actions that launch Kaku commands, prefer resolving bundled executables relative to the running `kaku-gui` binary.
 - Keep `kaku-ai-utils` provider-agnostic; provider policy belongs in GUI/CLI call sites and config, not in low-level helpers.
 - When shared cache helpers affect startup, verify the GUI consumer and avoid invalidating hot-path caches unnecessarily.
+- `wezterm-escape-parser` ProgramStatus accepts whitespace around key/value pairs and skips lexically malformed optional pairs without losing valid state. Preserve decoded-text control-character and size checks; permissive pair parsing must not weaken those boundaries. Regressions live in `src/osc.rs` (`program_status_trims_pair_whitespace`, `program_status_skips_malformed_optional_pairs`, and `program_status`).
+
+The web terminal and relay are in `.claude/rules/remote.md` at the repository root, loaded on reading those crates.
 
 ## Cross-References
 

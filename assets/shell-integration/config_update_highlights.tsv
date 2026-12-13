@@ -78,11 +78,53 @@
 32	命令面板或 Window 菜单可以把当前标签页连同分屏整个移到新窗口
 32	Dragging a window between displays no longer leaves its title bar stuck behind the menu bar
 32	跨显示器拖动窗口时，标题栏不会再卡在菜单栏后面
-33	Security Audit maintenance: update h2 to 0.4.16 for RUSTSEC-2026-0258 and trust Homebrew tap
-33	安全审计维护：更新 h2 至 0.4.16 修复 RUSTSEC-2026-0258 并信任 Homebrew tap
 33	Selected rows stay visibly blue in the light theme instead of washing out to near-white
 33	浅色主题下选中行保持明显的蓝色，不再淡到几乎看不见
 33	lazygit opens from the shell that actually receives the input, so it works inside nested shells
 33	lazygit 会从真正接收输入的 shell 打开，嵌套 shell 里也能正常用
-34	Security Audit maintenance: update h2 to 0.4.16 and preserve cross-architecture release support
-34	安全审计维护：更新 h2 至 0.4.16 并保持双架构发布支持
+34	Returning to the prompt restores normal mouse input after a TUI or SSH session exits unexpectedly
+34	TUI 或 SSH 会话异常退出后，回到提示符时恢复正常鼠标输入
+34	Kaku prompt and Smart Tab remain available inside tmux, and fish grep completion expands correctly
+34	tmux 中保留 Kaku 提示符和智能补全，fish 的 grep 补全正常展开
+35	Sessions are saved while Kaku runs, so a crash or force quit still restores your windows
+35	Kaku 运行时会定期保存会话，崩溃或强制退出后也能恢复窗口
+36	Tabs show a + button, and right-clicking a tab offers New Tab and Close Tab
+36	标签栏默认显示 + 按钮，右键标签可以新建或关闭标签
+36	Kaku no longer prints before the first prompt, so Powerlevel10k instant prompt stays quiet
+36	Kaku 不再在第一个提示符前输出内容，Powerlevel10k 的 instant prompt 不再报警告
+37	The global hotkey opens a drawer from the top of the screen, and long-pressing opens the right-click menu
+37	全局快捷键会从屏幕顶部拉出终端，长按可以打开右键菜单
+37	Starship branch and git status icons are back for installs that kept the blank ones
+37	之前留下空白图标的安装也会恢复 Starship 的分支和 git 状态图标
+38	The cursor comes back at the prompt after a program hides it and exits
+38	程序隐藏光标后退出，回到提示符时光标会自动恢复
+38	Dotfiles kept as symlinks stay linked when Kaku updates them
+38	用符号链接管理的配置文件在 Kaku 更新时保持链接不变
+39	Run kaku remote to use this Mac's terminals from a desktop browser on another computer
+39	运行 kaku remote，可以在另一台电脑的浏览器里使用这台 Mac 的终端
+40	While Claude Code, Codex or Kimi works, its mark and topic show at the top right of the window
+40	Claude Code、Codex 或 Kimi 工作时，窗口右上角会显示它的标志和当前话题
+40	Shells start faster by loading completions from cache
+40	补全改从缓存加载，shell 启动更快
+41	The remote page draws with your Mac's fonts and shows the agent title
+41	远程网页使用 Mac 上的字体，并显示 Agent 标题
+41	The emoji and Nerd Font picker is back in the command palette
+41	emoji 和 Nerd Font 选择器回到命令面板
+42	Restart to Update installs the new version instead of reopening the old one
+42	重启以更新会装好新版本，不再回到旧版本
+43	Paths and URLs a TUI wraps across two lines open in full
+43	TUI 折成两行的路径和网址可以完整打开
+44	Settings applies your own color schemes from ~/.config/kaku/colors
+44	Settings 可以直接应用 ~/.config/kaku/colors 里自己的配色方案
+45	Kaku no longer crashes again and again after restoring a long session
+45	恢复很长的会话后，Kaku 不会再反复崩溃
+46	Cmd+J jumps to the next tab that needs you
+46	按 Cmd+J 跳到下一个需要你处理的标签
+47	Backspace removes a whole Chinese character or emoji in line input
+47	按行输入时 Backspace 会删掉整个中文字符或表情
+48	Cmd+V pastes a screenshot into an ssh session
+48	在 ssh 会话里按 Cmd+V 可以直接粘贴截图
+49	Pick Pure Black in kaku config, and see running apps before closing or quitting
+49	在 kaku config 中可选 Pure Black 纯黑主题，关闭或退出前会列出正在运行的程序
+50	Typing git commands in zsh no longer lags, and agents can read a command's exit code
+50	在 zsh 里输入 git 命令不再卡顿，编码助手可以读到命令的退出码

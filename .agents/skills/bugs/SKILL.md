@@ -37,7 +37,7 @@ gh issue list --repo tw93/Kaku --state closed --label bug --limit 40
 
 Bugs recur by shape within a module. Two signals worth acting on:
 
-- A fix chain of two or more commits each "completing" the previous one means a sibling path is probably still open. Real chain here: toast confirm → menu confirm → brew confirm on the same update flow.
+- A fix chain of two or more commits each "completing" the previous one means a sibling path is probably still open. Real chain here: toast confirm, then menu confirm, then brew confirm on the same update flow.
 - A commit body that says only one surface was fixed (toast / CLI / overlay / brew) means grep every other surface for the same action.
 
 ## 3. Sweep the boundaries, in this order
@@ -46,14 +46,14 @@ Highest historical yield first. Subsystem guides live in crate `AGENTS.md` files
 
 | Boundary | What to ask | Where it usually lives |
 |---|---|---|
-| Multi-entry destructive actions | Menu, toast, CLI, shell, key binding: do they all confirm the same way before quit/replace/kill? | `kaku-gui/src/frontend.rs`, `update.rs`, `overlay/confirm.rs`, `overlay/confirm_close_pane.rs`, `kaku/src/update.rs` |
+| Multi-entry destructive actions | Menu, toast, CLI, shell, key binding: do they all confirm the same way before quit/replace/kill? | `kaku-gui/src/frontend.rs`, `update.rs`, `overlay/confirm.rs`, `overlay/confirm_close_pane.rs`, `kaku/src/update.rs`; update matrix in `kaku-gui/AGENTS.md` |
 | macOS window geometry | Traffic lights vs tab bar, DPI scale, external display drag, sleep/wake, lock screen, fullscreen first frame | `window/src/os/macos/`, `kaku-gui/src/termwindow/resize.rs`, titlebar paint |
 | Tab chrome | Overflow hit targets, rename modal selection, multi-pane title width, top vs bottom bar | `kaku-gui/src/tabbar.rs`, `termwindow/tab_rename.rs` |
 | Selection / mouse state | Survives Ctrl+L, modal cancel, mouse-reporting panes, successful terminal input? | `kaku-gui/src/termwindow/selection.rs`, mouseevent |
 | Shell integration generation | `local` only inside functions; backticks in bash-heredoc that emit zsh; Starship/PATH scoped to Kaku | `assets/shell-integration/`, `kaku/src/init.rs`, `setup_zsh.sh` |
 | Session restore | Split + scrollback both sides, crash backup, stale snapshot resurrecting closed tabs | `kaku-gui/src/session_restore.rs`, paint/quad buffers |
 | AI dual surfaces | Cmd+L vs `#` vs `k` vs chat: same auth, theme, proxy, remote-cwd tool policy? | `kaku-gui/src/ai_*`, `inline_ai.rs`, `cli_chat/`, overlay |
-| Proxy / network | External API uses system proxy; loopback/private/LAN/`.local`/NO_PROXY go direct | `config/src/proxy.rs`, AI transport |
+| Proxy / network | External API uses system proxy; loopback/private/LAN/`.local`/NO_PROXY go direct | `config/src/proxy.rs`, AI transport; contract in `kaku-gui/AGENTS.md` |
 | AppKit menu intercept | `Ctrl+letter` only `key_is_down: false` in logs? Menu `keyEquivalent` ate it | `window/src/os/macos/menu.rs`, debug_key_events |
 | Render buffer growth | Over-capacity draw after retry budget; sleep invalidates drawable | `renderstate.rs`, paint/draw paths |
 
@@ -134,13 +134,3 @@ Sibling sweep: [pattern signature] -> [N checked, M defective, K n/a]
 ```
 
 Say whether anything was fixed or whether this was scan-only.
-
-## Relation to other skills
-
-| Skill | When |
-|---|---|
-| `bugs` (this) | No symptom yet; proactive sweep or post-fix sibling hunt |
-| hunt / debug | User already has a broken behavior |
-| check / review | Diff or PR quality |
-| maintainer-sweep | Live GitHub issues/PRs, public replies, close after CI |
-| release | Pre-tag smoke; runtime checklist that CI cannot see |

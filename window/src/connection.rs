@@ -68,6 +68,9 @@ pub enum ApplicationEvent {
     ActivatePaneById(usize),
     /// The system requests focusing a tab by tab id.
     ActivateTabById(usize),
+    /// Create the dedicated terminal used by the macOS global hotkey.
+    #[cfg(target_os = "macos")]
+    SpawnHotkeyWindow,
     PerformKeyAssignment(KeyAssignment),
 }
 
@@ -157,6 +160,10 @@ pub trait ConnectionOps {
     /// Set the Dock badge label (macOS only).
     /// Pass None to clear the badge.
     fn set_dock_badge(&self, _label: Option<&str>) {}
+
+    /// Ask the OS for the user's attention (macOS: bounce the Dock icon).
+    /// `until_focused` keeps it going until the app is activated.
+    fn request_attention(&self, _until_focused: bool) {}
 
     /// Returns information about the screens
     fn screens(&self) -> anyhow::Result<Screens> {

@@ -1,5 +1,5 @@
 use crate::background::{BackgroundLayer, Gradient};
-use crate::bell::{AudibleBell, EasingFunction, VisualBell};
+use crate::bell::{AudibleBell, DockBounce, EasingFunction, VisualBell};
 use crate::color::{
     ColorSchemeFile, HsbTransform, Palette, SrgbaTuple, TabBarStyle, WindowFrameConfig,
 };
@@ -20,13 +20,11 @@ use crate::ssh::{SshBackend, SshDomain};
 use crate::tls::{TlsDomainClient, TlsDomainServer};
 use crate::units::Dimension;
 use crate::unix::UnixDomain;
-use crate::wsl::WslDomain;
 use crate::{
     default_config_with_overrides_applied, default_one_point_oh, default_one_point_oh_f64,
-    default_true, default_win32_acrylic_accent_color, CellWidth, GpuInfo,
-    IntegratedTitleButtonColor, KeyMapPreference, LoadedConfig, MouseEventTriggerMods, RgbaColor,
-    SerialDomain, SystemBackdrop, WebGpuPowerPreference, CONFIG_DIRS, CONFIG_FILE_OVERRIDE,
-    CONFIG_OVERRIDES, CONFIG_SKIP,
+    default_true, CellWidth, GpuInfo, IntegratedTitleButtonColor, KeyMapPreference, LoadedConfig,
+    MouseEventTriggerMods, RgbaColor, SerialDomain, WebGpuPowerPreference, CONFIG_DIRS,
+    CONFIG_FILE_OVERRIDE, CONFIG_OVERRIDES, CONFIG_SKIP,
 };
 use anyhow::Context;
 use luahelper::impl_lua_conversion_dynamic;
@@ -254,7 +252,9 @@ pub struct Config {
     #[dynamic(default = "default_clean_exits")]
     pub clean_exit_codes: Vec<u32>,
 
-    #[dynamic(default = "default_true")]
+    /// Draws a lock as the cursor while a program reads a password. Off by
+    /// default: the prompt already says so and the glyph looked out of place.
+    #[dynamic(default)]
     pub detect_password_input: bool,
 
     /// Specifies a map of environment variables that should be set
@@ -379,8 +379,11 @@ pub struct Config {
     #[dynamic(default)]
     pub webgpu_preferred_adapter: Option<GpuInfo>,
 
-    #[dynamic(default)]
-    pub wsl_domains: Option<Vec<WslDomain>>,
+    /// Deprecated and ignored: WSL domains only exist on Windows. Kept so a
+    /// `kaku.lua` shared with a Windows WezTerm setup still loads, with a
+    /// warning instead of a hard error.
+    #[dynamic(default, deprecated = "WSL domains only exist on Windows")]
+    pub wsl_domains: Option<wezterm_dynamic::Value>,
 
     #[dynamic(default)]
     pub exec_domains: Vec<ExecDomain>,
@@ -502,6 +505,40 @@ pub struct Config {
     #[dynamic(default = "default_macos_global_hotkey")]
     pub macos_global_hotkey: Option<KeyNoAction>,
 
+    /// Reveal the global hotkey window on the display containing the mouse.
+    /// When false, keep using AppKit's main display.
+    #[dynamic(default)]
+    pub macos_global_hotkey_follow_mouse: bool,
+
+    /// Omitted sides inherit window_padding; the display safe area is added separately.
+    #[dynamic(default)]
+    pub macos_global_hotkey_padding: Option<HotkeyWindowPadding>,
+
+    #[dynamic(try_from = "Option<MacosGlobalHotkeyAppearance>", default)]
+    pub macos_global_hotkey_appearance: MacosGlobalHotkeyAppearance,
+
+    #[dynamic(default)]
+    pub macos_global_hotkey_mode: MacosGlobalHotkeyMode,
+
+    #[dynamic(
+        default = "default_hotkey_height_percent",
+        validate = "validate_hotkey_height_percent"
+    )]
+    pub macos_global_hotkey_height_percent: f64,
+
+    #[dynamic(
+        default = "default_hotkey_animation_duration_ms",
+        validate = "validate_hotkey_animation_duration_ms"
+    )]
+    pub macos_global_hotkey_animation_duration_ms: u64,
+
+    #[dynamic(default = "default_true")]
+    pub macos_global_hotkey_hide_on_focus_loss: bool,
+
+    /// None inherits macos_fullscreen_extend_behind_notch.
+    #[dynamic(default)]
+    pub macos_global_hotkey_extend_behind_notch: Option<bool>,
+
     #[dynamic(default)]
     pub treat_left_ctrlalt_as_altgr: bool,
 
@@ -533,6 +570,11 @@ pub struct Config {
     #[dynamic(default)]
     pub tab_title_show_foreground_process: bool,
 
+    /// Prefer the active pane's OSC 0/2 title over auto-generated directory titles.
+    /// Explicitly renamed tabs still take precedence.
+    #[dynamic(default)]
+    pub tab_title_use_pane_title: bool,
+
     #[dynamic(default = "default_true")]
     pub mouse_wheel_scrolls_tabs: bool,
 
@@ -545,6 +587,11 @@ pub struct Config {
 
     #[dynamic(default = "default_true")]
     pub show_new_tab_button_in_tab_bar: bool,
+
+    /// If true, the agent running in the active pane (Claude Code, Codex,
+    /// Kimi) shows its mark and current topic at the top right.
+    #[dynamic(default = "default_true")]
+    pub show_agent_title: bool,
 
     #[dynamic(default = "default_true")]
     pub show_close_tab_button_in_tabs: bool,
@@ -671,12 +718,12 @@ pub struct Config {
     #[dynamic(default)]
     pub kde_window_background_blur: bool,
 
-    /// Only works on Windows
-    #[dynamic(default)]
-    pub win32_system_backdrop: SystemBackdrop,
+    /// Deprecated and ignored, like `wsl_domains`: Windows window effects.
+    #[dynamic(default, deprecated = "Windows window backdrops do not apply on macOS")]
+    pub win32_system_backdrop: Option<wezterm_dynamic::Value>,
 
-    #[dynamic(default = "default_win32_acrylic_accent_color")]
-    pub win32_acrylic_accent_color: RgbaColor,
+    #[dynamic(default, deprecated = "Windows window backdrops do not apply on macOS")]
+    pub win32_acrylic_accent_color: Option<wezterm_dynamic::Value>,
 
     /// Specifies the alpha value to use when rendering the background
     /// of the window.  The background is taken either from the
@@ -967,6 +1014,10 @@ pub struct Config {
     #[dynamic(default)]
     pub bell_dock_badge: bool,
 
+    /// Bounce the Dock icon when a bell fires in an unfocused window
+    #[dynamic(default)]
+    pub bell_dock_bounce: DockBounce,
+
     /// Restore the last working directory when opening new tabs or windows
     #[dynamic(default = "default_true")]
     pub remember_last_cwd: bool,
@@ -1040,8 +1091,8 @@ pub struct RemoteConfig {
     #[dynamic(default = "default_remote_port")]
     pub port: u16,
 
-    /// The address to bind. Use "0.0.0.0" for all interfaces (LAN access)
-    /// or "127.0.0.1" for local-only.
+    /// Deprecated and ignored: the local page listens on 127.0.0.1 only.
+    /// Kept so configs that still set it load.
     #[dynamic(default = "default_remote_bind")]
     pub bind: String,
 
@@ -1049,7 +1100,9 @@ pub struct RemoteConfig {
     #[dynamic(default = "default_remote_tunnel")]
     pub tunnel: bool,
 
-    /// Relay server WebSocket URL.
+    /// Relay server WebSocket URL. Empty means the web terminal's own
+    /// default, which lives in that private crate so public builds do not
+    /// carry the relay's address.
     #[dynamic(default = "default_tunnel_url")]
     pub tunnel_url: String,
 }
@@ -1068,7 +1121,7 @@ fn default_remote_bind() -> String {
 }
 
 fn default_tunnel_url() -> String {
-    "wss://kaku-relay.fly.dev".to_string()
+    String::new()
 }
 
 fn default_remote_tunnel() -> bool {
@@ -1128,14 +1181,6 @@ impl Config {
         }
     }
 
-    pub fn wsl_domains(&self) -> Vec<WslDomain> {
-        if let Some(domains) = &self.wsl_domains {
-            domains.clone()
-        } else {
-            WslDomain::default_domains()
-        }
-    }
-
     pub fn update_ulimit(&self) -> anyhow::Result<()> {
         #[cfg(unix)]
         {
@@ -1166,39 +1211,21 @@ impl Config {
             }
         }
 
-        #[cfg(all(unix, not(target_os = "macos")))]
-        {
-            use nix::sys::resource::{getrlimit, rlim_t, setrlimit, Resource};
-            use std::convert::TryInto;
-
-            let (nproc_soft, nproc_hard) = getrlimit(Resource::RLIMIT_NPROC)?;
-
-            let ulimit_nproc: rlim_t = self.ulimit_nproc.try_into().with_context(|| {
-                format!(
-                    "ulimit_nproc value {} is out of range for this system",
-                    self.ulimit_nproc
-                )
-            })?;
-
-            if nproc_soft < ulimit_nproc {
-                setrlimit(
-                    Resource::RLIMIT_NPROC,
-                    ulimit_nproc.min(nproc_hard),
-                    nproc_hard,
-                )
-                .with_context(|| {
-                    format!(
-                        "raise RLIMIT_NPROC from {nproc_soft} to ulimit_nproc {}",
-                        ulimit_nproc
-                    )
-                })?;
-            }
-        }
-
         Ok(())
     }
 
     pub fn load_with_overrides(overrides: &wezterm_dynamic::Value) -> LoadedConfig {
+        Self::load_with_window_overrides(overrides, false)
+    }
+
+    pub(crate) fn load_hotkey_with_overrides(overrides: &wezterm_dynamic::Value) -> LoadedConfig {
+        Self::load_with_window_overrides(overrides, true)
+    }
+
+    fn load_with_window_overrides(
+        overrides: &wezterm_dynamic::Value,
+        hotkey: bool,
+    ) -> LoadedConfig {
         // Note that the directories crate has methods for locating project
         // specific config directories, but only returns one of them, not
         // multiple.  In addition, it spawns a lot of subprocesses,
@@ -1207,22 +1234,6 @@ impl Config {
         let mut paths = vec![];
         for dir in CONFIG_DIRS.iter() {
             paths.push(PathPossibility::optional(dir.join("kaku.lua")))
-        }
-
-        if cfg!(windows) {
-            // On Windows, a common use case is to maintain a thumb drive
-            // with a set of portable tools that don't need to be installed
-            // to run on a target system.  In that scenario, the user would
-            // like to run with the config from their thumbdrive because
-            // either the target system won't have any config, or will have
-            // the config of another user.
-            // So we prioritize that here: if there is a config in the same
-            // dir as the executable that will take precedence.
-            if let Ok(exe_name) = std::env::current_exe() {
-                if let Some(exe_dir) = exe_name.parent() {
-                    paths.insert(0, PathPossibility::optional(exe_dir.join("kaku.lua")));
-                }
-            }
         }
 
         if cfg!(target_os = "macos") {
@@ -1245,7 +1256,7 @@ impl Config {
                 break;
             }
 
-            match Self::try_load(path_item, overrides) {
+            match Self::try_load(path_item, overrides, hotkey) {
                 Err(err) => {
                     return LoadedConfig {
                         config: Err(err),
@@ -1265,7 +1276,12 @@ impl Config {
         std::env::remove_var("KAKU_CONFIG_FILE");
         std::env::remove_var("KAKU_CONFIG_DIR");
 
-        match Self::try_default() {
+        let default = if hotkey {
+            Self::try_default_hotkey(overrides)
+        } else {
+            Self::try_default()
+        };
+        match default {
             Err(err) => LoadedConfig {
                 config: Err(err),
                 file_name: None,
@@ -1289,6 +1305,21 @@ impl Config {
             warnings,
         };
         Ok(loaded)
+    }
+
+    fn try_default_hotkey(overrides: &wezterm_dynamic::Value) -> anyhow::Result<LoadedConfig> {
+        let lua = make_lua_context(Path::new(""))?;
+        let (config, warnings) = wezterm_dynamic::Error::capture_warnings(|| {
+            let raw = mlua::Value::Table(lua.create_table()?);
+            let raw = Self::apply_overrides_to(&lua, raw)?;
+            Self::finish_hotkey_config(&lua, raw, overrides, None)
+        });
+        Ok(LoadedConfig {
+            config: Ok(config?),
+            file_name: None,
+            lua: Some(lua),
+            warnings,
+        })
     }
 
     /// Runtime signature embedded in every cache entry.
@@ -1402,9 +1433,47 @@ impl Config {
         }
     }
 
+    /// `config.color_scheme = 'Auto'` written by hand, as the comment in a
+    /// generated kaku.lua suggests, follows the macOS appearance the same way
+    /// as the expression Settings writes for Auto. Without this the name
+    /// reached the scheme lookup as is, which found nothing and fell back to
+    /// the plain default colors. A user scheme actually named "Auto" wins.
+    /// The config reloads when the appearance changes, so this tracks it.
+    fn resolve_auto_color_scheme<'lua>(
+        lua: &'lua mlua::Lua,
+        config: mlua::Value<'lua>,
+    ) -> anyhow::Result<mlua::Value<'lua>> {
+        let mlua::Value::Table(table) = &config else {
+            return Ok(config);
+        };
+        let scheme: Option<String> = table.get("color_scheme").unwrap_or(None);
+        if scheme.as_deref() != Some("Auto") {
+            return Ok(config);
+        }
+        if let Ok(mlua::Value::Table(schemes)) = table.get::<_, mlua::Value>("color_schemes") {
+            if schemes.contains_key("Auto").unwrap_or(false) {
+                return Ok(config);
+            }
+        }
+        let resolved: String = lua
+            .load(
+                "local wezterm = require 'wezterm'\n\
+                 return (wezterm.gui and wezterm.gui.get_appearance() or 'Dark'):find('Dark') \
+                 and 'Kaku Dark' or 'Kaku Light'",
+            )
+            .set_name("auto color scheme")
+            .eval()
+            .map_err(|err| anyhow::anyhow!("resolving color_scheme 'Auto': {err:#}"))?;
+        table
+            .set("color_scheme", resolved)
+            .map_err(|err| anyhow::anyhow!("setting color_scheme: {err:#}"))?;
+        Ok(config)
+    }
+
     fn try_load(
         path_item: &PathPossibility,
         overrides: &wezterm_dynamic::Value,
+        hotkey: bool,
     ) -> anyhow::Result<Option<LoadedConfig>> {
         let p = path_item.path.as_path();
         log::trace!("consider config: {}", p.display());
@@ -1509,7 +1578,13 @@ impl Config {
                 }
 
                 let config = Config::apply_overrides_to(&lua, config)?;
+                let config = if hotkey {
+                    Self::apply_hotkey_to(&lua, config, overrides)?
+                } else {
+                    config
+                };
                 let config = Config::apply_overrides_obj_to(&lua, config, overrides)?;
+                let config = Config::resolve_auto_color_scheme(&lua, config)?;
                 let t3 = std::time::Instant::now();
                 let cfg = Config::from_lua(config, &lua).with_context(|| {
                     format!(
@@ -1574,6 +1649,84 @@ impl Config {
         }
     }
 
+    fn apply_hotkey_to<'l>(
+        lua: &'l mlua::Lua,
+        config: mlua::Value<'l>,
+        overrides: &wezterm_dynamic::Value,
+    ) -> anyhow::Result<mlua::Value<'l>> {
+        // Runtime hooks may replace or clear the hotkey layer itself. Plain
+        // window fields are applied later, so they retain highest priority.
+        let mut layer = wezterm_dynamic::Object::default();
+        if let wezterm_dynamic::Value::Object(overrides) = overrides {
+            for key in [
+                "macos_global_hotkey_padding",
+                "macos_global_hotkey_appearance",
+            ] {
+                if let Some(value) = overrides.get_by_str(key) {
+                    layer.insert(wezterm_dynamic::Value::String(key.into()), value.clone());
+                }
+            }
+        }
+        let config =
+            Self::apply_overrides_obj_to(lua, config, &wezterm_dynamic::Value::Object(layer))?;
+        let get: mlua::Function = lua
+            .load("return function(config, key) return config[key] end")
+            .eval()?;
+        let options = wezterm_dynamic::FromDynamicOptions {
+            unknown_fields: wezterm_dynamic::UnknownFieldAction::Deny,
+            ..Default::default()
+        };
+        let appearance = luahelper::lua_value_to_dynamic(
+            get.call((config.clone(), "macos_global_hotkey_appearance"))?,
+        )?;
+        let appearance = Option::<MacosGlobalHotkeyAppearance>::from_dynamic(&appearance, options)?
+            .unwrap_or_default();
+        let wezterm_dynamic::Value::Object(mut fields) = appearance.to_dynamic() else {
+            unreachable!("typed appearance is an object")
+        };
+        fields.retain(|_, value| !matches!(value, wezterm_dynamic::Value::Null));
+
+        if let Some(colors) = &appearance.colors {
+            let base = luahelper::lua_value_to_dynamic(get.call((config.clone(), "colors"))?)?;
+            let base = Option::<Palette>::from_dynamic(&base, options)?.unwrap_or_default();
+            fields.insert(
+                wezterm_dynamic::Value::String("colors".into()),
+                base.overlay_with(colors).to_dynamic(),
+            );
+        }
+
+        let padding = luahelper::lua_value_to_dynamic(
+            get.call((config.clone(), "macos_global_hotkey_padding"))?,
+        )?;
+        if let Some(padding) = Option::<HotkeyWindowPadding>::from_dynamic(&padding, options)? {
+            let base =
+                luahelper::lua_value_to_dynamic(get.call((config.clone(), "window_padding"))?)?;
+            let base = if matches!(base, wezterm_dynamic::Value::Null) {
+                WindowPadding::default()
+            } else {
+                WindowPadding::from_dynamic(&base, options)?
+            };
+            fields.insert(
+                wezterm_dynamic::Value::String("window_padding".into()),
+                padding.resolve(&base).to_dynamic(),
+            );
+        }
+        Self::apply_overrides_obj_to(lua, config, &wezterm_dynamic::Value::Object(fields))
+    }
+
+    fn finish_hotkey_config(
+        lua: &mlua::Lua,
+        raw: mlua::Value,
+        overrides: &wezterm_dynamic::Value,
+        config_path: Option<&Path>,
+    ) -> anyhow::Result<Config> {
+        let raw = Self::apply_hotkey_to(lua, raw, overrides)?;
+        let raw = Self::apply_overrides_obj_to(lua, raw, overrides)?;
+        let config = Self::from_lua(raw, lua)?;
+        config.check_consistency()?;
+        Ok(config.compute_extra_defaults(config_path))
+    }
+
     pub(crate) fn apply_overrides_to<'l>(
         lua: &'l mlua::Lua,
         mut config: mlua::Value<'l>,
@@ -1612,6 +1765,10 @@ impl Config {
 
     /// Check for logical conflicts in the config
     pub fn check_consistency(&self) -> anyhow::Result<()> {
+        validate_hotkey_height_percent(&self.macos_global_hotkey_height_percent)
+            .map_err(anyhow::Error::msg)?;
+        validate_hotkey_animation_duration_ms(&self.macos_global_hotkey_animation_duration_ms)
+            .map_err(anyhow::Error::msg)?;
         self.check_domain_consistency()?;
         Ok(())
     }
@@ -1640,11 +1797,6 @@ impl Config {
         }
         for d in &self.exec_domains {
             check_domain(&d.name, "exec domain")?;
-        }
-        if let Some(domains) = &self.wsl_domains {
-            for d in domains {
-                check_domain(&d.name, "wsl domain")?;
-            }
         }
         for d in &self.tls_clients {
             check_domain(&d.name, "tls domain")?;
@@ -1735,22 +1887,24 @@ impl Config {
         let bold = reduced.make_bold();
         let bold_italic = bold.make_italic();
 
-        // Half intensity keeps the base weight: the renderer already dims
+        // Half intensity keeps the base face: the renderer already dims
         // the foreground color, and synthesizing a lighter weight resolves
         // a real Thin/Light face on families that ship one, which reads as
         // broken rendering rather than as dim text (#481). The bundled font
-        // stack encodes the same choice in its explicit font_rules.
+        // stack encodes the same choice in its explicit font_rules. Keep
+        // weight suffixes in the family name too: reducing "Family Light"
+        // to "Family" would select a heavier face for dim text (#616).
         cfg.font_rules.push(StyleRule {
             italic: Some(true),
             intensity: Some(wezterm_term::Intensity::Half),
-            font: italic.clone(),
+            font: self.font.make_italic(),
             ..Default::default()
         });
 
         cfg.font_rules.push(StyleRule {
             italic: Some(false),
             intensity: Some(wezterm_term::Intensity::Half),
-            font: reduced,
+            font: self.font.clone(),
             ..Default::default()
         });
 
@@ -1820,14 +1974,6 @@ impl Config {
         let mut paths = self.color_scheme_dirs.clone();
         for dir in CONFIG_DIRS.iter() {
             paths.push(dir.join("colors"));
-        }
-        if cfg!(windows) {
-            // See commentary re: portable tools above!
-            if let Ok(exe_name) = std::env::current_exe() {
-                if let Some(exe_dir) = exe_name.parent() {
-                    paths.insert(0, exe_dir.join("colors"));
-                }
-            }
         }
         paths
     }
@@ -2004,10 +2150,6 @@ impl Config {
             }
         }
 
-        // Augment WSLENV so that TERM related environment propagates
-        // across the win32/wsl boundary
-        let mut wsl_env = std::env::var("WSLENV").ok();
-
         // If we are running as an appimage, we will have "$APPIMAGE"
         // and "$APPDIR" set in the wezterm process. These will be
         // propagated to the child processes. Since some apps (including
@@ -2018,13 +2160,12 @@ impl Config {
         cmd.env_remove("APPIMAGE");
         cmd.env_remove("APPDIR");
         cmd.env_remove("OWD");
+        // Never inherit an OSC 7577 token from the terminal's own environment;
+        // each local PTY receives its own freshly generated token on spawn.
+        cmd.env_remove("OSC7577_TOKEN");
 
         for (k, v) in &self.set_environment_variables {
-            if k == "WSLENV" {
-                wsl_env.replace(v.clone());
-            } else {
-                cmd.env(k, v);
-            }
+            cmd.env(k, v);
         }
 
         if !smart_tab_env_is_explicit(cmd) {
@@ -2033,15 +2174,6 @@ impl Config {
                 SmartTabMode::SuggestionFirst => cmd.env(KAKU_TAB_ACCEPT_SUGGEST_FIRST, "1"),
                 SmartTabMode::CompletionFirst => {}
             }
-        }
-
-        if wsl_env.is_some() || cfg!(windows) || crate::version::running_under_wsl() {
-            let mut wsl_env = wsl_env.unwrap_or_default();
-            if !wsl_env.is_empty() {
-                wsl_env.push(':');
-            }
-            wsl_env.push_str("TERM:COLORTERM:TERM_PROGRAM:TERM_PROGRAM_VERSION");
-            cmd.env("WSLENV", wsl_env);
         }
 
         #[cfg(unix)]
@@ -2198,20 +2330,58 @@ fn default_initial_cols() -> u16 {
     80
 }
 
+/// A URL scheme. Unlike `\w+`, it is ASCII, so `访问https://kaku.fun`
+/// links from `https`, not from `访`. `-` and `.` are left out, so text
+/// glued on before it (`build-https://`, `1.https://`) stays outside; `+`
+/// stays for `git+ssh://`.
+const URL_SCHEME: &str = r"(?<![A-Za-z0-9])[A-Za-z][A-Za-z0-9+]*://";
+/// Printable ASCII a URL may carry unescaped: everything but `"`, `<`, `>`
+/// and backtick, which delimit URLs in JSON, HTML and Markdown, so
+/// `["https://a.com","https://b.com"]` stays two links.
+const URL_CHAR: &str = r"[\x21\x23-\x3b\x3d\x3f-\x5f\x61-\x7e]";
+/// `URL_CHAR` without parentheses.
+const URL_CHAR_NO_PAREN: &str = r"[\x21\x23-\x27\x2a-\x3b\x3d\x3f-\x5f\x61-\x7e]";
+
 pub fn default_hyperlink_rules() -> Vec<hyperlink::Rule> {
+    let url = |pattern: String, highlight: usize| {
+        let template = if highlight == 0 { "$0" } else { "$1" };
+        hyperlink::Rule::with_highlight(&pattern, template, highlight).unwrap()
+    };
     vec![
         // First handle URLs wrapped with punctuation (i.e. brackets)
         // e.g. [http://foo] (http://foo) <http://foo>
-        hyperlink::Rule::with_highlight(r"\((\w+://[\x21-\x7e]+)\)", "$1", 1).unwrap(),
-        hyperlink::Rule::with_highlight(r"\[(\w+://[\x21-\x7e]+)\]", "$1", 1).unwrap(),
-        hyperlink::Rule::with_highlight(r"<(\w+://[\x21-\x7e]+)>", "$1", 1).unwrap(),
+        url(format!(r"\(({URL_SCHEME}{URL_CHAR}+)\)"), 1),
+        url(format!(r"\[({URL_SCHEME}{URL_CHAR}+)\]"), 1),
+        url(format!(r"<({URL_SCHEME}{URL_CHAR}+)>"), 1),
         // Then handle URLs not wrapped in brackets that
         // 1) have a balanced ending parenthesis or
-        hyperlink::Rule::new(hyperlink::CLOSING_PARENTHESIS_HYPERLINK_PATTERN, "$0").unwrap(),
+        url(
+            format!(r"{URL_SCHEME}{URL_CHAR_NO_PAREN}*\({URL_CHAR}*\)(?=\s|$|[^_/a-zA-Z0-9-])"),
+            0,
+        ),
         // 2) include terminating _, / or - characters, if any
-        hyperlink::Rule::new(hyperlink::GENERIC_HYPERLINK_PATTERN, "$0").unwrap(),
-        // implicit mailto link
-        hyperlink::Rule::new(r"\b\w+@[\w-]+(\.[\w-]+)+\b", "mailto:$0").unwrap(),
+        url(format!(r"{URL_SCHEME}{URL_CHAR}+[_/a-zA-Z0-9-]"), 0),
+        // A git remote in scp form (`git status`, `git remote -v`) opens
+        // the repository page. Longer than the email match inside it, so
+        // it wins the overlap; the `.git` form comes first so it keeps
+        // priority on the equal-length tie.
+        hyperlink::Rule::new(
+            r"(?<![A-Za-z0-9_.-])git@([0-9A-Za-z.-]+\.[A-Za-z]{2,}):([A-Za-z0-9_.~/-]+?)\.git(?![A-Za-z0-9_./-])",
+            "https://$1/$2",
+        )
+        .unwrap(),
+        hyperlink::Rule::new(
+            r"(?<![A-Za-z0-9_.-])git@([0-9A-Za-z.-]+\.[A-Za-z]{2,}):([A-Za-z0-9_.~/-]*[A-Za-z0-9_~-])(?![A-Za-z0-9_./-])",
+            "https://$1/$2",
+        )
+        .unwrap(),
+        // implicit mailto link; ASCII only, so CJK text right before an
+        // address (`联系tw93@example.com`) stays out of it.
+        hyperlink::Rule::new(
+            r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+(?![A-Za-z0-9-])",
+            "mailto:$0",
+        )
+        .unwrap(),
         // Bare domains without an explicit scheme: www.-prefixed hosts, and
         // hosts ending in a curated TLD allowlist. These must come before the
         // file-path rule: on equal-length overlaps (github.com/tw93/kaku) the
@@ -2225,7 +2395,9 @@ pub fn default_hyperlink_rules() -> Vec<hyperlink::Rule> {
         // text stay clickable, and a sentence-final dot stays out of the
         // match.
         hyperlink::Rule::new(
-            r"(?i)(?<![0-9a-z._-])www\.[0-9a-z-]+(?:\.[0-9a-z-]+)+(?::\d+)?(?:/[\x21-\x7e]*[_/a-zA-Z0-9-]|/)?(?!\.?[0-9a-z_-])",
+            &format!(
+                r"(?i)(?<![0-9a-z._-])www\.[0-9a-z-]+(?:\.[0-9a-z-]+)+(?::\d+)?(?:/{URL_CHAR}*[_/a-zA-Z0-9-]|/)?(?!\.?[0-9a-z_-])"
+            ),
             "https://$0",
         )
         .unwrap(),
@@ -2235,10 +2407,15 @@ pub fn default_hyperlink_rules() -> Vec<hyperlink::Rule> {
         // rejected so method calls like `model.to(device)` / `df.info()`
         // stay plain text.
         hyperlink::Rule::new(
-            r"(?i)(?<![0-9a-z._-])(?:[0-9a-z][0-9a-z-]*\.)+(?-i:com|net|org|edu|gov|io|dev|ai|fun|xyz|me|im|tv|to|co|info|biz|tech|site|online|cloud|blog|store|link|live|news|cn|jp|kr|uk|de|fr|us|ca|au|br|ru|nl|se|ch|hk|tw|sg)(?::\d+)?(?:/[\x21-\x7e]*[_/a-zA-Z0-9-]|/)?(?!\.?[0-9a-z_-]|\()",
+            &format!(r"(?i)(?<![0-9a-z._-])(?:[0-9a-z][0-9a-z-]*\.)+(?-i:com|net|org|edu|gov|io|dev|ai|fun|xyz|me|im|tv|to|co|info|biz|tech|site|online|cloud|blog|store|link|live|news|cn|jp|kr|uk|de|fr|us|ca|au|br|ru|nl|se|ch|hk|tw|sg)(?::\d+)?(?:/{URL_CHAR}*[_/a-zA-Z0-9-]|/)?(?!\.?[0-9a-z_-]|\()"),
             "https://$0",
         )
         .unwrap(),
+        // A Python traceback names the line after the quoted path:
+        // `File "/x/app.py", line 12`. Same range as the path rule's match,
+        // and earlier, so it wins the tie and carries the line.
+        hyperlink::Rule::with_highlight(r#"File "([^"\s]*/[^"]+)", line (\d+)"#, "file://$1:$2", 1)
+            .unwrap(),
         // File paths: support absolute paths, common relative prefixes, and
         // bare relative paths like `kaku/src/main.rs`.
         // Supports file:line and file:line:col formats.
@@ -2249,9 +2426,18 @@ pub fn default_hyperlink_rules() -> Vec<hyperlink::Rule> {
         // (backticks, quotes) attached after a path are excluded from the
         // match via regex backtracking. The leading boundary class likewise
         // admits backticks and straight quotes so a path wrapped in those
-        // characters is still detected.
+        // characters is still detected. Full-width CJK punctuation counts as
+        // a boundary too, since Chinese and Japanese text runs a path straight
+        // on from it with no space ("截图：/tmp/a.png", "（/tmp/a.png）"). A CJK
+        // letter does not, so "中文/English" stays plain text. The same
+        // punctuation ends the path, so two paths in one sentence stay two.
+        // A `:` stays in only before a digit (`a.rs:12:5`), so grep -n
+        // output `src/main.rs:12:fn main()` links `src/main.rs:12`. A `(`
+        // ends the path unless it is a tsc/MSBuild location,
+        // `src/index.ts(12,5)`; Finder copies like `a(1).png` are found on
+        // hover by an existence check instead.
         hyperlink::Rule::with_highlight(
-            r#"(^|[\s\(\[<`'"])((?:~|\.{1,2}|[[:alnum:]_.-]+)?/[^\s\)\]\}>`'"]*[a-zA-Z0-9_/-])"#,
+            r#"(^|[\s\(\[<`'"：，。、；！？（【「『《“‘])((?:~|\.{1,2}|[[:alnum:]_.-]+)?/(?:[^\s:\(\)\]\}>`'"：，。、；！？（）【】「」『』《》“”‘’]|:(?=\d))*[a-zA-Z0-9_/-](?:\(\d+(?:,\d+)?\))?)"#,
             "file://$2",
             2,
         )
@@ -2271,6 +2457,745 @@ mod tests {
     use super::default_hyperlink_rules;
     use std::sync::Arc;
     use termwiz::hyperlink::{Hyperlink, Rule, RuleMatch};
+
+    fn hotkey_fixture(
+        source: &str,
+        overrides: &wezterm_dynamic::Value,
+        hotkey: bool,
+    ) -> super::Config {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "kaku-hotkey-config-{}-{}.lua",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::write(&path, source).unwrap();
+        let loaded = super::Config::try_load(
+            &super::PathPossibility::required(path.clone()),
+            overrides,
+            hotkey,
+        );
+        let _ = std::fs::remove_file(super::Config::bytecode_cache_path(&path));
+        std::fs::remove_file(path).unwrap();
+        loaded.unwrap().unwrap().config.unwrap()
+    }
+
+    fn hotkey_overrides(source: &str) -> wezterm_dynamic::Value {
+        let lua = mlua::Lua::new();
+        luahelper::lua_value_to_dynamic(lua.load(source).eval().unwrap()).unwrap()
+    }
+
+    fn assert_hotkey_padding(config: &super::Config, expected: [f32; 4]) {
+        let context = crate::DimensionContext {
+            dpi: 192.0,
+            pixel_max: 800.0,
+            pixel_cell: 16.0,
+        };
+        let p = &config.window_padding;
+        assert_eq!(
+            [p.left, p.right, p.top, p.bottom].map(|d| d.evaluate_as_pixels(context)),
+            expected
+        );
+    }
+
+    #[test]
+    fn a_hand_written_auto_color_scheme_follows_the_appearance() {
+        let null = wezterm_dynamic::Value::Null;
+        // Without a GUI, Auto resolves like the Settings expression: dark.
+        let config = hotkey_fixture("return {color_scheme='Auto'}", &null, false);
+        assert_eq!(config.color_scheme.as_deref(), Some("Kaku Dark"));
+        // A user scheme really named Auto is kept.
+        let config = hotkey_fixture(
+            "return {color_scheme='Auto', color_schemes={Auto={foreground='#111111'}}}",
+            &null,
+            false,
+        );
+        assert_eq!(config.color_scheme.as_deref(), Some("Auto"));
+        // Any other name passes through.
+        let config = hotkey_fixture("return {color_scheme='Kaku Light'}", &null, false);
+        assert_eq!(config.color_scheme.as_deref(), Some("Kaku Light"));
+    }
+
+    #[test]
+    fn hotkey_inheritance_missing_nil_and_empty_inherit_base() {
+        use wezterm_dynamic::ToDynamic;
+        for padding in [
+            "",
+            "macos_global_hotkey_padding = nil,",
+            "macos_global_hotkey_padding = {},",
+        ] {
+            let config = hotkey_fixture(&format!(
+                "return {{window_padding={{left='21px',right='22px',top='23px',bottom='24px'}}, {padding}}}"
+            ), &wezterm_dynamic::Value::Null, true);
+            assert_hotkey_padding(&config, [21.0, 22.0, 23.0, 24.0]);
+            if padding.is_empty() {
+                let wezterm_dynamic::Value::Object(fields) = config.to_dynamic() else {
+                    panic!("object")
+                };
+                assert_eq!(
+                    fields.get(&wezterm_dynamic::Value::String(
+                        "macos_global_hotkey_padding".into()
+                    )),
+                    Some(&wezterm_dynamic::Value::Null)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hotkey_inheritance_partial_nil_zero_preserves_units() {
+        let config = hotkey_fixture(
+            "return {window_padding={left='21px',right='1%',top='3pt',bottom='2cell'}, macos_global_hotkey_padding={left=0,top=nil}}",
+            &wezterm_dynamic::Value::Null, true);
+        assert_hotkey_padding(&config, [0.0, 8.0, 8.0, 32.0]);
+        let config = hotkey_fixture(
+            "return {window_padding={left='21px',right='22px',top='23px',bottom='24px'}, macos_global_hotkey_padding={left='2cell',right='1%',top='3pt',bottom='0px'}}",
+            &wezterm_dynamic::Value::Null, true);
+        assert_hotkey_padding(&config, [32.0, 8.0, 8.0, 0.0]);
+    }
+
+    #[test]
+    fn hotkey_inheritance_ordinary_is_unchanged() {
+        let config = hotkey_fixture(
+            "return {window_padding={left=21,right=22,top=23,bottom=24},macos_global_hotkey_padding={left=0}}",
+            &wezterm_dynamic::Value::Null, false);
+        assert_hotkey_padding(&config, [21.0, 22.0, 23.0, 24.0]);
+    }
+
+    #[test]
+    fn hotkey_inheritance_clear_and_reload_recompute_base() {
+        for (left, override_value, expected) in
+            [(21, "{left=0}", 0.0), (21, "nil", 21.0), (31, "{}", 31.0)]
+        {
+            let config = hotkey_fixture(&format!(
+                "return {{window_padding={{left={left},right=22,top=23,bottom=24}},macos_global_hotkey_padding={override_value}}}"
+            ), &wezterm_dynamic::Value::Null, true);
+            assert_hotkey_padding(&config, [expected, 22.0, 23.0, 24.0]);
+        }
+    }
+
+    #[test]
+    fn hotkey_inheritance_appearance_and_palette_derive_once() {
+        use wezterm_dynamic::ToDynamic;
+        let source = "return {font_size=13,color_scheme='Kaku Dark',window_background_image='bg.png',macos_global_hotkey_appearance={font_size=19,color_scheme='Kaku Light',colors={cursor_bg='#123456'},enable_tab_bar=false}}";
+        let ordinary = hotkey_fixture(source, &wezterm_dynamic::Value::Null, false);
+        for _ in 0..3 {
+            let hotkey = hotkey_fixture(source, &wezterm_dynamic::Value::Null, true);
+            assert_eq!(ordinary.font_size, 13.0);
+            assert_eq!(hotkey.font_size, 19.0);
+            assert!(!hotkey.enable_tab_bar);
+            assert_eq!(hotkey.color_scheme.as_deref(), Some("Kaku Light"));
+            assert_ne!(
+                hotkey.resolved_palette.to_dynamic(),
+                ordinary.resolved_palette.to_dynamic()
+            );
+            let light = hotkey_fixture(
+                "return {color_scheme='Kaku Light',colors={cursor_bg='#123456'}}",
+                &wezterm_dynamic::Value::Null,
+                false,
+            );
+            assert_eq!(
+                hotkey.resolved_palette.to_dynamic(),
+                light.resolved_palette.to_dynamic()
+            );
+            assert_eq!(hotkey.font_rules.len(), ordinary.font_rules.len());
+            assert_eq!(hotkey.background.len(), ordinary.background.len());
+        }
+    }
+
+    #[test]
+    fn hotkey_inheritance_explicit_window_overrides_win() {
+        let config = hotkey_fixture(
+            "return {font_size=13,window_padding={left=21,right=22,top=23,bottom=24},macos_global_hotkey_padding={left=0},macos_global_hotkey_appearance={font_size=19,enable_tab_bar=false}}",
+            &hotkey_overrides("return {font_size=27,enable_tab_bar=true,window_padding={left=1,right=2,top=3,bottom=4}}"), true);
+        assert_eq!(config.font_size, 27.0);
+        assert!(config.enable_tab_bar);
+        assert_hotkey_padding(&config, [1.0, 2.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn hotkey_inheritance_default_fallback_applies_window_overrides() {
+        let loaded = super::Config::try_default_hotkey(&hotkey_overrides(
+            "return {font_size=27,window_padding={left=1,right=2,top=3,bottom=4}}",
+        ))
+        .unwrap();
+        let config = loaded.config.unwrap();
+        assert_eq!(config.font_size, 27.0);
+        assert_hotkey_padding(&config, [1.0, 2.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn hotkey_inheritance_runtime_layers_and_plain_fields_have_ordered_priority() {
+        let source = "return {font_size=13,window_padding={left=21,right=22,top=23,bottom=24},macos_global_hotkey_padding={left=16,top=8},macos_global_hotkey_appearance={font_size=17,enable_tab_bar=false}}";
+        let layer = hotkey_overrides("return {macos_global_hotkey_padding={left=0},macos_global_hotkey_appearance={font_size=19}}" );
+        let config = hotkey_fixture(source, &layer, true);
+        assert_hotkey_padding(&config, [0.0, 22.0, 23.0, 24.0]);
+        assert_eq!(config.font_size, 19.0);
+        assert!(config.enable_tab_bar);
+        let overrides = hotkey_overrides("return {macos_global_hotkey_padding={left=0},macos_global_hotkey_appearance={font_size=19,enable_tab_bar=false},font_size=27,enable_tab_bar=true,window_padding={left=1,right=2,top=3,bottom=4}}" );
+        let config = hotkey_fixture(source, &overrides, true);
+        assert_hotkey_padding(&config, [1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(config.font_size, 27.0);
+        assert!(config.enable_tab_bar);
+        let ordinary = hotkey_fixture(source, &layer, false);
+        assert_hotkey_padding(&ordinary, [21.0, 22.0, 23.0, 24.0]);
+        assert_eq!(ordinary.font_size, 13.0);
+    }
+
+    #[test]
+    fn hotkey_inheritance_runtime_empty_and_null_layers_restore_base() {
+        use wezterm_dynamic::Value;
+        let source = "return {font_size=13,window_padding={left=21,right=22,top=23,bottom=24},macos_global_hotkey_padding={left=16,top=8},macos_global_hotkey_appearance={font_size=17}}";
+        for cleared in [Value::Null, Value::Object(Default::default())] {
+            let mut fields = wezterm_dynamic::Object::default();
+            fields.insert(
+                Value::String("macos_global_hotkey_padding".into()),
+                cleared.clone(),
+            );
+            fields.insert(
+                Value::String("macos_global_hotkey_appearance".into()),
+                cleared,
+            );
+            let config = hotkey_fixture(source, &Value::Object(fields), true);
+            assert_hotkey_padding(&config, [21.0, 22.0, 23.0, 24.0]);
+            assert_eq!(config.font_size, 13.0);
+            assert!(config.macos_global_hotkey_appearance.font_size.is_none());
+        }
+        let inherited = hotkey_fixture(source, &Value::Null, true);
+        assert_hotkey_padding(&inherited, [16.0, 22.0, 8.0, 24.0]);
+        assert_eq!(inherited.font_size, 17.0);
+    }
+
+    #[test]
+    fn hotkey_inheritance_partial_colors_overlay_base_before_new_scheme_derivation() {
+        use wezterm_dynamic::ToDynamic;
+        let source = "return {color_scheme='Kaku Dark',colors={foreground='#112233',selection_bg='#abcdef'},macos_global_hotkey_appearance={color_scheme='Kaku Light',colors={cursor_bg='#445566'}}}";
+        let expected = hotkey_fixture("return {color_scheme='Kaku Light',colors={foreground='#112233',selection_bg='#abcdef',cursor_bg='#445566'}}", &wezterm_dynamic::Value::Null,false);
+        for _ in 0..3 {
+            let config = hotkey_fixture(source, &wezterm_dynamic::Value::Null, true);
+            assert_eq!(
+                config.colors.as_ref().unwrap().to_dynamic(),
+                expected.colors.as_ref().unwrap().to_dynamic()
+            );
+            assert_eq!(
+                config.resolved_palette.to_dynamic(),
+                expected.resolved_palette.to_dynamic()
+            );
+        }
+        let config = hotkey_fixture(source,&hotkey_overrides("return {macos_global_hotkey_appearance={color_scheme='Kaku Light',colors={cursor_bg='#445566'}}}"),true);
+        assert_eq!(
+            config.resolved_palette.to_dynamic(),
+            expected.resolved_palette.to_dynamic()
+        );
+    }
+
+    #[test]
+    fn hotkey_inheritance_all_typed_appearance_fields_apply_and_nil_is_empty() {
+        use wezterm_dynamic::{ToDynamic, Value};
+        let fields = "font=wezterm.font('Menlo'),font_rules={},font_size=19,line_height=1.4,color_scheme='Kaku Light',colors={cursor_bg='#112233'},window_background_opacity=0.7,text_background_opacity=0.8,macos_window_background_blur=12,window_frame={border_left_width='3px'},enable_tab_bar=false,hide_tab_bar_if_only_one_tab=false,tab_bar_at_bottom=true,use_fancy_tab_bar=false,enable_scroll_bar=true";
+        let expected = hotkey_fixture(
+            &format!("local wezterm=require('wezterm');return {{{fields}}}"),
+            &Value::Null,
+            false,
+        );
+        let hotkey = hotkey_fixture(&format!("local wezterm=require('wezterm');return {{macos_global_hotkey_appearance={{{fields}}}}}"),&Value::Null,true);
+        let Value::Object(actual) = hotkey.to_dynamic() else {
+            panic!("object")
+        };
+        let Value::Object(expected) = expected.to_dynamic() else {
+            panic!("object")
+        };
+        assert_eq!(
+            super::MacosGlobalHotkeyAppearance::possible_field_names().len(),
+            15
+        );
+        for key in super::MacosGlobalHotkeyAppearance::possible_field_names() {
+            assert_eq!(actual.get_by_str(key), expected.get_by_str(key), "{key}");
+        }
+        for layer in ["nil", "{}"] {
+            let config = hotkey_fixture(
+                &format!("return {{font_size=13,macos_global_hotkey_appearance={layer}}}"),
+                &Value::Null,
+                true,
+            );
+            assert_eq!(config.font_size, 13.0);
+            assert!(config.macos_global_hotkey_appearance.font_size.is_none());
+        }
+    }
+
+    #[test]
+    fn hotkey_inheritance_whitelist_rejects_nonappearance_fields() {
+        let lua = mlua::Lua::new();
+        for field in [
+            "keys={}",
+            "default_prog={'sh'}",
+            "window_padding={left=0}",
+            "macos_global_hotkey_follow_mouse=true",
+        ] {
+            let raw = lua
+                .load(format!(
+                    "return {{macos_global_hotkey_appearance={{{field}}}}}"
+                ))
+                .eval()
+                .unwrap();
+            assert!(
+                super::Config::finish_hotkey_config(&lua, raw, &wezterm_dynamic::Value::Null, None)
+                    .is_err(),
+                "accepted {}",
+                field
+            );
+        }
+    }
+
+    #[test]
+    fn global_hotkey_behavior_defaults_validation_and_roundtrip() {
+        use wezterm_dynamic::{FromDynamic, ToDynamic, Value};
+        let defaults = super::Config::default();
+        assert_eq!(
+            defaults.macos_global_hotkey_mode,
+            super::MacosGlobalHotkeyMode::Drawer
+        );
+        assert_eq!(defaults.macos_global_hotkey_height_percent, 100.0 / 3.0);
+        assert_eq!(defaults.macos_global_hotkey_animation_duration_ms, 200);
+        assert!(defaults.macos_global_hotkey_hide_on_focus_loss);
+        assert_eq!(defaults.macos_global_hotkey_extend_behind_notch, None);
+        for mode in ["Drawer", "Ordinary"] {
+            let value = hotkey_overrides(&format!("return {{macos_global_hotkey_mode='{mode}',macos_global_hotkey_height_percent=100,macos_global_hotkey_animation_duration_ms=0,macos_global_hotkey_hide_on_focus_loss=false,macos_global_hotkey_extend_behind_notch=false}}"));
+            let config = super::Config::from_dynamic(&value, Default::default()).unwrap();
+            config.check_consistency().unwrap();
+            assert_eq!(
+                config.macos_global_hotkey_mode.to_dynamic(),
+                Value::String(mode.into())
+            );
+            assert_eq!(config.macos_global_hotkey_extend_behind_notch, Some(false));
+            assert!(!config.macos_global_hotkey_hide_on_focus_loss);
+            let roundtrip =
+                super::Config::from_dynamic(&config.to_dynamic(), Default::default()).unwrap();
+            assert_eq!(roundtrip.to_dynamic(), config.to_dynamic());
+        }
+        for height in [0.0, -1.0, 100.1, f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            let mut fields = wezterm_dynamic::Object::default();
+            fields.insert(
+                Value::String("macos_global_hotkey_height_percent".into()),
+                Value::F64(height.into()),
+            );
+            assert!(
+                super::Config::from_dynamic(&Value::Object(fields), Default::default()).is_err(),
+                "accepted height {}",
+                height
+            );
+        }
+        for height in [0.1, 100.0 / 3.0, 100.0] {
+            let mut config = super::Config::default();
+            config.macos_global_hotkey_height_percent = height;
+            assert!(config.check_consistency().is_ok());
+        }
+        for duration in [0, 200, 10_000, 10_001] {
+            let mut fields = wezterm_dynamic::Object::default();
+            fields.insert(
+                Value::String("macos_global_hotkey_animation_duration_ms".into()),
+                Value::U64(duration),
+            );
+            assert_eq!(
+                super::Config::from_dynamic(&Value::Object(fields), Default::default()).is_ok(),
+                duration <= 10_000
+            );
+        }
+    }
+
+    #[test]
+    fn hotkey_inheritance_loader_and_public_api_wiring() {
+        let source = include_str!("config.rs");
+        let loader = source
+            .split_once("    fn try_load(\n")
+            .unwrap()
+            .1
+            .split_once("    pub(crate) fn apply_overrides_obj_to")
+            .unwrap()
+            .0;
+        let cli = loader
+            .find("Config::apply_overrides_to(&lua, config)")
+            .unwrap();
+        let hotkey = loader
+            .find("Self::apply_hotkey_to(&lua, config, overrides)")
+            .unwrap();
+        let window = loader
+            .find("Config::apply_overrides_obj_to(&lua, config, overrides)")
+            .unwrap();
+        let parse = loader.find("Config::from_lua(config, &lua)").unwrap();
+        let derive = loader.find("cfg.compute_extra_defaults(Some(p))").unwrap();
+        assert!(cli < hotkey && hotkey < window && window < parse && parse < derive);
+        let api = include_str!("lib.rs")
+            .split_once("pub fn hotkey_config(")
+            .unwrap()
+            .1
+            .split_once("pub fn reload()")
+            .unwrap()
+            .0;
+        assert!(api.contains("Config::load_hotkey_with_overrides(overrides)"));
+        assert!(source.contains("Self::load_with_window_overrides(overrides, true)"));
+        assert!(source.contains("Self::try_default_hotkey(overrides)"));
+    }
+
+    #[test]
+    fn global_hotkey_follow_mouse_defaults_to_false_and_accepts_boolean() {
+        use wezterm_dynamic::{FromDynamic, ToDynamic, Value};
+
+        assert!(!super::Config::default().macos_global_hotkey_follow_mouse);
+        for enabled in [false, true] {
+            let mut fields = wezterm_dynamic::Object::default();
+            fields.insert(
+                Value::String("macos_global_hotkey_follow_mouse".into()),
+                Value::Bool(enabled),
+            );
+            let config =
+                super::Config::from_dynamic(&Value::Object(fields), Default::default()).unwrap();
+            assert_eq!(config.macos_global_hotkey_follow_mouse, enabled);
+            let roundtrip =
+                super::Config::from_dynamic(&config.to_dynamic(), Default::default()).unwrap();
+            assert_eq!(roundtrip.macos_global_hotkey_follow_mouse, enabled);
+        }
+    }
+
+    /// #602: Cmd+Shift+Y and Cmd+Shift+G typed their command into Codex.
+    /// The fixture lives in `scripts/test_yazi_launcher.lua` so it also runs
+    /// under plain `luajit`; here it runs on the crate's own Lua, so CI needs
+    /// no extra install.
+    #[test]
+    fn bundled_tool_launchers_type_only_into_shells() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let bundled = root.join("assets/macos/Kaku.app/Contents/Resources/kaku.lua");
+        let script = std::fs::read_to_string(root.join("scripts/test_yazi_launcher.lua"))
+            .expect("read the launcher test script");
+        let lua = mlua::Lua::new();
+        let arg = lua
+            .create_sequence_from([bundled.to_str().expect("utf-8 path")])
+            .unwrap();
+        lua.globals().set("arg", arg).unwrap();
+        lua.load(&script)
+            .set_name("test_yazi_launcher.lua")
+            .exec()
+            .unwrap();
+    }
+
+    #[test]
+    fn bundled_word_boundary_keeps_paths_whole_on_double_click() {
+        // Double-click stops at these characters. A path such as
+        // ~/my-project/src_v2/app.rs must select in one go, as in iTerm2,
+        // Ghostty, kitty and WezTerm (#635).
+        let source = include_str!("../../assets/macos/Kaku.app/Contents/Resources/kaku.lua");
+        let line = source
+            .lines()
+            .find(|l| {
+                l.trim_start()
+                    .starts_with("config.selection_word_boundary =")
+            })
+            .expect("bundled kaku.lua sets selection_word_boundary");
+        let lua = mlua::Lua::new();
+        lua.load("config = {}").exec().unwrap();
+        lua.load(line).exec().unwrap();
+        let boundary: String = lua
+            .load("return config.selection_word_boundary")
+            .eval()
+            .unwrap();
+        for ch in ['-', '.', '/', '_', '~'] {
+            assert!(
+                !boundary.contains(ch),
+                "{:?} splits paths on double-click",
+                ch
+            );
+        }
+        assert!(boundary.contains(' ') && boundary.contains('"'));
+    }
+
+    #[test]
+    fn bundled_lua_with_hotkey_follow_mouse_compiles() {
+        let source = include_str!("../../assets/macos/Kaku.app/Contents/Resources/kaku.lua");
+        mlua::Lua::new()
+            .load(source)
+            .into_function()
+            .expect("bundled Lua must stay within the parser's locals/register limits");
+    }
+
+    #[test]
+    fn bundled_resize_hook_preserves_hotkey_overrides_and_ordinary_cleanup() {
+        let source = include_str!("../../assets/macos/Kaku.app/Contents/Resources/kaku.lua");
+        let start = source.find("local resize_state_by_window =").unwrap();
+        let end = start
+            + source[start..]
+                .find("local function extract_path_from_cwd")
+                .unwrap();
+        // Execute the shipped hook, without loading unrelated startup or filesystem hooks.
+        let fixture = format!(
+            r#"
+            {}
+            os.clock = function() return 10 end
+            local padding = {{ left = '16px', right = '16px', top = '8px', bottom = '8px' }}
+            local appearance = {{ font_size = 20, window_background_opacity = 0.85 }}
+            local window = {{
+              dims = {{ pixel_width = 3456, pixel_height = 746, is_hotkey_window = true }},
+              reads = 0, writes = 0,
+              overrides = {{
+                window_padding = padding,
+                hide_tab_bar_if_only_one_tab = false,
+                window_content_alignment = {{ horizontal = 'Center' }},
+                macos_global_hotkey_appearance = appearance,
+                font_size = 18,
+              }},
+            }}
+            function window:get_dimensions() return self.dims end
+            function window:is_focused() return true end
+            function window:get_config_overrides()
+              assert(not self.dims.is_hotkey_window, 'drawer overrides must not be read')
+              self.reads = self.reads + 1
+              return self.overrides
+            end
+            function window:set_config_overrides(overrides)
+              self.writes = self.writes + 1
+              self.overrides = overrides
+            end
+            for _, fullscreen in ipairs({{ false, true }}) do
+              update_window_config(window, fullscreen, nil)
+              window.dims.pixel_height = window.dims.pixel_height + 1
+              update_window_config(window, fullscreen, nil)
+              assert(window.reads == 0 and window.writes == 0)
+              assert(window.overrides.window_padding == padding)
+              assert(window.overrides.hide_tab_bar_if_only_one_tab == false)
+              assert(window.overrides.window_content_alignment.horizontal == 'Center')
+              assert(window.overrides.macos_global_hotkey_appearance == appearance)
+              assert(window.overrides.font_size == 18)
+            end
+            for _, fullscreen in ipairs({{ false, true }}) do
+              window.dims.is_hotkey_window = false
+              window.overrides.window_padding = padding
+              window.overrides.hide_tab_bar_if_only_one_tab = false
+              window.overrides.window_content_alignment = {{ horizontal = 'Center' }}
+              local writes = window.writes
+              update_window_config(window, fullscreen, nil)
+              assert(window.writes == writes + 1)
+              assert(window.overrides.window_padding == nil)
+              assert(window.overrides.hide_tab_bar_if_only_one_tab == nil)
+              assert(window.overrides.window_content_alignment == nil)
+              assert(window.overrides.macos_global_hotkey_appearance == appearance)
+              assert(window.overrides.font_size == 18)
+              update_window_config(window, fullscreen, nil)
+              window.dims.pixel_height = window.dims.pixel_height + 1
+              update_window_config(window, fullscreen, nil)
+              assert(window.writes == writes + 1)
+            end
+            "#,
+            &source[start..end]
+        );
+        mlua::Lua::new().load(&fixture).exec().unwrap();
+    }
+
+    #[test]
+    fn bundled_reload_hook_preserves_hotkey_and_updates_ordinary_theme() {
+        let source = include_str!("../../assets/macos/Kaku.app/Contents/Resources/kaku.lua");
+        let start = source.find("wezterm.on('window-config-reloaded',").unwrap();
+        let end = start
+            + source[start..]
+                .find("config.bold_brightens_ansi_colors =")
+                .unwrap();
+        let fixture = format!(
+            r#"
+            local reload, syncs, layouts = nil, 0, 0
+            local wezterm = {{ on = function(event, callback)
+              assert(event == 'window-config-reloaded')
+              reload = callback
+            end }}
+            local config = {{ color_scheme = 'Kaku Dark', window_frame = {{}} }}
+            local window_font_theme = {{}}
+            local window_has_managed_font_override = {{}}
+            local window_has_managed_window_frame_override = {{}}
+            local user_has_custom_font, user_has_custom_font_rules = false, false
+            local user_has_custom_window_frame = false
+            local function resolve_kaku_color_scheme(scheme) return scheme end
+            local function sync_claude_code_theme() syncs = syncs + 1 end
+            local function build_font_config(light) return {{ light = light }}, {{ light }} end
+            local function window_frame_matches_theme(frame, scheme)
+              return frame.scheme == scheme
+            end
+            local function build_managed_window_frame(scheme) return {{ scheme = scheme }} end
+            local function update_window_config() layouts = layouts + 1 end
+            {}
+            local function window(hotkey)
+              local w = {{ writes = 0, overrides = {{
+                font = 'original-font', font_rules = 'original-rules',
+                window_frame = {{ scheme = 'original-frame' }},
+                font_size = 20, window_padding = {{ bottom = '8px' }},
+              }} }}
+              function w:get_dimensions() return {{ is_hotkey_window = hotkey }} end
+              function w:get_config_overrides()
+                assert(not hotkey, 'drawer reload must not read overrides')
+                return self.overrides
+              end
+              function w:set_config_overrides(overrides)
+                self.writes = self.writes + 1
+                self.overrides = overrides
+              end
+              return w
+            end
+            local drawer, ordinary = window(true), window(false)
+            local frame, padding = drawer.overrides.window_frame, drawer.overrides.window_padding
+            reload(drawer, nil)
+            assert(drawer.writes == 0 and syncs == 0 and layouts == 0)
+            reload(ordinary, nil)
+            assert(ordinary.writes == 1 and syncs == 1 and layouts == 1)
+            assert(ordinary.overrides.font.light == false)
+            assert(ordinary.overrides.font_rules[1] == false)
+            assert(ordinary.overrides.window_frame.scheme == 'Kaku Dark')
+            reload(ordinary, nil)
+            assert(ordinary.writes == 1)
+            config.color_scheme = 'Kaku Light'
+            reload(ordinary, nil)
+            assert(ordinary.writes == 2 and ordinary.overrides.font.light == true)
+            assert(ordinary.overrides.window_frame.scheme == 'Kaku Light')
+            user_has_custom_font, user_has_custom_window_frame = true, true
+            reload(ordinary, nil)
+            assert(ordinary.writes == 3)
+            assert(ordinary.overrides.font == nil and ordinary.overrides.font_rules == nil)
+            assert(ordinary.overrides.window_frame == nil)
+            assert(ordinary.overrides.font_size == 20)
+            assert(ordinary.overrides.window_padding.bottom == '8px')
+            local previous_syncs, previous_layouts = syncs, layouts
+            reload(drawer, nil)
+            assert(drawer.writes == 0 and syncs == previous_syncs and layouts == previous_layouts)
+            assert(drawer.overrides.font == 'original-font')
+            assert(drawer.overrides.font_rules == 'original-rules')
+            assert(drawer.overrides.window_frame == frame and drawer.overrides.window_padding == padding)
+            assert(drawer.overrides.font_size == 20)
+            "#,
+            &source[start..end]
+        );
+        mlua::Lua::new().load(&fixture).exec().unwrap();
+    }
+
+    #[test]
+    fn global_hotkey_padding_preserves_explicit_compact_padding() {
+        let source = "return {window_padding={left=21,right=22,top=23,bottom=24},macos_global_hotkey_padding={left='16px',right='16px',top='8px',bottom='8px'}}";
+        let hotkey = hotkey_fixture(source, &wezterm_dynamic::Value::Null, true);
+        let ordinary = hotkey_fixture(source, &wezterm_dynamic::Value::Null, false);
+        assert_hotkey_padding(&hotkey, [16.0, 16.0, 8.0, 8.0]);
+        assert_hotkey_padding(&ordinary, [21.0, 22.0, 23.0, 24.0]);
+    }
+
+    #[test]
+    fn global_hotkey_padding_accepts_custom_units_and_roundtrips() {
+        use wezterm_dynamic::{FromDynamic, ToDynamic, Value};
+
+        let mut padding = wezterm_dynamic::Object::default();
+        for (side, unit) in [
+            ("left", "2cell"),
+            ("right", "1%"),
+            ("top", "3pt"),
+            ("bottom", "0px"),
+        ] {
+            padding.insert(Value::String(side.into()), Value::String(unit.into()));
+        }
+        let mut fields = wezterm_dynamic::Object::default();
+        fields.insert(
+            Value::String("macos_global_hotkey_padding".into()),
+            Value::Object(padding),
+        );
+        let config =
+            super::Config::from_dynamic(&Value::Object(fields), Default::default()).unwrap();
+        let roundtrip =
+            super::Config::from_dynamic(&config.to_dynamic(), Default::default()).unwrap();
+        let context = crate::DimensionContext {
+            dpi: 192.0,
+            pixel_max: 800.0,
+            pixel_cell: 16.0,
+        };
+        for config in [config, roundtrip] {
+            let padding = config
+                .macos_global_hotkey_padding
+                .unwrap()
+                .resolve(&config.window_padding);
+            assert_eq!(padding.left.evaluate_as_pixels(context), 32.0);
+            assert_eq!(padding.right.evaluate_as_pixels(context), 8.0);
+            assert_eq!(padding.top.evaluate_as_pixels(context), 8.0);
+            assert_eq!(padding.bottom.evaluate_as_pixels(context), 0.0);
+            assert_eq!(
+                config.window_padding.to_dynamic(),
+                super::Config::default().window_padding.to_dynamic()
+            );
+        }
+    }
+
+    #[test]
+    fn global_hotkey_padding_partial_override_inherits_other_sides() {
+        use wezterm_dynamic::{FromDynamic, Value};
+        let defaults = super::Config::default().window_padding;
+        for side in ["left", "right", "top", "bottom"] {
+            let mut padding = wezterm_dynamic::Object::default();
+            padding.insert(Value::String(side.into()), Value::String("0px".into()));
+            let mut fields = wezterm_dynamic::Object::default();
+            fields.insert(
+                Value::String("macos_global_hotkey_padding".into()),
+                Value::Object(padding),
+            );
+            let config =
+                super::Config::from_dynamic(&Value::Object(fields), Default::default()).unwrap();
+            let context = crate::DimensionContext {
+                dpi: 96.0,
+                pixel_max: 800.0,
+                pixel_cell: 20.0,
+            };
+            let padding = config
+                .macos_global_hotkey_padding
+                .unwrap()
+                .resolve(&config.window_padding);
+            for (name, actual, default) in [
+                ("left", padding.left, defaults.left),
+                ("right", padding.right, defaults.right),
+                ("top", padding.top, defaults.top),
+                ("bottom", padding.bottom, defaults.bottom),
+            ] {
+                assert_eq!(
+                    actual.evaluate_as_pixels(context),
+                    if side == name {
+                        0.0
+                    } else {
+                        default.evaluate_as_pixels(context)
+                    },
+                    "overriding {side} changed {name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn half_intensity_font_rules_keep_named_faces() {
+        for family in [
+            "Sarasa Term Slab SC Light",
+            "JetBrains Mono Medium",
+            "JetBrains Mono Bold",
+        ] {
+            let mut config = super::Config::default();
+            config.font.font[0].family = family.to_string();
+            let computed = config.compute_extra_defaults(None);
+            for italic in [false, true] {
+                let rule = computed
+                    .font_rules
+                    .iter()
+                    .find(|rule| {
+                        rule.intensity == Some(wezterm_term::Intensity::Half)
+                            && rule.italic == Some(italic)
+                    })
+                    .expect("expected synthesized half-intensity rule");
+                let expected = if italic {
+                    config.font.make_italic()
+                } else {
+                    config.font.clone()
+                };
+                assert_eq!(
+                    rule.font, expected,
+                    "dim text must preserve the selected face for {family}, italic={italic}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn half_intensity_font_rules_keep_base_weight() {
@@ -2337,6 +3262,53 @@ mod tests {
             "expected exactly one file:// match in {text:?}, got {matches:?}",
         );
         matches.into_iter().next().unwrap().link.uri().to_string()
+    }
+
+    #[test]
+    fn file_hyperlink_starts_after_full_width_punctuation() {
+        assert_eq!(
+            file_uri("三种 agent：/private/tmp/a/m-three.png"),
+            "file:///private/tmp/a/m-three.png"
+        );
+        assert_eq!(
+            file_uri("路径：~/www/kaku/README.md"),
+            "file://~/www/kaku/README.md"
+        );
+        assert_eq!(
+            file_uri("（/private/tmp/a.png）"),
+            "file:///private/tmp/a.png"
+        );
+        assert_eq!(file_uri("「kaku/src/main.rs」"), "file://kaku/src/main.rs");
+        assert_eq!(
+            file_uri("改了，kaku/src/main.rs。"),
+            "file://kaku/src/main.rs"
+        );
+        let rules = default_hyperlink_rules();
+        for plain in ["支持中文/English", "截图在/private/tmp/a.png"] {
+            assert!(
+                Rule::match_hyperlinks(plain, &rules).is_empty(),
+                "{:?} must stay plain text",
+                plain
+            );
+        }
+    }
+
+    #[test]
+    fn two_paths_in_one_cjk_sentence_stay_two_links() {
+        let rules = default_hyperlink_rules();
+        for text in [
+            "（/tmp/a.png）和（/tmp/b.png）",
+            "截图：/tmp/a.png，/tmp/b.png",
+            "见「/tmp/a」和「/tmp/b」",
+        ] {
+            let uris: Vec<String> = Rule::match_hyperlinks(text, &rules)
+                .into_iter()
+                .map(|m| m.link.uri().to_string())
+                .collect();
+            assert_eq!(uris.len(), 2, "{:?} gave {:?}", text, uris);
+            assert!(uris[0].starts_with("file:///tmp/a"), "{:?}", uris);
+            assert!(uris[1].starts_with("file:///tmp/b"), "{:?}", uris);
+        }
     }
 
     #[test]
@@ -2540,6 +3512,51 @@ mod tests {
     }
 
     #[test]
+    fn password_prompts_keep_the_normal_cursor_by_default() {
+        assert!(!super::Config::default_config().detect_password_input);
+    }
+
+    #[test]
+    fn windows_only_keys_still_load() {
+        // Kaku dropped its Windows code; a kaku.lua shared with a Windows
+        // WezTerm setup may still set these, and must load with a warning
+        // rather than fail on unknown fields.
+        use std::collections::BTreeMap;
+        use wezterm_dynamic::{FromDynamic, FromDynamicOptions, UnknownFieldAction, Value};
+
+        let mut domain: BTreeMap<Value, Value> = BTreeMap::new();
+        domain.insert(
+            Value::String("name".to_string()),
+            Value::String("WSL:Ubuntu".to_string()),
+        );
+        let mut map: BTreeMap<Value, Value> = BTreeMap::new();
+        map.insert(
+            Value::String("wsl_domains".to_string()),
+            Value::Array(vec![Value::Object(domain.into())].into()),
+        );
+        map.insert(
+            Value::String("win32_system_backdrop".to_string()),
+            Value::String("Acrylic".to_string()),
+        );
+        map.insert(
+            Value::String("win32_acrylic_accent_color".to_string()),
+            Value::String("#282828".to_string()),
+        );
+        let result = super::Config::from_dynamic(
+            &Value::Object(map.into()),
+            FromDynamicOptions {
+                unknown_fields: UnknownFieldAction::Deny,
+                deprecated_fields: UnknownFieldAction::Warn,
+            },
+        );
+        assert!(
+            result.is_ok(),
+            "Windows-only keys must still load: {:?}",
+            result
+        );
+    }
+
+    #[test]
     fn smart_tab_mode_parses_snake_case_strings() {
         use wezterm_dynamic::{FromDynamic, FromDynamicOptions, Value};
 
@@ -2678,6 +3695,7 @@ mod tests {
         let config = super::Config::default();
 
         assert!(!config.tab_title_show_foreground_process);
+        assert!(!config.tab_title_use_pane_title);
     }
 
     #[test]
@@ -2980,10 +3998,6 @@ fn default_quit_when_all_windows_are_closed() -> bool {
     {
         false
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        true
-    }
 }
 
 fn default_alternate_buffer_wheel_scroll_speed() -> u8 {
@@ -3020,13 +4034,15 @@ fn default_update_interval() -> u64 {
 }
 
 fn default_prefer_egl() -> bool {
-    // MetalANGLE via EGL is the preferred path on macOS in general, but
-    // older Intel Macs can abort during startup inside the bundled ANGLE
-    // stack. Keep EGL opt-in there and preserve the safer CGL fallback.
+    // Kaku no longer bundles ANGLE: the copy inherited from WezTerm was
+    // x86_64-only, so Apple Silicon could never load it, and Intel Macs kept
+    // EGL opt-in because they aborted inside it. EGL is used only when a
+    // libEGL.dylib is found next to the executable, in Frameworks or on
+    // DYLD_LIBRARY_PATH; otherwise window creation falls back to CGL.
     if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
         return false;
     }
-    !cfg!(windows)
+    true
 }
 
 fn default_clean_exits() -> Vec<u32> {
@@ -3086,6 +4102,78 @@ pub struct WindowPadding {
     pub right: Dimension,
     #[dynamic(try_from = "crate::units::PixelUnit", default = "default_half_cell")]
     pub bottom: Dimension,
+}
+
+/// A missing side inherits the ordinary window's padding, including its unit.
+#[derive(Debug, Clone, Copy, Default, FromDynamic, ToDynamic)]
+pub struct HotkeyWindowPadding {
+    #[dynamic(try_from = "crate::units::OptPixelUnit", default)]
+    pub left: Option<Dimension>,
+    #[dynamic(try_from = "crate::units::OptPixelUnit", default)]
+    pub right: Option<Dimension>,
+    #[dynamic(try_from = "crate::units::OptPixelUnit", default)]
+    pub top: Option<Dimension>,
+    #[dynamic(try_from = "crate::units::OptPixelUnit", default)]
+    pub bottom: Option<Dimension>,
+}
+
+impl HotkeyWindowPadding {
+    pub fn resolve(&self, base: &WindowPadding) -> WindowPadding {
+        WindowPadding {
+            left: self.left.unwrap_or(base.left),
+            right: self.right.unwrap_or(base.right),
+            top: self.top.unwrap_or(base.top),
+            bottom: self.bottom.unwrap_or(base.bottom),
+        }
+    }
+}
+
+/// Only window appearance can be overridden; session and input settings stay shared.
+#[derive(Debug, Clone, Default, FromDynamic, ToDynamic)]
+pub struct MacosGlobalHotkeyAppearance {
+    #[dynamic(default)]
+    pub font: Option<TextStyle>,
+    #[dynamic(default)]
+    pub font_rules: Option<Vec<StyleRule>>,
+    #[dynamic(default)]
+    pub font_size: Option<f64>,
+    #[dynamic(default)]
+    pub line_height: Option<f64>,
+    #[dynamic(default)]
+    pub color_scheme: Option<String>,
+    #[dynamic(default)]
+    pub colors: Option<Palette>,
+    #[dynamic(default)]
+    pub window_background_opacity: Option<f32>,
+    #[dynamic(default)]
+    pub text_background_opacity: Option<f32>,
+    #[dynamic(default)]
+    pub macos_window_background_blur: Option<i64>,
+    #[dynamic(default)]
+    pub window_frame: Option<WindowFrameConfig>,
+    #[dynamic(default)]
+    pub enable_tab_bar: Option<bool>,
+    #[dynamic(default)]
+    pub hide_tab_bar_if_only_one_tab: Option<bool>,
+    #[dynamic(default)]
+    pub tab_bar_at_bottom: Option<bool>,
+    #[dynamic(default)]
+    pub use_fancy_tab_bar: Option<bool>,
+    #[dynamic(default)]
+    pub enable_scroll_bar: Option<bool>,
+}
+
+impl From<Option<MacosGlobalHotkeyAppearance>> for MacosGlobalHotkeyAppearance {
+    fn from(appearance: Option<Self>) -> Self {
+        appearance.unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, FromDynamic, ToDynamic)]
+pub enum MacosGlobalHotkeyMode {
+    #[default]
+    Drawer,
+    Ordinary,
 }
 
 impl Default for WindowPadding {
@@ -3258,11 +4346,7 @@ pub enum DroppedFileQuoting {
 
 impl Default for DroppedFileQuoting {
     fn default() -> Self {
-        if cfg!(windows) {
-            Self::Windows
-        } else {
-            Self::SpacesOnly
-        }
+        Self::SpacesOnly
     }
 }
 
@@ -3385,17 +4469,27 @@ pub enum ImePreeditRendering {
     /// IME preedit is rendered by WezTerm itself
     #[default]
     Builtin,
+    /// IME preedit shifts the rest of the row for display only.
+    BuiltinInsert,
     /// IME preedit is rendered by system
     System,
 }
 
+/// When an OSC 9 / OSC 777 notification becomes a system notification.
+/// The names and meanings come from WezTerm. The default is
+/// `SuppressFromFocusedWindow`, so a notification for the window you are
+/// looking at stays quiet; `AlwaysShow` shows it anyway (#630).
 #[derive(Debug, FromDynamic, ToDynamic, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NotificationHandling {
-    #[default]
+    /// Shown even while the window is focused.
     AlwaysShow,
     NeverShow,
+    /// Also shown for a pane that is not the focused one.
     SuppressFromFocusedPane,
+    /// Also shown for a tab that is not the active one.
     SuppressFromFocusedTab,
+    /// Shown while the window is in the background.
+    #[default]
     SuppressFromFocusedWindow,
 }
 
@@ -3441,6 +4535,33 @@ fn default_macos_global_hotkey() -> Option<KeyNoAction> {
         key: DeferredKeyCode::try_from("K").expect("default global hotkey key to parse"),
         mods: Modifiers::CTRL | Modifiers::ALT | Modifiers::SUPER,
     })
+}
+
+fn default_hotkey_height_percent() -> f64 {
+    100.0 / 3.0
+}
+
+fn validate_hotkey_height_percent(value: &f64) -> Result<(), String> {
+    if !value.is_finite() || *value <= 0.0 || *value > 100.0 {
+        Err(
+            "macos_global_hotkey_height_percent must be finite and greater than 0 through 100"
+                .into(),
+        )
+    } else {
+        Ok(())
+    }
+}
+
+fn default_hotkey_animation_duration_ms() -> u64 {
+    200
+}
+
+fn validate_hotkey_animation_duration_ms(value: &u64) -> Result<(), String> {
+    if *value > 10_000 {
+        Err("macos_global_hotkey_animation_duration_ms must not exceed 10000".into())
+    } else {
+        Ok(())
+    }
 }
 
 fn default_colr_rasterizer() -> FontRasterizerSelection {

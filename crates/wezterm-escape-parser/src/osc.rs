@@ -50,6 +50,8 @@ pub enum OperatingSystemCommand {
     ResetColors(Vec<u8>),
     RxvtExtension(Vec<String>),
     ConEmuProgress(Progress),
+    ProgramStatus(ProgramStatus),
+    ProgramResume(ProgramResume),
 
     Unspecified(Vec<Vec<u8>>),
 }
@@ -346,7 +348,19 @@ impl OperatingSystemCommand {
                         _ => {}
                     }
                 }
-                single_string!(SystemNotification)
+                if osc.len() < 2 {
+                    bail!("wrong param count");
+                }
+                // `9;<number>;...` is a ConEmu command (9;9 reports the cwd),
+                // not a message.
+                if osc.len() > 2 && !osc[1].is_empty() && osc[1].iter().all(u8::is_ascii_digit) {
+                    bail!("unsupported ConEmu OSC 9 command");
+                }
+                // Everything after `9;` is the message, semicolons included.
+                let body = osc[1..].join(&b';');
+                Ok(OperatingSystemCommand::SystemNotification(
+                    String::from_utf8(body)?,
+                ))
             }
             SetCurrentWorkingDirectory => single_string!(CurrentWorkingDirectory),
             ITermProprietary => {
@@ -361,6 +375,12 @@ impl OperatingSystemCommand {
             }
             FinalTermSemanticPrompt => self::FinalTermSemanticPrompt::parse(osc)
                 .map(OperatingSystemCommand::FinalTermSemanticPrompt),
+            ProgramStatus => {
+                self::ProgramStatus::parse(osc).map(OperatingSystemCommand::ProgramStatus)
+            }
+            ProgramResume => {
+                self::ProgramResume::parse(osc).map(OperatingSystemCommand::ProgramResume)
+            }
             ChangeColorNumber => Self::parse_change_color_number(osc),
             ResetColors => Self::parse_reset_colors(osc),
 
@@ -497,6 +517,10 @@ osc_entries!(
     RxvtProprietary = "777",
     FinalTermSemanticPrompt = "133",
     ITermProprietary = "1337",
+    /// See https://gist.github.com/mitchellh/7acae3abd8355c1c00287d67e96c913a
+    ProgramStatus = "7501",
+    /// See https://www.superlogical.com/rex/docs/build/program-resume/
+    ProgramResume = "7577",
     /// Here the "Sun" suffix comes from the table in
     /// <https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h3-Miscellaneous>
     /// that lays out various window related escape sequences.
@@ -610,6 +634,8 @@ impl Display for OperatingSystemCommand {
             ConEmuProgress(Progress::SetError(pct)) => write!(f, "9;4;2;{pct}")?,
             ConEmuProgress(Progress::SetIndeterminate) => write!(f, "9;4;3")?,
             ConEmuProgress(Progress::Paused) => write!(f, "9;4;4")?,
+            ProgramStatus(status) => status.fmt(f)?,
+            ProgramResume(resume) => resume.fmt(f)?,
         };
         // Use the longer form ST as neovim doesn't like the BEL version
         write!(f, "\x1b\\")?;
@@ -712,6 +738,10 @@ pub enum FinalTermSemanticPrompt {
     FreshLineAndStartPrompt {
         aid: Option<String>,
         cl: Option<FinalTermClick>,
+        /// Whether the shell redraws the whole prompt when the window is
+        /// resized. `redraw=0` (kitty) and `redraw=last` (Ghostty, for
+        /// bash) say it does not.
+        redraw: bool,
     },
 
     /// Denote the end of a command output and then perform FreshLine
@@ -720,8 +750,9 @@ pub enum FinalTermSemanticPrompt {
         cl: Option<FinalTermClick>,
     },
 
-    /// Start a prompt
-    StartPrompt(FinalTermPromptKind),
+    /// Start a prompt. The second field is the shell's `redraw` claim
+    /// when it states one, as on OSC 133;A.
+    StartPrompt(FinalTermPromptKind, Option<bool>),
 
     /// Mark the end of a prompt and the start of the user input.
     /// The terminal considers all subsequent output to be "user input"
@@ -781,6 +812,7 @@ impl FinalTermSemanticPrompt {
                     Some(&cl) => Some(cl.try_into()?),
                     None => None,
                 },
+                redraw: matches!(params.get("redraw"), None | Some(&"1")),
             });
         }
 
@@ -816,10 +848,13 @@ impl FinalTermSemanticPrompt {
         }
 
         if param == "P" {
-            return Ok(Self::StartPrompt(match params.get("k") {
-                Some(&cl) => cl.try_into()?,
-                None => FinalTermPromptKind::default(),
-            }));
+            return Ok(Self::StartPrompt(
+                match params.get("k") {
+                    Some(&cl) => cl.try_into()?,
+                    None => FinalTermPromptKind::default(),
+                },
+                params.get("redraw").map(|&redraw| redraw == "1"),
+            ));
         }
 
         bail!(
@@ -835,13 +870,16 @@ impl Display for FinalTermSemanticPrompt {
         write!(f, "133;")?;
         match self {
             Self::FreshLine => write!(f, "L")?,
-            Self::FreshLineAndStartPrompt { aid, cl } => {
+            Self::FreshLineAndStartPrompt { aid, cl, redraw } => {
                 write!(f, "A")?;
                 if let Some(aid) = aid {
                     write!(f, ";aid={}", aid)?;
                 }
                 if let Some(cl) = cl {
                     write!(f, ";cl={}", cl)?;
+                }
+                if !redraw {
+                    write!(f, ";redraw=0")?;
                 }
             }
             Self::MarkEndOfCommandWithFreshLine { aid, cl } => {
@@ -853,8 +891,11 @@ impl Display for FinalTermSemanticPrompt {
                     write!(f, ";cl={}", cl)?;
                 }
             }
-            Self::StartPrompt(kind) => {
+            Self::StartPrompt(kind, redraw) => {
                 write!(f, "P;k={}", kind)?;
+                if let Some(redraw) = redraw {
+                    write!(f, ";redraw={}", if *redraw { 1 } else { 0 })?;
+                }
             }
             Self::MarkEndOfPromptAndStartOfInputUntilNextMarker => write!(f, "B")?,
             Self::MarkEndOfPromptAndStartOfInputUntilEndOfLine => write!(f, "I")?,
@@ -885,6 +926,699 @@ pub enum Progress {
     SetError(u8),
     SetIndeterminate,
     Paused,
+}
+
+/// OSC 7501, the program status protocol: a program tells the terminal
+/// whether it is working, waiting on the user, done or failed.
+/// <https://gist.github.com/mitchellh/7acae3abd8355c1c00287d67e96c913a>
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProgramStatus {
+    /// `7501;?` asks whether the terminal reads reports; a terminal that
+    /// does answers with the same body.
+    Query,
+    Report(ProgramStatusReport),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgramState {
+    Idle,
+    Working,
+    Done,
+    Blocked,
+    Error,
+    Clear,
+}
+
+impl ProgramState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Working => "working",
+            Self::Done => "done",
+            Self::Blocked => "blocked",
+            Self::Error => "error",
+            Self::Clear => "clear",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgramBlockedKind {
+    Permission,
+    Question,
+    Auth,
+}
+
+impl ProgramBlockedKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Permission => "permission",
+            Self::Question => "question",
+            Self::Auth => "auth",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgramStatusReport {
+    pub state: ProgramState,
+    /// Slash separated record path; `None` is the root record.
+    pub id: Option<String>,
+    pub app: Option<String>,
+    pub kind: Option<ProgramBlockedKind>,
+    pub progress: Option<u8>,
+    /// Decoded from base64, free of control characters.
+    pub title: Option<String>,
+    /// Decoded from base64, free of control characters.
+    pub msg: Option<String>,
+}
+
+// Limits from the spec; a report that breaks one is discarded whole.
+const PROGRAM_STATUS_MAX_SEQUENCE: usize = 4096;
+const PROGRAM_STATUS_MAX_KEY: usize = 16;
+const PROGRAM_STATUS_MAX_APP: usize = 32;
+const PROGRAM_STATUS_MAX_ID: usize = 128;
+const PROGRAM_STATUS_MAX_ID_SEGMENT: usize = 32;
+const PROGRAM_STATUS_MAX_ID_DEPTH: usize = 8;
+const PROGRAM_STATUS_MAX_TITLE: (usize, usize) = (256, 192);
+const PROGRAM_STATUS_MAX_MSG: (usize, usize) = (2732, 2048);
+
+impl ProgramStatus {
+    fn parse(osc: &[&[u8]]) -> Result<Self> {
+        // Values never contain `;` (base64 has none), so a well formed
+        // sequence has exactly one parameter after the code.
+        ensure!(osc.len() == 2, "wrong param count");
+        let body = osc[1];
+        if body == b"?" {
+            return Ok(Self::Query);
+        }
+        // `ESC ] 7501 ;` plus a two byte ST frame the body.
+        ensure!(
+            body.len() + 9 <= PROGRAM_STATUS_MAX_SEQUENCE,
+            "program status too long"
+        );
+        let body = String::from_utf8(body.to_vec())?;
+
+        let mut state = None;
+        let mut id = None;
+        let mut app = None;
+        let mut kind = None;
+        let mut progress = None;
+        let mut title = None;
+        let mut msg = None;
+        for pair in body.split(':') {
+            // Malformed pairs and unknown keys are skipped; a repeated key
+            // keeps its last value.
+            let Some((key, value)) = pair.split_once('=') else {
+                continue;
+            };
+            let key = key.trim();
+            let value = value.trim();
+            if key.is_empty()
+                || key.len() > PROGRAM_STATUS_MAX_KEY
+                || !key.bytes().all(|b| b.is_ascii_lowercase())
+                || !value.bytes().all(|b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'_' | b'.' | b',' | b'+' | b'/' | b'=' | b'-')
+                })
+            {
+                continue;
+            }
+            match key {
+                "state" => state = Some(value),
+                "id" => id = Some(value),
+                "app" => app = Some(value),
+                "kind" => kind = Some(value),
+                "progress" => progress = Some(value),
+                "title" => title = Some(value),
+                "msg" => msg = Some(value),
+                _ => {}
+            }
+        }
+
+        let state = match state {
+            Some("idle") => ProgramState::Idle,
+            Some("working") => ProgramState::Working,
+            Some("done") => ProgramState::Done,
+            Some("blocked") => ProgramState::Blocked,
+            Some("error") => ProgramState::Error,
+            Some("clear") => ProgramState::Clear,
+            other => bail!("program status state {:?}", other),
+        };
+        let id = match id.filter(|id| !id.is_empty()) {
+            Some(id) => {
+                ensure!(
+                    id.len() <= PROGRAM_STATUS_MAX_ID,
+                    "program status id too long"
+                );
+                let mut depth = 0;
+                for segment in id.split('/') {
+                    depth += 1;
+                    ensure!(
+                        depth <= PROGRAM_STATUS_MAX_ID_DEPTH
+                            && is_program_status_name(segment, PROGRAM_STATUS_MAX_ID_SEGMENT),
+                        "program status id {:?}",
+                        id
+                    );
+                }
+                Some(id.to_string())
+            }
+            None => None,
+        };
+        let app = match app.filter(|app| !app.is_empty()) {
+            Some(app) => {
+                ensure!(
+                    is_program_status_name(app, PROGRAM_STATUS_MAX_APP),
+                    "program status app {:?}",
+                    app
+                );
+                Some(app.to_string())
+            }
+            None => None,
+        };
+        let kind = match (state, kind) {
+            (ProgramState::Blocked, Some("permission")) => Some(ProgramBlockedKind::Permission),
+            (ProgramState::Blocked, Some("question")) => Some(ProgramBlockedKind::Question),
+            (ProgramState::Blocked, Some("auth")) => Some(ProgramBlockedKind::Auth),
+            _ => None,
+        };
+        let progress = match state {
+            ProgramState::Working | ProgramState::Blocked => progress
+                .and_then(|p| p.parse::<u8>().ok())
+                .filter(|p| *p <= 100),
+            _ => None,
+        };
+        let title = decode_program_status_text(title, PROGRAM_STATUS_MAX_TITLE)?;
+        let msg = decode_program_status_text(msg, PROGRAM_STATUS_MAX_MSG)?;
+
+        Ok(Self::Report(ProgramStatusReport {
+            state,
+            id,
+            app,
+            kind,
+            progress,
+            title,
+            msg,
+        }))
+    }
+}
+
+fn is_program_status_name(s: &str, max: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'+' | b'-'))
+}
+
+fn decode_program_status_text(
+    value: Option<&str>,
+    (max_encoded, max_decoded): (usize, usize),
+) -> Result<Option<String>> {
+    use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+
+    let Some(value) = value.filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    ensure!(value.len() <= max_encoded, "program status text too long");
+    // Padding is optional in this protocol.
+    let bytes = GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+    )
+    .decode(value)
+    .map_err(|err| format_err!("program status base64: {:#}", err))?;
+    ensure!(bytes.len() <= max_decoded, "program status text too long");
+    let text = String::from_utf8(bytes)?;
+    ensure!(
+        !text.chars().any(char::is_control),
+        "program status text has a control character"
+    );
+    // Bidi overrides and invisible characters could make the text read as
+    // something else once it is shown, so drop them.
+    let text: String = text
+        .chars()
+        .filter(|c| {
+            !matches!(
+                c,
+                '\u{061c}'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2069}'
+                    | '\u{feff}'
+            )
+        })
+        .collect();
+    Ok((!text.is_empty()).then_some(text))
+}
+
+impl Display for ProgramStatus {
+    fn fmt(&self, f: &mut Formatter) -> FmtResult {
+        write!(f, "7501;")?;
+        let report = match self {
+            Self::Query => return write!(f, "?"),
+            Self::Report(report) => report,
+        };
+        write!(f, "state={}", report.state.as_str())?;
+        if let Some(id) = &report.id {
+            write!(f, ":id={}", id)?;
+        }
+        if let Some(app) = &report.app {
+            write!(f, ":app={}", app)?;
+        }
+        if let Some(kind) = report.kind {
+            write!(f, ":kind={}", kind.as_str())?;
+        }
+        if let Some(progress) = report.progress {
+            write!(f, ":progress={}", progress)?;
+        }
+        if let Some(title) = &report.title {
+            write!(f, ":title={}", base64_encode(title))?;
+        }
+        if let Some(msg) = &report.msg {
+            write!(f, ":msg={}", base64_encode(msg))?;
+        }
+        Ok(())
+    }
+}
+
+/// OSC 7577, the Program Resume Protocol: a program tells the terminal how
+/// to resume it after a restart, authenticated with a per-PTY token.
+/// <https://www.superlogical.com/rex/docs/build/program-resume/>
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProgramResume {
+    /// `7577;?` is reserved for future use; terminals MUST ignore it without
+    /// sending any reply.
+    Query,
+    /// A framed report ending with `:mac=<64 lowercase hex>`. Terminals MUST
+    /// verify `mac` (over `signed_body`) and `time` before looking at
+    /// `report`: MAC or time failures are ignored completely, while semantic
+    /// errors in `report` reject the report and clear records owned by
+    /// `owner_pid`.
+    Packet(ProgramResumePacket),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgramResumePacket {
+    /// Exact raw body bytes before the final `:mac=`, used to verify
+    /// `SHA-256(signed_body + ":" + OSC7577_TOKEN) == mac`.
+    pub signed_body: String,
+    /// 32-byte SHA-256 MAC decoded from the trailing `mac=<64 lowercase hex>`.
+    pub mac: [u8; 32],
+    /// Positive Unix timestamp in seconds if a valid `time=` key was present
+    /// (and no `time=` key was malformed or conflicting). `None` means the
+    /// report MUST be ignored.
+    pub time: Option<u64>,
+    /// Owning process ID if a single valid positive `pid=` key fitting in a
+    /// POSIX `pid_t` (`1..=i32::MAX`) was present.
+    pub owner_pid: Option<u32>,
+    /// Strict semantic parse result of `signed_body`.
+    pub report: core::result::Result<ProgramResumeReport, ProgramResumeRejectReason>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProgramResumeAction {
+    /// Resume command (`argv[0]` is a bare command name or absolute path) and
+    /// optional absolute working directory (`cwd`).
+    Resume {
+        argv: Vec<String>,
+        cwd: Option<String>,
+    },
+    /// `clear=1`: remove the matching record for `pid`.
+    Clear,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgramResumeReport {
+    pub pid: u32,
+    pub time: u64,
+    pub action: ProgramResumeAction,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgramResumeRejectReason {
+    MalformedPair,
+    DuplicateKey,
+    MissingPid,
+    InvalidPid,
+    MissingTime,
+    InvalidTime,
+    MissingAction,
+    ConflictingAction,
+    InvalidClear,
+    InvalidArgv,
+    TooManyArgs,
+    InvalidCwd,
+    InvalidNeed,
+    UnsupportedNeed,
+    InvalidBase64,
+    InvalidUtf8,
+    ControlCharacter,
+}
+
+/// Maximum full OSC 7577 sequence length accepted by the parser (well above
+/// the spec minimum of 2048 bytes). Sequences longer than this cannot be
+/// verified and are ignored.
+pub const PROGRAM_RESUME_MAX_SEQUENCE: usize = 16384;
+
+/// Maximum number of elements in `argv` (well above the spec minimum of 64).
+pub const PROGRAM_RESUME_MAX_ARGV: usize = 256;
+
+const PROGRAM_RESUME_SUPPORTED_KEYS: &[&str] =
+    &["pid", "time", "mac", "argv", "cwd", "clear", "need"];
+
+/// Check whether a decoded string is free of OSC 7577 disallowed control
+/// characters (`U+0000..=U+001F`, `U+007F`, `U+0080..=U+009F`).
+pub fn is_valid_program_resume_text(s: &str) -> bool {
+    !s.chars()
+        .any(|c| matches!(c as u32, 0x00..=0x1F | 0x7F..=0x9F))
+}
+
+/// Check whether `arg0` is a valid OSC 7577 executable name: either a bare
+/// command name (not empty, not `.` or `..`, not starting with `-`, no `/`)
+/// or an absolute POSIX path (starts with `/`, not `/` or ending with `/`).
+pub fn is_valid_program_resume_argv0(arg0: &str) -> bool {
+    if arg0.is_empty() || !is_valid_program_resume_text(arg0) {
+        return false;
+    }
+    if arg0.contains('/') {
+        arg0.starts_with('/') && arg0.len() > 1 && !arg0.ends_with('/')
+    } else {
+        !arg0.starts_with('-') && arg0 != "." && arg0 != ".."
+    }
+}
+
+/// Check whether `cwd` is a valid OSC 7577 absolute working directory.
+pub fn is_valid_program_resume_cwd(cwd: &str) -> bool {
+    !cwd.is_empty() && cwd.starts_with('/') && is_valid_program_resume_text(cwd)
+}
+
+fn parse_program_resume_positive_u64(s: &str) -> Option<u64> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || !matches!(bytes[0], b'1'..=b'9') {
+        return None;
+    }
+    if !bytes[1..].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let val = s.parse::<u64>().ok()?;
+    if val > i64::MAX as u64 {
+        return None;
+    }
+    Some(val)
+}
+
+fn parse_program_resume_pid(s: &str) -> Option<u32> {
+    let val = parse_program_resume_positive_u64(s)?;
+    if val == 0 || val > i32::MAX as u64 {
+        return None;
+    }
+    Some(val as u32)
+}
+
+fn is_program_resume_key(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase())
+}
+
+fn is_program_resume_value(s: &str) -> bool {
+    s.bytes().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b',' | b'+' | b'/' | b'=' | b'-')
+    })
+}
+
+fn decode_program_resume_b64(
+    encoded: &str,
+) -> core::result::Result<String, ProgramResumeRejectReason> {
+    use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+
+    // Spec: "Padding is optional. An element that has padding MUST have the
+    // correct amount." `Indifferent` accepts partial padding like `YQ=`, so
+    // pick strict canonical padding whenever `=` appears and no padding
+    // otherwise.
+    let padding_mode = if encoded.contains('=') {
+        DecodePaddingMode::RequireCanonical
+    } else {
+        DecodePaddingMode::RequireNone
+    };
+    let bytes = GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        GeneralPurposeConfig::new().with_decode_padding_mode(padding_mode),
+    )
+    .decode(encoded)
+    .map_err(|_| ProgramResumeRejectReason::InvalidBase64)?;
+    let text = String::from_utf8(bytes).map_err(|_| ProgramResumeRejectReason::InvalidUtf8)?;
+    if !is_valid_program_resume_text(&text) {
+        return Err(ProgramResumeRejectReason::ControlCharacter);
+    }
+    Ok(text)
+}
+
+fn parse_program_resume_mac(mac_hex: &str) -> Option<[u8; 32]> {
+    if mac_hex.len() != 64
+        || !mac_hex
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    hex::decode_to_slice(mac_hex, &mut out).ok()?;
+    Some(out)
+}
+
+fn extract_program_resume_envelope_fields(signed_body: &str) -> (Option<u64>, Option<u32>) {
+    let mut time_val: Option<u64> = None;
+    let mut time_invalid = false;
+    let mut pid_val: Option<u32> = None;
+    let mut pid_count = 0usize;
+    let mut pid_invalid = false;
+
+    for pair in signed_body.split(':') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        match key {
+            "time" => match parse_program_resume_positive_u64(value) {
+                Some(t) => {
+                    if let Some(prev) = time_val {
+                        if prev != t {
+                            time_invalid = true;
+                        }
+                    } else {
+                        time_val = Some(t);
+                    }
+                }
+                None => time_invalid = true,
+            },
+            "pid" => {
+                pid_count += 1;
+                match parse_program_resume_pid(value) {
+                    Some(p) => pid_val = Some(p),
+                    None => pid_invalid = true,
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let time = if time_invalid { None } else { time_val };
+    let owner_pid = if pid_count == 1 && !pid_invalid {
+        pid_val
+    } else {
+        None
+    };
+    (time, owner_pid)
+}
+
+fn parse_program_resume_report(
+    signed_body: &str,
+) -> core::result::Result<ProgramResumeReport, ProgramResumeRejectReason> {
+    use alloc::collections::BTreeSet;
+
+    let mut seen_keys: BTreeSet<&str> = BTreeSet::new();
+    let mut pid: Option<&str> = None;
+    let mut time: Option<&str> = None;
+    let mut argv: Option<&str> = None;
+    let mut cwd: Option<&str> = None;
+    let mut clear: Option<&str> = None;
+    let mut need: Option<&str> = None;
+
+    for pair in signed_body.split(':') {
+        let Some((key, value)) = pair.split_once('=') else {
+            return Err(ProgramResumeRejectReason::MalformedPair);
+        };
+        if !is_program_resume_key(key) || !is_program_resume_value(value) {
+            return Err(ProgramResumeRejectReason::MalformedPair);
+        }
+        if key == "mac" || !seen_keys.insert(key) {
+            return Err(ProgramResumeRejectReason::DuplicateKey);
+        }
+        match key {
+            "pid" => pid = Some(value),
+            "time" => time = Some(value),
+            "argv" => argv = Some(value),
+            "cwd" => cwd = Some(value),
+            "clear" => clear = Some(value),
+            "need" => need = Some(value),
+            _ => {}
+        }
+    }
+
+    let pid = match pid {
+        Some(raw) => parse_program_resume_pid(raw).ok_or(ProgramResumeRejectReason::InvalidPid)?,
+        None => return Err(ProgramResumeRejectReason::MissingPid),
+    };
+    let time = match time {
+        Some(raw) => {
+            parse_program_resume_positive_u64(raw).ok_or(ProgramResumeRejectReason::InvalidTime)?
+        }
+        None => return Err(ProgramResumeRejectReason::MissingTime),
+    };
+
+    if let Some(need_raw) = need {
+        if need_raw.is_empty() {
+            return Err(ProgramResumeRejectReason::InvalidNeed);
+        }
+        for req_key in need_raw.split(',') {
+            if !is_program_resume_key(req_key) {
+                return Err(ProgramResumeRejectReason::InvalidNeed);
+            }
+            if !PROGRAM_RESUME_SUPPORTED_KEYS.contains(&req_key) {
+                return Err(ProgramResumeRejectReason::UnsupportedNeed);
+            }
+        }
+    }
+
+    let decoded_cwd = match cwd {
+        Some(raw) => {
+            if raw.is_empty() {
+                return Err(ProgramResumeRejectReason::InvalidCwd);
+            }
+            let dir = decode_program_resume_b64(raw)?;
+            if !is_valid_program_resume_cwd(&dir) {
+                return Err(ProgramResumeRejectReason::InvalidCwd);
+            }
+            Some(dir)
+        }
+        None => None,
+    };
+
+    let action = match (argv, clear) {
+        (Some(_), Some(_)) => return Err(ProgramResumeRejectReason::ConflictingAction),
+        (None, None) => return Err(ProgramResumeRejectReason::MissingAction),
+        (None, Some(raw)) => {
+            if raw != "1" {
+                return Err(ProgramResumeRejectReason::InvalidClear);
+            }
+            ProgramResumeAction::Clear
+        }
+        (Some(raw), None) => {
+            if raw.is_empty() {
+                return Err(ProgramResumeRejectReason::InvalidArgv);
+            }
+            let mut decoded_argv = Vec::new();
+            for (idx, elem) in raw.split(',').enumerate() {
+                if decoded_argv.len() >= PROGRAM_RESUME_MAX_ARGV {
+                    return Err(ProgramResumeRejectReason::TooManyArgs);
+                }
+                if elem.is_empty() {
+                    if idx == 0 {
+                        return Err(ProgramResumeRejectReason::InvalidArgv);
+                    }
+                    decoded_argv.push(String::new());
+                    continue;
+                }
+                let arg = decode_program_resume_b64(elem)?;
+                if idx == 0 && !is_valid_program_resume_argv0(&arg) {
+                    return Err(ProgramResumeRejectReason::InvalidArgv);
+                }
+                decoded_argv.push(arg);
+            }
+            if decoded_argv.is_empty() {
+                return Err(ProgramResumeRejectReason::InvalidArgv);
+            }
+            ProgramResumeAction::Resume {
+                argv: decoded_argv,
+                cwd: decoded_cwd,
+            }
+        }
+    };
+
+    Ok(ProgramResumeReport { pid, time, action })
+}
+
+// Kaku only reads reports; the encoder exists for the round-trip tests.
+#[cfg(test)]
+impl ProgramResumeReport {
+    /// Encode this report's canonical body prior to `:mac=<hex>`.
+    pub fn encode_signed_body(&self) -> String {
+        let mut out = format!("pid={}:time={}", self.pid, self.time);
+        match &self.action {
+            ProgramResumeAction::Clear => {
+                out.push_str(":clear=1");
+            }
+            ProgramResumeAction::Resume { argv, cwd } => {
+                out.push_str(":argv=");
+                for (idx, arg) in argv.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    if !arg.is_empty() {
+                        out.push_str(&base64_encode(arg));
+                    }
+                }
+                if let Some(dir) = cwd {
+                    out.push_str(":cwd=");
+                    out.push_str(&base64_encode(dir));
+                }
+            }
+        }
+        out
+    }
+}
+
+impl ProgramResume {
+    fn parse(osc: &[&[u8]]) -> Result<Self> {
+        ensure!(osc.len() == 2, "wrong param count");
+        let body = osc[1];
+        if body == b"?" {
+            return Ok(Self::Query);
+        }
+        // `ESC ] 7577 ;` (7 bytes) plus a 2-byte ST (`ESC \`) frame the body.
+        ensure!(
+            body.len() + 9 <= PROGRAM_RESUME_MAX_SEQUENCE,
+            "program resume too long"
+        );
+        ensure!(body.is_ascii(), "program resume non-ascii");
+        let body_str = str::from_utf8(body)?;
+        let Some((signed_body, mac_hex)) = body_str.rsplit_once(":mac=") else {
+            bail!("program resume missing trailing mac");
+        };
+        ensure!(!signed_body.is_empty(), "program resume empty body");
+        let Some(mac) = parse_program_resume_mac(mac_hex) else {
+            bail!("program resume invalid mac");
+        };
+        let (time, owner_pid) = extract_program_resume_envelope_fields(signed_body);
+        let report = parse_program_resume_report(signed_body);
+        Ok(Self::Packet(ProgramResumePacket {
+            signed_body: signed_body.to_string(),
+            mac,
+            time,
+            owner_pid,
+            report,
+        }))
+    }
+}
+
+impl Display for ProgramResume {
+    fn fmt(&self, f: &mut Formatter) -> FmtResult {
+        write!(f, "7577;")?;
+        match self {
+            Self::Query => write!(f, "?"),
+            Self::Packet(packet) => {
+                write!(f, "{}:mac={}", packet.signed_body, hex::encode(packet.mac))
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1484,6 +2218,27 @@ mod test {
             Hyperlink::parse(&[b"8", b"", b"x"]).unwrap(),
             Some(Hyperlink::new("x"))
         );
+
+        // `;` is valid in a URI, so everything after the params is the URI
+        assert_eq!(
+            parse(
+                &["8", "", "https://example.com/a", "b", "c=d"],
+                "\x1b]8;;https://example.com/a;b;c=d\x1b\\"
+            ),
+            OperatingSystemCommand::SetHyperlink(Some(Hyperlink::new(
+                "https://example.com/a;b;c=d"
+            )))
+        );
+        assert_eq!(
+            parse(
+                &["8", "id=foo", "data:text/plain", "base64,aGk="],
+                "\x1b]8;id=foo;data:text/plain;base64,aGk=\x1b\\"
+            ),
+            OperatingSystemCommand::SetHyperlink(Some(Hyperlink::new_with_id(
+                "data:text/plain;base64,aGk=",
+                "foo"
+            )))
+        );
     }
 
     #[test]
@@ -1557,34 +2312,50 @@ mod test {
         assert_eq!(
             parse(&["133", "P"], "\x1b]133;P;k=i\x1b\\"),
             OperatingSystemCommand::FinalTermSemanticPrompt(FinalTermSemanticPrompt::StartPrompt(
-                FinalTermPromptKind::Initial
+                FinalTermPromptKind::Initial,
+                None
             ))
         );
 
         assert_eq!(
             parse(&["133", "P", "k=i"], "\x1b]133;P;k=i\x1b\\"),
             OperatingSystemCommand::FinalTermSemanticPrompt(FinalTermSemanticPrompt::StartPrompt(
-                FinalTermPromptKind::Initial
+                FinalTermPromptKind::Initial,
+                None
             ))
         );
 
         assert_eq!(
             parse(&["133", "P", "k=r"], "\x1b]133;P;k=r\x1b\\"),
             OperatingSystemCommand::FinalTermSemanticPrompt(FinalTermSemanticPrompt::StartPrompt(
-                FinalTermPromptKind::RightSide
+                FinalTermPromptKind::RightSide,
+                None
             ))
         );
 
         assert_eq!(
             parse(&["133", "P", "k=c"], "\x1b]133;P;k=c\x1b\\"),
             OperatingSystemCommand::FinalTermSemanticPrompt(FinalTermSemanticPrompt::StartPrompt(
-                FinalTermPromptKind::Continuation
+                FinalTermPromptKind::Continuation,
+                None
             ))
         );
         assert_eq!(
             parse(&["133", "P", "k=s"], "\x1b]133;P;k=s\x1b\\"),
             OperatingSystemCommand::FinalTermSemanticPrompt(FinalTermSemanticPrompt::StartPrompt(
-                FinalTermPromptKind::Secondary
+                FinalTermPromptKind::Secondary,
+                None
+            ))
+        );
+
+        assert_eq!(
+            parse(
+                &["133", "P", "k=i", "redraw=1"],
+                "\x1b]133;P;k=i;redraw=1\x1b\\"
+            ),
+            OperatingSystemCommand::FinalTermSemanticPrompt(FinalTermSemanticPrompt::StartPrompt(
+                FinalTermPromptKind::Initial,
+                Some(true)
             ))
         );
 
@@ -1682,6 +2453,21 @@ mod test {
                 FinalTermSemanticPrompt::FreshLineAndStartPrompt {
                     aid: Some("12".to_owned()),
                     cl: Some(FinalTermClick::SmartVertical),
+                    redraw: true,
+                }
+            ),
+        );
+
+        assert_eq!(
+            parse(
+                &["133", "A", "aid=12", "redraw=0"],
+                "\x1b]133;A;aid=12;redraw=0\x1b\\"
+            ),
+            OperatingSystemCommand::FinalTermSemanticPrompt(
+                FinalTermSemanticPrompt::FreshLineAndStartPrompt {
+                    aid: Some("12".to_owned()),
+                    cl: None,
+                    redraw: false,
                 }
             ),
         );
@@ -1700,6 +2486,398 @@ mod test {
                 "the tea is ready".into()
             ]),
         )
+    }
+
+    #[test]
+    fn notification_body_keeps_semicolons() {
+        // iTerm2 treats everything after `9;` as the message. Splitting on `;`
+        // used to make these "wrong param count" and drop the notification.
+        assert_eq!(
+            parse(
+                &["9", "Build done", " 3 warnings"],
+                "\x1b]9;Build done; 3 warnings\x1b\\"
+            ),
+            OperatingSystemCommand::SystemNotification("Build done; 3 warnings".into())
+        );
+        // ConEmu's numbered OSC 9 commands (9;9 is the working directory) are
+        // not notifications.
+        assert!(matches!(
+            OperatingSystemCommand::parse(&[b"9", b"9", b"/Users/me"]),
+            OperatingSystemCommand::Unspecified(_)
+        ));
+        assert!(matches!(
+            OperatingSystemCommand::parse(&[b"9", b"4", b"7"]),
+            OperatingSystemCommand::Unspecified(_)
+        ));
+    }
+
+    #[test]
+    fn program_status_trims_pair_whitespace() {
+        assert_eq!(
+            OperatingSystemCommand::parse(&[
+                b"7501",
+                b" state = done : app = claude-code : msg = SGk= "
+            ]),
+            OperatingSystemCommand::parse(&[b"7501", b"state=done:app=claude-code:msg=SGk="])
+        );
+    }
+
+    #[test]
+    fn program_status_skips_malformed_optional_pairs() {
+        for body in [
+            "state=done:app=bad@name",
+            "state=done:app=claude code",
+            "state=done:msg=!!!",
+            "state=done:kind=bad@kind",
+            "state=done:progress=4@0",
+            "state=done:title=!!!",
+            "state=done:id=bad@id",
+            "state=done:state=bad@state",
+        ] {
+            assert_eq!(
+                OperatingSystemCommand::parse(&[b"7501", body.as_bytes()]),
+                OperatingSystemCommand::parse(&[b"7501", b"state=done"]),
+                "{body}"
+            );
+        }
+        assert_eq!(
+            OperatingSystemCommand::parse(&[b"7501", b"state=done:app=claude-code:app=bad@name"]),
+            OperatingSystemCommand::parse(&[b"7501", b"state=done:app=claude-code"])
+        );
+    }
+
+    #[test]
+    fn program_status() {
+        assert_eq!(
+            parse(&["7501", "?"], "\x1b]7501;?\x1b\\"),
+            OperatingSystemCommand::ProgramStatus(ProgramStatus::Query)
+        );
+        // Unknown keys and malformed pairs are skipped, the last repeated
+        // key wins, and base64 padding is optional.
+        assert_eq!(
+            parse(
+                &[
+                    "7501",
+                    "state=working:junk:future=1:state=blocked:app=claude-code:kind=question:progress=40:msg=SGk"
+                ],
+                "\x1b]7501;state=blocked:app=claude-code:kind=question:progress=40:msg=SGk=\x1b\\"
+            ),
+            OperatingSystemCommand::ProgramStatus(ProgramStatus::Report(ProgramStatusReport {
+                state: ProgramState::Blocked,
+                id: None,
+                app: Some("claude-code".into()),
+                kind: Some(ProgramBlockedKind::Question),
+                progress: Some(40),
+                title: None,
+                msg: Some("Hi".into()),
+            }))
+        );
+        // kind only belongs to blocked.
+        assert_eq!(
+            parse(
+                &["7501", "state=done:id=build/test:kind=auth"],
+                "\x1b]7501;state=done:id=build/test\x1b\\"
+            ),
+            OperatingSystemCommand::ProgramStatus(ProgramStatus::Report(ProgramStatusReport {
+                state: ProgramState::Done,
+                id: Some("build/test".into()),
+                app: None,
+                kind: None,
+                progress: None,
+                title: None,
+                msg: None,
+            }))
+        );
+
+        let rejected = |body: &str| {
+            matches!(
+                OperatingSystemCommand::parse(&[b"7501", body.as_bytes()]),
+                OperatingSystemCommand::Unspecified(_)
+            )
+        };
+        // No state, or one this version does not know.
+        assert!(rejected("app=claude-code"));
+        assert!(rejected("state=sleeping"));
+        // A control character ("a\x1bb") or broken base64 in the text.
+        assert!(rejected("state=done:msg=YRti"));
+        assert!(rejected("state=done:msg=A"));
+        // Structurally invalid names or reports over the limits.
+        assert!(rejected(&format!("state=done:app={}", "a".repeat(33))));
+        assert!(rejected("state=done:id=a//b"));
+        assert!(rejected(&format!("state=done:id={}", ["a"; 9].join("/"))));
+        assert!(rejected(&format!("state=done:msg={}", "QUFB".repeat(684))));
+        // A `;` makes a second parameter, which the protocol never produces.
+        assert!(matches!(
+            OperatingSystemCommand::parse(&[b"7501", b"state=done", b"x"]),
+            OperatingSystemCommand::Unspecified(_)
+        ));
+
+        // Bidi overrides are removed from displayed text ("a\u{202e}b").
+        assert!(matches!(
+            OperatingSystemCommand::parse(&[b"7501", b"state=done:title=YeKArmI"]),
+            OperatingSystemCommand::ProgramStatus(ProgramStatus::Report(ProgramStatusReport {
+                title: Some(ref title),
+                ..
+            })) if title == "ab"
+        ));
+    }
+
+    #[test]
+    fn program_resume_valid_spec_examples_and_round_trip() {
+        // Reserved query `?` parses as Query and round-trips.
+        assert_eq!(
+            parse(&["7577", "?"], "\x1b]7577;?\x1b\\"),
+            OperatingSystemCommand::ProgramResume(ProgramResume::Query)
+        );
+
+        // Spec example 1: Neovim report
+        let nvim_body = "pid=74877:time=1795543200:argv=bnZpbQ==,LVM=,L2hvbWUvdXNlci8ubG9jYWwvc3RhdGUvbnZpbS9zZXNzaW9ucy84ZjJjMWQudmlt:mac=9dbb99bfb856749a87563839d7ce9062818d78cf25909db93f309e0cd3b1909b";
+        let nvim = parse(
+            &["7577", nvim_body],
+            &format!("\x1b]7577;{nvim_body}\x1b\\"),
+        );
+        let OperatingSystemCommand::ProgramResume(ProgramResume::Packet(pkt)) = nvim else {
+            panic!("expected ProgramResume packet");
+        };
+        assert_eq!(pkt.time, Some(1795543200));
+        assert_eq!(pkt.owner_pid, Some(74877));
+        let report = pkt.report.expect("valid nvim report");
+        assert_eq!(
+            report,
+            ProgramResumeReport {
+                pid: 74877,
+                time: 1795543200,
+                action: ProgramResumeAction::Resume {
+                    argv: vec![
+                        "nvim".into(),
+                        "-S".into(),
+                        "/home/user/.local/state/nvim/sessions/8f2c1d.vim".into(),
+                    ],
+                    cwd: None,
+                },
+            }
+        );
+        assert_eq!(report.encode_signed_body(), pkt.signed_body);
+
+        // Spec example 2: Neovim clear
+        let clear_body = "pid=74877:time=1795543200:clear=1:mac=c30603369f98fef581a4098be889175b0c74f0641e49f8b25f4326cb38f97c93";
+        let clear = parse(
+            &["7577", clear_body],
+            &format!("\x1b]7577;{clear_body}\x1b\\"),
+        );
+        let OperatingSystemCommand::ProgramResume(ProgramResume::Packet(pkt)) = clear else {
+            panic!("expected clear packet");
+        };
+        assert_eq!(
+            pkt.report,
+            Ok(ProgramResumeReport {
+                pid: 74877,
+                time: 1795543200,
+                action: ProgramResumeAction::Clear,
+            })
+        );
+        assert_eq!(pkt.report.unwrap().encode_signed_body(), pkt.signed_body);
+
+        // Spec example 3: lazygit with cwd
+        let lg_body = "pid=74877:time=1795543200:argv=bGF6eWdpdA==:cwd=L2hvbWUvdXNlci9zcmMvcHJvamVjdA==:mac=35cb909805c380336efd3689a125acc774a9dec8422a1d21492ebec06ca758e1";
+        let lg = parse(&["7577", lg_body], &format!("\x1b]7577;{lg_body}\x1b\\"));
+        let OperatingSystemCommand::ProgramResume(ProgramResume::Packet(pkt)) = lg else {
+            panic!("expected lazygit packet");
+        };
+        assert_eq!(
+            pkt.report,
+            Ok(ProgramResumeReport {
+                pid: 74877,
+                time: 1795543200,
+                action: ProgramResumeAction::Resume {
+                    argv: vec!["lazygit".into()],
+                    cwd: Some("/home/user/src/project".into()),
+                },
+            })
+        );
+
+        // Spec example 4: wrapper script, unpadded base64, empty non-first arg, unknown key, supported need
+        let mac = "a".repeat(64);
+        let body = format!(
+            "time=1795543200:future=abc:need=argv,cwd:argv=bnZpbQ,,LVM:cwd=L3RtcA:pid=90412:mac={mac}"
+        );
+        let OperatingSystemCommand::ProgramResume(ProgramResume::Packet(pkt)) =
+            OperatingSystemCommand::parse(&[b"7577", body.as_bytes()])
+        else {
+            panic!("expected packet");
+        };
+        assert_eq!(
+            pkt.report,
+            Ok(ProgramResumeReport {
+                pid: 90412,
+                time: 1795543200,
+                action: ProgramResumeAction::Resume {
+                    argv: vec!["nvim".into(), "".into(), "-S".into()],
+                    cwd: Some("/tmp".into()),
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn program_resume_ignored_and_rejected_cases() {
+        let mac = "a".repeat(64);
+
+        // Ignored at framing level (become Unspecified so mux never touches records):
+        // - no mac
+        // - mac not last
+        // - uppercase hex in mac
+        // - short mac
+        // - extra `;` parameter
+        // - over max sequence length
+        for bad in [
+            "pid=74877:time=1795543200:argv=bnZpbQ==".to_string(),
+            format!("mac={mac}:pid=74877:time=1795543200:argv=bnZpbQ=="),
+            format!(
+                "pid=74877:time=1795543200:argv=bnZpbQ==:mac={}",
+                "A".repeat(64)
+            ),
+            "pid=74877:time=1795543200:argv=bnZpbQ==:mac=deadbeef".to_string(),
+            format!(":mac={mac}"),
+            format!(
+                "pid=74877:time=1795543200:argv={}:mac={mac}",
+                "QUFB".repeat(5000)
+            ),
+        ] {
+            assert!(
+                matches!(
+                    OperatingSystemCommand::parse(&[b"7577", bad.as_bytes()]),
+                    OperatingSystemCommand::Unspecified(_)
+                ),
+                "expected Unspecified for {bad}"
+            );
+        }
+        assert!(matches!(
+            OperatingSystemCommand::parse(&[
+                b"7577",
+                format!("pid=74877:time=1795543200:argv=bnZpbQ==:mac={mac}").as_bytes(),
+                b"extra"
+            ]),
+            OperatingSystemCommand::Unspecified(_)
+        ));
+
+        // Framed packet with missing or unrepresentable time -> time is None (ignored by mux)
+        for no_time in [
+            format!("pid=74877:argv=bnZpbQ==:mac={mac}"),
+            format!("pid=74877:time=0:argv=bnZpbQ==:mac={mac}"),
+            format!("pid=74877:time=99999999999999999999999:argv=bnZpbQ==:mac={mac}"),
+            format!("pid=74877:time=0123:argv=bnZpbQ==:mac={mac}"),
+        ] {
+            let OperatingSystemCommand::ProgramResume(ProgramResume::Packet(pkt)) =
+                OperatingSystemCommand::parse(&[b"7577", no_time.as_bytes()])
+            else {
+                panic!("expected packet for {no_time}");
+            };
+            assert_eq!(pkt.time, None, "expected no usable time for {no_time}");
+        }
+
+        // Authenticated semantic rejections (preserve owner_pid so mux clears its records):
+        let expect_reject = |body: &str, expected: ProgramResumeRejectReason| {
+            let full = format!("{body}:mac={mac}");
+            let OperatingSystemCommand::ProgramResume(ProgramResume::Packet(pkt)) =
+                OperatingSystemCommand::parse(&[b"7577", full.as_bytes()])
+            else {
+                panic!("expected packet for {body}");
+            };
+            assert_eq!(pkt.owner_pid, Some(74877), "owner_pid for {body}");
+            assert_eq!(pkt.report, Err(expected), "reason for {body}");
+        };
+
+        // Spec invalid reports table:
+        expect_reject(
+            "pid=74877:time=1795543200:argv=Li9ydW4uc2g=", // ./run.sh
+            ProgramResumeRejectReason::InvalidArgv,
+        );
+        expect_reject(
+            "pid=74877:time=1795543200:argv=bnZpbQ==:clear=1",
+            ProgramResumeRejectReason::ConflictingAction,
+        );
+        expect_reject(
+            "pid=74877:time=1795543200:argv=bnZpbQ==:cwd=cHJvamVjdA==", // project
+            ProgramResumeRejectReason::InvalidCwd,
+        );
+        expect_reject(
+            "pid=74877:time=1795543200:argv=bnZpbQ==:need=later",
+            ProgramResumeRejectReason::UnsupportedNeed,
+        );
+
+        // Additional strict rules:
+        expect_reject(
+            "pid=74877:time=1795543200:argv=",
+            ProgramResumeRejectReason::InvalidArgv,
+        );
+        expect_reject(
+            "pid=74877:time=1795543200:argv=,LVM=", // empty first arg
+            ProgramResumeRejectReason::InvalidArgv,
+        );
+        expect_reject(
+            "pid=74877:time=1795543200:argv=LW52aW0=", // -nvim
+            ProgramResumeRejectReason::InvalidArgv,
+        );
+        expect_reject(
+            "pid=74877:time=1795543200:argv=Lg==", // .
+            ProgramResumeRejectReason::InvalidArgv,
+        );
+        expect_reject(
+            "pid=74877:time=1795543200:argv=Li4=", // ..
+            ProgramResumeRejectReason::InvalidArgv,
+        );
+        expect_reject(
+            "pid=74877:time=1795543200:argv=Lw==", // /
+            ProgramResumeRejectReason::InvalidArgv,
+        );
+        expect_reject(
+            "pid=74877:time=1795543200:argv=L3Vzci9iaW4v", // /usr/bin/
+            ProgramResumeRejectReason::InvalidArgv,
+        );
+        expect_reject(
+            "pid=74877:time=1795543200:clear=0",
+            ProgramResumeRejectReason::InvalidClear,
+        );
+        expect_reject(
+            "pid=74877:time=1795543200",
+            ProgramResumeRejectReason::MissingAction,
+        );
+        expect_reject(
+            "pid=74877:time=1795543200:argv=bnZpbQ==:argv=bGF6eWdpdA==",
+            ProgramResumeRejectReason::DuplicateKey,
+        );
+        expect_reject(
+            "pid=74877:time=1795543200:mac=1234:argv=bnZpbQ==",
+            ProgramResumeRejectReason::DuplicateKey,
+        );
+        expect_reject(
+            "pid=74877:time=1795543200:badpair:argv=bnZpbQ==",
+            ProgramResumeRejectReason::MalformedPair,
+        );
+        expect_reject(
+            "pid=74877:time=1795543200:argv=YQ=", // wrong base64 padding (1 = instead of ==)
+            ProgramResumeRejectReason::InvalidBase64,
+        );
+        expect_reject(
+            "pid=74877:time=1795543200:argv=bnZpbQ==,YRti", // contains ESC (0x1b)
+            ProgramResumeRejectReason::ControlCharacter,
+        );
+        expect_reject(
+            "pid=74877:time=1795543200:argv=bnZpbQ==,YQo=", // contains newline (0x0a)
+            ProgramResumeRejectReason::ControlCharacter,
+        );
+        expect_reject(
+            "pid=74877:time=1795543200:argv=bnZpbQ==,/w==", // invalid UTF-8 (0xff)
+            ProgramResumeRejectReason::InvalidUtf8,
+        );
+        expect_reject(
+            &format!(
+                "pid=74877:time=1795543200:argv={}",
+                vec!["YQ=="; PROGRAM_RESUME_MAX_ARGV + 1].join(",")
+            ),
+            ProgramResumeRejectReason::TooManyArgs,
+        );
     }
 
     #[test]
@@ -1996,5 +3174,368 @@ mod test {
                 }
             )))
         );
+    }
+
+    /// Tiny deterministic PRNG (SplitMix64) so property tests stay no_std,
+    /// zero-dependency, fast, and 100% reproducible.
+    struct Rng(u64);
+
+    impl Rng {
+        fn new(seed: u64) -> Self {
+            Self(seed)
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        fn gen_range(&mut self, upper: usize) -> usize {
+            (self.next_u64() as usize) % upper
+        }
+
+        fn gen_bool(&mut self) -> bool {
+            self.next_u64() & 1 == 1
+        }
+    }
+
+    fn normalize_actions(actions: Vec<crate::Action>) -> Vec<crate::Action> {
+        let mut out = Vec::with_capacity(actions.len());
+        for action in actions {
+            match action {
+                crate::Action::PrintString(s) => {
+                    for c in s.chars() {
+                        crate::Action::Print(c).append_to(&mut out);
+                    }
+                }
+                other => other.append_to(&mut out),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn prop_parser_chunk_invariance_and_no_panic() {
+        use crate::parser::Parser;
+
+        let mut rng = Rng::new(0x7577_7501_1330_0001);
+        let alphabet: &[&[u8]] = &[
+            b"\x1b]",
+            b"\x1b\\",
+            b"\x07",
+            b"\x1b[",
+            b"\x1bP",
+            b"\x1b_",
+            b"7501;",
+            b"7577;",
+            b"133;",
+            b"8;;",
+            b"9;4;",
+            b"7;file://localhost/tmp",
+            b"state=blocked:kind=permission:progress=42:msg=SGk=",
+            b"pid=123:time=1795543200:argv=bnZpbQ==:mac=",
+            b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            b"A",
+            b"B",
+            b"C",
+            b"D;0",
+            b";",
+            b":",
+            b"=",
+            b",",
+            b"?",
+            b"\x00",
+            b"\x1b",
+            b"\x9b",
+            b"\x9d",
+            b"\xff\xfe",
+            "中文😀\u{202e}".as_bytes(),
+        ];
+
+        for case in 0..400 {
+            let mut stream = Vec::new();
+            let pieces = 1 + rng.gen_range(24);
+            for _ in 0..pieces {
+                if rng.gen_range(4) == 0 {
+                    let n = 1 + rng.gen_range(8);
+                    for _ in 0..n {
+                        stream.push((rng.next_u64() & 0xff) as u8);
+                    }
+                } else {
+                    stream.extend_from_slice(alphabet[rng.gen_range(alphabet.len())]);
+                }
+            }
+
+            let whole = normalize_actions(Parser::new().parse_as_vec(&stream));
+
+            let mut byte_parser = Parser::new();
+            let mut by_byte = Vec::new();
+            for b in &stream {
+                byte_parser.parse(&[*b], |a| by_byte.push(a));
+            }
+            let by_byte = normalize_actions(by_byte);
+            assert_eq!(
+                whole, by_byte,
+                "byte-by-byte chunking diverged on case {case}"
+            );
+
+            let mut rand_parser = Parser::new();
+            let mut by_rand = Vec::new();
+            let mut pos = 0;
+            while pos < stream.len() {
+                let step = 1 + rng.gen_range((stream.len() - pos).min(13));
+                rand_parser.parse(&stream[pos..pos + step], |a| by_rand.push(a));
+                pos += step;
+            }
+            let by_rand = normalize_actions(by_rand);
+            assert_eq!(whole, by_rand, "random chunking diverged on case {case}");
+        }
+    }
+
+    fn has_bidi_or_control(s: &str) -> bool {
+        s.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{061c}'
+                        | '\u{200b}'..='\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2060}'..='\u{2069}'
+                        | '\u{feff}'
+                )
+        })
+    }
+
+    #[test]
+    fn prop_osc7501_invariants_and_round_trip() {
+        let mut rng = Rng::new(0x7501_cafe_babe_0002);
+        let states = [
+            "idle", "working", "done", "blocked", "error", "clear", "bogus",
+        ];
+        let kinds = ["permission", "question", "auth", "other"];
+        let texts = [
+            "ok",
+            "build failed",
+            "a\u{202e}b",
+            "a\x1bb",
+            "a\nb",
+            "\u{200b}\u{feff}",
+            "中文状态",
+        ];
+
+        for case in 0..1000 {
+            let mut pairs = Vec::new();
+            let num_pairs = 1 + rng.gen_range(8);
+            for _ in 0..num_pairs {
+                match rng.gen_range(8) {
+                    0 => pairs.push(format!("state={}", states[rng.gen_range(states.len())])),
+                    1 => pairs.push(format!("kind={}", kinds[rng.gen_range(kinds.len())])),
+                    2 => pairs.push(format!("progress={}", rng.gen_range(140))),
+                    3 => pairs.push(format!(
+                        "app={}",
+                        ["claude-code", "codex", "bad@name", ""][rng.gen_range(4)]
+                    )),
+                    4 => pairs.push(format!(
+                        "id={}",
+                        ["a/b", "a//b", "task-1", "a/b/c/d/e/f/g/h/i"][rng.gen_range(4)]
+                    )),
+                    5 => {
+                        let t = texts[rng.gen_range(texts.len())];
+                        let enc = base64_encode(t);
+                        let enc = if rng.gen_bool() {
+                            enc.trim_end_matches('=').to_string()
+                        } else {
+                            enc
+                        };
+                        pairs.push(format!("msg={enc}"));
+                    }
+                    6 => {
+                        let t = texts[rng.gen_range(texts.len())];
+                        pairs.push(format!("title={}", base64_encode(t)));
+                    }
+                    _ => pairs
+                        .push(["unknown=1", "malformed", "state=done"][rng.gen_range(3)].into()),
+                }
+            }
+            let body = pairs.join(":");
+            let osc = OperatingSystemCommand::parse(&[b"7501", body.as_bytes()]);
+            if let OperatingSystemCommand::ProgramStatus(ProgramStatus::Report(ref report)) = osc {
+                if let Some(ref title) = report.title {
+                    assert!(
+                        !title.is_empty() && !has_bidi_or_control(title),
+                        "case {case}: unsafe title {title:?}"
+                    );
+                }
+                if let Some(ref msg) = report.msg {
+                    assert!(
+                        !msg.is_empty() && !has_bidi_or_control(msg),
+                        "case {case}: unsafe msg {msg:?}"
+                    );
+                }
+                if report.kind.is_some() {
+                    assert_eq!(report.state, ProgramState::Blocked, "case {case}");
+                }
+                if let Some(p) = report.progress {
+                    assert!(p <= 100, "case {case}");
+                    assert!(
+                        matches!(report.state, ProgramState::Working | ProgramState::Blocked),
+                        "case {case}"
+                    );
+                }
+                // Round-trip through Display must yield the exact same report.
+                let encoded = format!("{osc}");
+                let inner = encoded
+                    .strip_prefix("\x1b]7501;")
+                    .and_then(|s| s.strip_suffix("\x1b\\"))
+                    .expect("formatted 7501 frame");
+                let reparsed = OperatingSystemCommand::parse(&[b"7501", inner.as_bytes()]);
+                assert_eq!(reparsed, osc, "case {case}: round-trip mismatch");
+            }
+        }
+    }
+
+    #[test]
+    fn prop_osc7577_invariants_and_round_trip() {
+        let mut rng = Rng::new(0x7577_dead_beef_0003);
+        let mac = "a".repeat(64);
+        let arg0_pool = [
+            "nvim",
+            "claude",
+            "/opt/homebrew/bin/lazygit",
+            "./run.sh",
+            "../evil",
+            "-flag",
+            ".",
+            "..",
+            "/",
+            "/usr/bin/",
+            "",
+            "bad\nbin",
+            "bad\x1bbin",
+        ];
+        let arg_pool = [
+            "-S",
+            "--resume",
+            "$(reboot)",
+            "; rm -rf /",
+            "path with spaces",
+            "中文参数",
+            "",
+            "ctrl\x07bell",
+            "ctrl\u{0085}nel",
+        ];
+        let cwd_pool = [
+            "/Users/tw93/www/kaku",
+            "/tmp/dir with space",
+            "relative/path",
+            "",
+            "/bad\npath",
+        ];
+
+        // 1. Valid generated reports MUST round-trip identically via encode_signed_body + Display.
+        for case in 0..500 {
+            let pid = 1 + (rng.gen_range(99_999) as u32);
+            let time = 1_700_000_000u64 + (rng.gen_range(100_000_000) as u64);
+            let action = if rng.gen_range(4) == 0 {
+                ProgramResumeAction::Clear
+            } else {
+                let good_arg0 = ["nvim", "claude", "/usr/bin/env", "/opt/homebrew/bin/nvim"]
+                    [rng.gen_range(4)]
+                .to_string();
+                let mut argv = vec![good_arg0];
+                let extra = rng.gen_range(6);
+                for _ in 0..extra {
+                    let a = ["", "-S", "$(uname)", "; id", "中文", "a b"][rng.gen_range(6)];
+                    argv.push(a.to_string());
+                }
+                let cwd = if rng.gen_bool() {
+                    Some(["/tmp", "/Users/tw93/www/kaku", "/var/tmp/a b"][rng.gen_range(3)].into())
+                } else {
+                    None
+                };
+                ProgramResumeAction::Resume { argv, cwd }
+            };
+            let report = ProgramResumeReport { pid, time, action };
+            let signed_body = report.encode_signed_body();
+            let full = format!("{signed_body}:mac={mac}");
+            let osc = OperatingSystemCommand::parse(&[b"7577", full.as_bytes()]);
+            let OperatingSystemCommand::ProgramResume(ProgramResume::Packet(ref pkt)) = osc else {
+                panic!("case {case}: expected Packet for {full}");
+            };
+            assert_eq!(pkt.owner_pid, Some(pid));
+            assert_eq!(pkt.time, Some(time));
+            assert_eq!(pkt.report.as_ref(), Ok(&report), "case {case}");
+
+            let wire = format!("{osc}");
+            assert_eq!(wire, format!("\x1b]7577;{full}\x1b\\"));
+        }
+
+        // 2. Adversarial random combinations: ANY accepted report MUST satisfy every safety invariant.
+        for case in 0..1000 {
+            let mut pairs = Vec::new();
+            let n = 1 + rng.gen_range(6);
+            for _ in 0..n {
+                match rng.gen_range(7) {
+                    0 => pairs.push(format!("pid={}", [0, 1, 74877, 999999][rng.gen_range(4)])),
+                    1 => pairs.push(format!("time={}", [0, 1795543200][rng.gen_range(2)])),
+                    2 => {
+                        let a0 = arg0_pool[rng.gen_range(arg0_pool.len())];
+                        let mut elems = vec![if a0.is_empty() {
+                            String::new()
+                        } else {
+                            base64_encode(a0)
+                        }];
+                        for _ in 0..rng.gen_range(4) {
+                            let a = arg_pool[rng.gen_range(arg_pool.len())];
+                            elems.push(if a.is_empty() {
+                                String::new()
+                            } else {
+                                base64_encode(a)
+                            });
+                        }
+                        pairs.push(format!("argv={}", elems.join(",")));
+                    }
+                    3 => {
+                        let c = cwd_pool[rng.gen_range(cwd_pool.len())];
+                        pairs.push(format!("cwd={}", base64_encode(c)));
+                    }
+                    4 => pairs.push(["clear=1", "clear=0", "clear="][rng.gen_range(3)].into()),
+                    5 => pairs
+                        .push(["need=argv,cwd", "need=future", "need="][rng.gen_range(3)].into()),
+                    _ => pairs.push(["ext=1", "brokenpair", "mac=00"][rng.gen_range(3)].into()),
+                }
+            }
+            let body = format!("{}:mac={mac}", pairs.join(":"));
+            if let OperatingSystemCommand::ProgramResume(ProgramResume::Packet(pkt)) =
+                OperatingSystemCommand::parse(&[b"7577", body.as_bytes()])
+            {
+                if let Ok(report) = pkt.report {
+                    assert!(
+                        report.pid > 0 && report.pid <= i32::MAX as u32,
+                        "case {case}"
+                    );
+                    assert!(
+                        report.time > 0 && report.time <= i64::MAX as u64,
+                        "case {case}"
+                    );
+                    if let ProgramResumeAction::Resume { argv, cwd } = report.action {
+                        assert!(
+                            !argv.is_empty() && argv.len() <= PROGRAM_RESUME_MAX_ARGV,
+                            "case {case}"
+                        );
+                        assert!(is_valid_program_resume_argv0(&argv[0]), "case {case}");
+                        for arg in &argv {
+                            assert!(is_valid_program_resume_text(arg), "case {case}");
+                        }
+                        if let Some(dir) = cwd {
+                            assert!(is_valid_program_resume_cwd(&dir), "case {case}");
+                        }
+                    }
+                }
+            }
+        }
     }
 }

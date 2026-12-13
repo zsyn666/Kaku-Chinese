@@ -5,16 +5,22 @@ all: build
 RUST_LOG ?= info
 
 test:
+	@./scripts/prune_target.sh
 	cargo nextest run --locked -E 'not test(shapecache::test::ligatures_jetbrains)'
 	cargo nextest run --locked -p wezterm-escape-parser # no_std by default
 
 check:
+	@./scripts/prune_target.sh
 	cargo check --locked
 	cargo check --locked -p wezterm-escape-parser
 	cargo check --locked -p wezterm-cell
 	cargo check --locked -p wezterm-surface
 	cargo check --locked -p wezterm-ssh
 	./scripts/check_prompts.sh
+	python3 scripts/check_guidance_budget.py
+	python3 scripts/check_source_bans.py
+	python3 scripts/check_incidents.py
+	@python3 scripts/risk_tier.py
 
 app:
 	BUILD_ARCH=universal PROFILE=debug ./scripts/build.sh --app-only 2>&1 | grep -v "ranlib: warning:.*has no symbols"; exit $${PIPESTATUS[0]}
@@ -48,6 +54,7 @@ dev:
 		-x "run $(BUILD_OPTS) -p kaku-gui --"
 
 build:
+	@./scripts/prune_target.sh
 	cargo build --locked $(BUILD_OPTS) -p kaku -p kaku-gui -p wezterm-mux-server-impl
 
 fmt:

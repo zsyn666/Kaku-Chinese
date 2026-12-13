@@ -188,9 +188,45 @@ fn config_builder_new_index<'lua>(
     }
 }
 
+/// The bundled defaults inside this process's app, as they were when it started.
+struct BundledDefaults {
+    path: std::path::PathBuf,
+    source: Vec<u8>,
+}
+
+/// An update can replace the app while the old process keeps running (`brew
+/// upgrade`, a swapped build). The next config reload must not run the new
+/// defaults on the old binary: an action it does not know raises an error, the
+/// user's config falls back to an empty table, and the window loses every
+/// bundled setting. Forced by `make_lua_context`, so it is read before the
+/// first config load.
+static BUNDLED_AT_START: std::sync::LazyLock<Option<BundledDefaults>> =
+    std::sync::LazyLock::new(|| {
+        let exe = std::env::current_exe().ok()?;
+        let macos = exe.parent()?;
+        if macos.file_name()? != "MacOS" {
+            return None;
+        }
+        let path = macos.parent()?.join("Resources/kaku.lua");
+        let source = std::fs::read(&path).ok()?;
+        Some(BundledDefaults { path, source })
+    });
+
+fn dofile_source<'a>(
+    path: &str,
+    at_start: Option<&'a BundledDefaults>,
+) -> std::io::Result<std::borrow::Cow<'a, [u8]>> {
+    match at_start {
+        Some(bundled) if bundled.path == std::path::Path::new(path) => {
+            Ok(std::borrow::Cow::Borrowed(bundled.source.as_slice()))
+        }
+        _ => std::fs::read(path).map(std::borrow::Cow::Owned),
+    }
+}
+
 fn cached_dofile<'lua>(lua: &'lua Lua, path: String) -> mlua::Result<Value<'lua>> {
     let p = std::path::Path::new(&path);
-    let source = std::fs::read(&path).map_err(mlua::Error::external)?;
+    let source = dofile_source(&path, BUNDLED_AT_START.as_ref()).map_err(mlua::Error::external)?;
 
     if let Some(bytecode) = crate::Config::try_load_bytecode_cache(p, &source) {
         match smol::block_on(
@@ -245,6 +281,7 @@ fn cached_dofile<'lua>(lua: &'lua Lua, path: String) -> mlua::Result<Value<'lua>
 /// In addition to this, the lua standard library, except for
 /// the `debug` module, is also available to the script.
 pub fn make_lua_context(config_file: &Path) -> anyhow::Result<Lua> {
+    std::sync::LazyLock::force(&BUNDLED_AT_START);
     let lua = Lua::new();
 
     let config_dir = config_file.parent().unwrap_or_else(|| Path::new("/"));
@@ -281,11 +318,6 @@ pub fn make_lua_context(config_file: &Path) -> anyhow::Result<Lua> {
                             .ok_or_else(|| anyhow!("current_exe path is not UTF-8"))?,
                     )
                     .context("set wezterm.executable_dir")?;
-                if cfg!(windows) {
-                    // For a portable windows install, force in this path ahead
-                    // of the rest
-                    prefix_path(&mut path_array, &path.join("wezterm_modules"));
-                }
             }
         }
         let config_file_str = config_file
@@ -359,17 +391,20 @@ end
             lua.create_function(add_to_config_reload_watch_list)?,
         )?;
 
+        // WSL is Windows-only and Kaku dropped it; configs shared with a
+        // Windows WezTerm setup still call this, so keep the empty answer it
+        // always gave on macOS instead of failing the whole kaku.lua.
+        wezterm_mod.set(
+            "default_wsl_domains",
+            lua.create_function(|lua, ()| lua.create_table())?,
+        )?;
+
         wezterm_mod.set("target_triple", crate::wezterm_target_triple())?;
         wezterm_mod.set("version", crate::wezterm_version())?;
         wezterm_mod.set("home_dir", crate::HOME_DIR.to_str())?;
         wezterm_mod.set(
             "running_under_wsl",
             lua.create_function(|_, ()| Ok(crate::running_under_wsl()))?,
-        )?;
-
-        wezterm_mod.set(
-            "default_wsl_domains",
-            lua.create_function(|_, ()| Ok(crate::WslDomain::default_domains()))?,
         )?;
 
         wezterm_mod.set("font", lua.create_function(font)?)?;
@@ -960,6 +995,42 @@ pub fn add_to_config_reload_watch_list<'lua>(
 mod test {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn a_running_kaku_keeps_the_bundled_defaults_it_started_with() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("kaku-dofile-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let bundled = dir.join("kaku.lua");
+        let other = dir.join("other.lua");
+        // An update replaced the file on disk since the process started.
+        std::fs::write(&bundled, "return 'replaced by an update'")?;
+        std::fs::write(&other, "return 'user module'")?;
+        let at_start = BundledDefaults {
+            path: bundled.clone(),
+            source: b"return 'from start'".to_vec(),
+        };
+
+        let source = dofile_source(bundled.to_str().unwrap(), Some(&at_start))?;
+        assert_eq!(&*source, b"return 'from start'");
+        // The user's own files, and builds outside an app, still read the disk.
+        let source = dofile_source(other.to_str().unwrap(), Some(&at_start))?;
+        assert_eq!(&*source, b"return 'user module'");
+        let source = dofile_source(bundled.to_str().unwrap(), None)?;
+        assert_eq!(&*source, b"return 'replaced by an update'");
+
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn shared_windows_configs_still_call_default_wsl_domains() -> anyhow::Result<()> {
+        let lua = make_lua_context(Path::new("testing"))?;
+        let count: usize = lua
+            .load("local wezterm = require 'wezterm' return #wezterm.default_wsl_domains()")
+            .eval()?;
+        assert_eq!(count, 0);
+        Ok(())
+    }
 
     #[test]
     fn deferred_setup_func_does_not_recurse() -> anyhow::Result<()> {

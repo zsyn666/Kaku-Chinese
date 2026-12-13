@@ -35,8 +35,3 @@ pub(crate) fn approval_notification_title() -> String {
 pub(crate) fn task_complete_notification_title() -> String {
     t!("ai.task_complete.title").into_owned()
 }
-
-/// Body shown by the task-complete system notification.
-pub(crate) fn task_complete_notification_body() -> String {
-    t!("ai.task_complete.body").into_owned()
-}

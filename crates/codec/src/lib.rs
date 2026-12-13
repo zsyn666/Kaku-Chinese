@@ -445,7 +445,13 @@ macro_rules! pdu {
 /// The overall version of the codec.
 /// This must be bumped when backwards incompatible changes
 /// are made to the types and protocol.
-pub const CODEC_VERSION: usize = 45;
+/// 46: search Pattern gained CaseSmartString, which Cmd+F always sends and an
+/// older server cannot decode, so it would drop the whole connection.
+/// 47: PaneEntry gained program_status (OSC 7501) for `kaku cli wait`; an
+/// older peer would misread every pane entry after it.
+/// 48: added GetLastCommandOutput / GetLastCommandOutputResponse (OSC 133)
+/// for `kaku cli get-text --last-command`.
+pub const CODEC_VERSION: usize = 48;
 
 // Defines the Pdu enum.
 // Each struct has an explicit identifying number.
@@ -506,6 +512,8 @@ pdu! {
     GetPaneDirection: 60,
     GetPaneDirectionResponse: 61,
     AdjustPaneSize: 62,
+    GetLastCommandOutput: 63,
+    GetLastCommandOutputResponse: 64,
 }
 
 impl Pdu {
@@ -909,6 +917,19 @@ pub struct GetPaneRenderableDimensionsResponse {
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Debug)]
+pub struct GetLastCommandOutput {
+    pub pane_id: PaneId,
+}
+
+#[derive(Deserialize, Serialize, PartialEq, Debug)]
+pub struct GetLastCommandOutputResponse {
+    pub pane_id: PaneId,
+    pub has_semantic_zones: bool,
+    pub lines: SerializedLines,
+    pub exit_status: Option<i32>,
+}
+
+#[derive(Deserialize, Serialize, PartialEq, Debug)]
 pub struct LivenessResponse {
     pub pane_id: PaneId,
     pub is_alive: bool,
@@ -1148,6 +1169,23 @@ pub struct GetImageCellResponse {
 
 #[cfg(test)]
 mod test {
+    #[test]
+    fn search_pattern_variants_keep_their_wire_positions() {
+        // The mux protocol encodes enum variants by position, so a new
+        // pattern goes last; moving one would break a Kaku talking to a mux
+        // server from another version.
+        use mux::pane::Pattern;
+        let tag = |p: &Pattern| {
+            let mut out = vec![];
+            serde::Serialize::serialize(p, &mut varbincode::Serializer::new(&mut out)).unwrap();
+            out[0]
+        };
+        assert_eq!(tag(&Pattern::CaseSensitiveString("a".into())), 0);
+        assert_eq!(tag(&Pattern::CaseInSensitiveString("a".into())), 1);
+        assert_eq!(tag(&Pattern::Regex("a".into())), 2);
+        assert_eq!(tag(&Pattern::CaseSmartString("a".into())), 3);
+    }
+
     use super::*;
 
     #[test]

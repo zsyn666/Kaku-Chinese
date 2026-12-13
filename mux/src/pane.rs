@@ -121,6 +121,8 @@ pub enum Pattern {
     CaseSensitiveString(String),
     CaseInSensitiveString(String),
     Regex(String),
+    // Appended last: the mux protocol encodes variants by position.
+    CaseSmartString(String),
 }
 
 impl Default for Pattern {
@@ -135,6 +137,7 @@ impl std::ops::Deref for Pattern {
         match self {
             Pattern::CaseSensitiveString(s) => s,
             Pattern::CaseInSensitiveString(s) => s,
+            Pattern::CaseSmartString(s) => s,
             Pattern::Regex(s) => s,
         }
     }
@@ -145,6 +148,7 @@ impl std::ops::DerefMut for Pattern {
         match self {
             Pattern::CaseSensitiveString(s) => s,
             Pattern::CaseInSensitiveString(s) => s,
+            Pattern::CaseSmartString(s) => s,
             Pattern::Regex(s) => s,
         }
     }
@@ -155,6 +159,7 @@ pub enum PatternType {
     CaseSensitiveString,
     CaseInSensitiveString,
     Regex,
+    CaseSmartString,
 }
 
 impl From<&Pattern> for PatternType {
@@ -162,6 +167,7 @@ impl From<&Pattern> for PatternType {
         match value {
             Pattern::CaseSensitiveString(_) => PatternType::CaseSensitiveString,
             Pattern::CaseInSensitiveString(_) => PatternType::CaseInSensitiveString,
+            Pattern::CaseSmartString(_) => PatternType::CaseSmartString,
             Pattern::Regex(_) => PatternType::Regex,
         }
     }
@@ -236,6 +242,13 @@ pub trait Pane: Downcast + Send + Sync {
 
     fn get_current_seqno(&self) -> SequenceNo;
 
+    /// The seqno of the last output that could change what this pane
+    /// draws, or None when the pane cannot tell, in which case every
+    /// output repaints.
+    fn get_visible_seqno(&self) -> Option<SequenceNo> {
+        None
+    }
+
     /// Returns misc metadata that is pane-specific
     fn get_metadata(&self) -> Value {
         Value::Null
@@ -298,7 +311,26 @@ pub trait Pane: Downcast + Send + Sync {
     fn get_progress(&self) -> Progress {
         Progress::None
     }
+    /// The program's own OSC 7501 state ("working", "blocked", "done",
+    /// "error" or "idle"), read by `kaku cli list`, `wait` and `events`.
+    fn get_program_status(&self) -> Option<String> {
+        None
+    }
+    /// Verified OSC 7577 program resume record for this pane, if any.
+    /// When `for_shutdown` is true, records whose owning process exited within
+    /// the short shutdown grace window are still returned.
+    fn get_program_resume(
+        &self,
+        _for_shutdown: bool,
+    ) -> Option<crate::program_resume::ProgramResumeSnapshot> {
+        None
+    }
     fn send_paste(&self, text: &str) -> anyhow::Result<()>;
+    /// Already encoded input, without paste framing or newline conversion.
+    fn send_text(&self, text: &str) -> anyhow::Result<()> {
+        self.writer().write_all(text.as_bytes())?;
+        Ok(())
+    }
     fn reader(&self) -> anyhow::Result<Option<PaneReader>>;
     fn writer(&self) -> MappedMutexGuard<'_, dyn std::io::Write>;
     fn resize(&self, size: TerminalSize) -> anyhow::Result<()>;
@@ -368,6 +400,12 @@ pub trait Pane: Downcast + Send + Sync {
         false
     }
 
+    /// Names of active stateful (non-skipped) foreground processes currently
+    /// running in this pane, deduplicated and sorted.
+    fn running_stateful_process_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Performs a search bounded to the specified range.
     /// If the result is empty then there are no matches.
     /// Otherwise, if limit.is_none(), the result shall contain all possible
@@ -392,6 +430,13 @@ pub trait Pane: Downcast + Send + Sync {
         Ok(vec![])
     }
 
+    /// The output zone of the most recent command: `None` without OSC 133
+    /// marks, `Some(None)` when that command printed nothing.
+    fn get_last_command_output_zone(&self) -> anyhow::Result<Option<Option<SemanticZone>>> {
+        let zones = self.get_semantic_zones()?;
+        Ok(wezterm_term::last_command_output_zone(&zones).map(|zone| zone.copied()))
+    }
+
     /// Returns exit code of the last command from OSC 133 D, if available.
     fn get_last_command_status(&self) -> Option<i32> {
         None
@@ -399,6 +444,12 @@ pub trait Pane: Downcast + Send + Sync {
 
     /// Returns the stable row index where the last command's output started (OSC 133 C).
     fn get_last_command_output_start(&self) -> Option<StableRowIndex> {
+        None
+    }
+
+    /// Stable row and column where the shell last marked a prompt start
+    /// (OSC 133 A, N or P), if available.
+    fn get_last_prompt_start(&self) -> Option<(StableRowIndex, usize)> {
         None
     }
 
@@ -424,6 +475,9 @@ pub trait Pane: Downcast + Send + Sync {
     fn set_clipboard(&self, _clipboard: &Arc<dyn Clipboard>) {}
     fn set_download_handler(&self, _handler: &Arc<dyn DownloadHandler>) {}
     fn set_config(&self, _config: Arc<dyn TerminalConfiguration>) {}
+    /// The palette behind the current config changed in place, e.g. a mux
+    /// client's palette. Unlike set_config, colors the program set survive.
+    fn config_palette_changed(&self) {}
     fn get_config(&self) -> Option<Arc<dyn TerminalConfiguration>> {
         None
     }

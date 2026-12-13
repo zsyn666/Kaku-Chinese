@@ -10,8 +10,6 @@ use wezterm_uds::UnixStream;
 
 #[cfg(unix)]
 pub trait AsRawDesc: std::os::unix::io::AsRawFd + std::os::fd::AsFd {}
-#[cfg(windows)]
-pub trait AsRawDesc: std::os::windows::io::AsRawSocket + std::os::windows::io::AsSocket {}
 
 impl AsRawDesc for UnixStream {}
 impl AsRawDesc for AsyncSslStream {}
@@ -111,7 +109,10 @@ where
             Ok(Item::Notif(MuxNotification::PaneOutput(pane_id))) => {
                 handler.schedule_pane_push(pane_id);
             }
-            Ok(Item::Notif(MuxNotification::PaneAdded(_pane_id))) => {}
+            Ok(Item::Notif(
+                MuxNotification::PaneAdded(_pane_id)
+                | MuxNotification::PaneProgramResumeChanged(_pane_id),
+            )) => {}
             Ok(Item::Notif(MuxNotification::PaneRemoved(pane_id))) => {
                 Pdu::PaneRemoved(codec::PaneRemoved { pane_id })
                     .encode_async(&mut stream, 0)

@@ -1,16 +1,11 @@
-#[cfg(windows)]
-use crate::os::windows::event::EventHandle;
 #[cfg(target_os = "macos")]
 use core_foundation::runloop::*;
 use promise::spawn::{Runnable, SpawnFunc};
 use std::collections::VecDeque;
+#[cfg(target_os = "macos")]
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
-#[cfg(all(unix, not(target_os = "macos")))]
-use {
-    filedescriptor::{FileDescriptor, Pipe},
-    std::os::unix::io::AsRawFd,
-};
 
 lazy_static::lazy_static! {
     pub(crate) static ref SPAWN_QUEUE: Arc<SpawnQueue> = Arc::new(SpawnQueue::new().expect("failed to create SpawnQueue"));
@@ -28,14 +23,6 @@ struct InstrumentedSpawnFunc {
 pub(crate) struct SpawnQueue {
     spawned_funcs: Mutex<VecDeque<InstrumentedSpawnFunc>>,
     spawned_funcs_low_pri: Mutex<VecDeque<InstrumentedSpawnFunc>>,
-
-    #[cfg(windows)]
-    pub event_handle: EventHandle,
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    write: Mutex<FileDescriptor>,
-    #[cfg(all(unix, not(target_os = "macos")))]
-    read: Mutex<FileDescriptor>,
 }
 
 fn schedule_with_pri(runnable: Runnable, high_pri: bool) {
@@ -121,121 +108,6 @@ impl SpawnQueue {
     }
 }
 
-#[cfg(windows)]
-impl SpawnQueue {
-    fn new_impl() -> anyhow::Result<Self> {
-        let spawned_funcs = Mutex::new(VecDeque::new());
-        let spawned_funcs_low_pri = Mutex::new(VecDeque::new());
-        let event_handle = EventHandle::new_manual_reset().expect("EventHandle creation failed");
-        Ok(Self {
-            spawned_funcs,
-            spawned_funcs_low_pri,
-            event_handle,
-        })
-    }
-
-    fn spawn_impl(&self, f: SpawnFunc, high_pri: bool) {
-        self.queue_func(f, high_pri);
-        self.event_handle.set_event();
-    }
-
-    fn run_impl(&self) -> bool {
-        self.event_handle.reset_event();
-        while let Some(func) = self.pop_func() {
-            func();
-        }
-        self.has_any_queued()
-    }
-
-    fn run_impl_burst(&self, max_funcs: usize) -> bool {
-        self.event_handle.reset_event();
-        for _ in 0..max_funcs {
-            let Some(func) = self.pop_func() else {
-                break;
-            };
-            func();
-        }
-        self.has_any_queued()
-    }
-}
-
-#[cfg(all(unix, not(target_os = "macos")))]
-impl SpawnQueue {
-    fn new_impl() -> anyhow::Result<Self> {
-        // On linux we have a slightly sloppy wakeup mechanism;
-        // we have a non-blocking pipe that we can use to get
-        // woken up after some number of enqueues.  We don't
-        // guarantee a 1:1 enqueue to wakeup with this mechanism
-        // but in practical terms it does guarantee a wakeup
-        // if the main thread is asleep and we enqueue some
-        // number of items.
-        // We can't affort to use a blocking pipe for the wakeup
-        // because the write needs to hold a mutex and that
-        // can block reads as well as other writers.
-        let mut pipe = Pipe::new()?;
-        pipe.write.set_non_blocking(true)?;
-        pipe.read.set_non_blocking(true)?;
-        Ok(Self {
-            spawned_funcs: Mutex::new(VecDeque::new()),
-            spawned_funcs_low_pri: Mutex::new(VecDeque::new()),
-            write: Mutex::new(pipe.write),
-            read: Mutex::new(pipe.read),
-        })
-    }
-
-    fn spawn_impl(&self, f: SpawnFunc, high_pri: bool) {
-        use std::io::Write;
-
-        self.queue_func(f, high_pri);
-        while let Err(err) = Self::lock_recover(&self.write, "write").write(b"x") {
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            log::warn!("Failed to signal spawn queue pipe: {:#}", err);
-            break;
-        }
-    }
-
-    fn run_impl(&self) -> bool {
-        // On linux we only ever process one at at time, so that
-        // we can return to the main loop and process messages
-        // from the X server
-        if let Some(func) = self.pop_func() {
-            func();
-        }
-
-        // try to drain the pipe.
-        // We do this regardless of whether we popped an item
-        // so that we avoid being in a perpetually signalled state.
-        // It is ok if we completely drain the pipe because the
-        // main loop uses the return value to set the sleep
-        // interval and will unconditionally call us on each
-        // iteration.
-        let mut byte = [0u8; 64];
-        use std::io::Read;
-        Self::lock_recover(&self.read, "read").read(&mut byte).ok();
-
-        self.has_any_queued()
-    }
-
-    fn run_impl_burst(&self, max_funcs: usize) -> bool {
-        for _ in 0..max_funcs {
-            let Some(func) = self.pop_func() else {
-                break;
-            };
-            func();
-        }
-        let mut byte = [0u8; 64];
-        use std::io::Read;
-        Self::lock_recover(&self.read, "read").read(&mut byte).ok();
-        self.has_any_queued()
-    }
-
-    pub(crate) fn raw_fd(&self) -> std::os::unix::io::RawFd {
-        Self::lock_recover(&self.read, "read").as_raw_fd()
-    }
-}
-
 #[cfg(target_os = "macos")]
 impl SpawnQueue {
     fn new_impl() -> anyhow::Result<Self> {
@@ -272,6 +144,7 @@ impl SpawnQueue {
         _: CFRunLoopActivity,
         _: *mut std::ffi::c_void,
     ) {
+        OBSERVER_LAST_FIRED.store(monotonic_ms(), Ordering::Relaxed);
         if SPAWN_QUEUE.run() {
             Self::queue_wakeup();
         }
@@ -281,11 +154,21 @@ impl SpawnQueue {
         unsafe {
             CFRunLoopWakeUp(CFRunLoopGetMain());
         }
+        if DISPATCH_FALLBACK.load(Ordering::Relaxed) {
+            dispatch_drain();
+        }
     }
 
     fn spawn_impl(&self, f: SpawnFunc, high_pri: bool) {
         self.queue_func(f, high_pri);
         Self::queue_wakeup();
+    }
+
+    fn queued_counts(&self) -> (usize, usize) {
+        (
+            Self::lock_recover(&self.spawned_funcs, "spawned_funcs").len(),
+            Self::lock_recover(&self.spawned_funcs_low_pri, "spawned_funcs_low_pri").len(),
+        )
     }
 
     fn run_impl(&self) -> bool {
@@ -321,5 +204,162 @@ impl SpawnQueue {
             func();
         }
         self.has_any_queued()
+    }
+}
+
+// In the field (V0.25.0 and V0.27.0) the GUI froze after an update
+// notification click: the main thread sat idle in AppKit's event loop while
+// tasks queued here were never run, so keys, scrolling and tab switches did
+// nothing until a force quit, though menus still opened. A V0.27.0 capture
+// traced this to show() clearing a native fullscreen style: AppKit threw
+// through the observer callback and it stopped firing (K-18/K-22). Keep the
+// dispatch rescue for stranded tasks: it wakes the run loop through its own
+// port; if the observer then stays silent while the main thread is free,
+// every later wakeup also goes through the dispatch queue.
+#[cfg(target_os = "macos")]
+static OBSERVER_LAST_FIRED: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "macos")]
+static DISPATCH_FALLBACK: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "macos")]
+fn monotonic_ms() -> u64 {
+    lazy_static::lazy_static! {
+        static ref EPOCH: Instant = Instant::now();
+    }
+    // Start at 1 so that 0 keeps meaning "never fired".
+    EPOCH.elapsed().as_millis() as u64 + 1
+}
+
+/// The check runs on the main thread `SILENCE_CHECK_DELAY_NS` after a rescue
+/// drain. A free main thread goes to sleep, and fires the observer, many
+/// times in that window, so no fire since the request means it is dead. The
+/// drain itself cannot decide: CFRunLoop serves a pending dispatch message
+/// without the waiting observers, so it can run ahead of a healthy observer.
+#[cfg(target_os = "macos")]
+fn observer_went_silent(last_fired: u64, requested: u64) -> bool {
+    last_fired < requested
+}
+
+#[cfg(target_os = "macos")]
+const SILENCE_CHECK_DELAY_NS: i64 = 500_000_000;
+
+#[cfg(target_os = "macos")]
+mod dispatch {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    pub struct DispatchQueue {
+        _private: [u8; 0],
+    }
+
+    pub const DISPATCH_TIME_NOW: u64 = 0;
+
+    extern "C" {
+        #[link_name = "_dispatch_main_q"]
+        pub static MAIN_QUEUE: DispatchQueue;
+        pub fn dispatch_async_f(
+            queue: *const DispatchQueue,
+            context: *mut c_void,
+            work: extern "C" fn(*mut c_void),
+        );
+        pub fn dispatch_after_f(
+            when: u64,
+            queue: *const DispatchQueue,
+            context: *mut c_void,
+            work: extern "C" fn(*mut c_void),
+        );
+        pub fn dispatch_time(when: u64, delta: i64) -> u64;
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn dispatch_drain() {
+    unsafe {
+        dispatch::dispatch_async_f(
+            &dispatch::MAIN_QUEUE,
+            std::ptr::null_mut(),
+            drain_on_main_queue,
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+extern "C" fn drain_on_main_queue(_: *mut std::ffi::c_void) {
+    if SPAWN_QUEUE.run() {
+        dispatch_drain();
+    }
+}
+
+#[cfg(target_os = "macos")]
+extern "C" fn rescue_on_main_queue(context: *mut std::ffi::c_void) {
+    drain_on_main_queue(std::ptr::null_mut());
+    unsafe {
+        dispatch::dispatch_after_f(
+            dispatch::dispatch_time(dispatch::DISPATCH_TIME_NOW, SILENCE_CHECK_DELAY_NS),
+            &dispatch::MAIN_QUEUE,
+            context,
+            check_observer_silence,
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+extern "C" fn check_observer_silence(context: *mut std::ffi::c_void) {
+    let requested = context as usize as u64;
+    let last_fired = OBSERVER_LAST_FIRED.load(Ordering::Relaxed);
+    if observer_went_silent(last_fired, requested)
+        && !DISPATCH_FALLBACK.swap(true, Ordering::Relaxed)
+    {
+        log::error!(
+            "main thread queue: run loop observer silent for {}ms, \
+             draining through the main dispatch queue from now on",
+            monotonic_ms().saturating_sub(last_fired)
+        );
+        drain_on_main_queue(std::ptr::null_mut());
+    }
+}
+
+/// Called by the stall watchdog while a task it posted is still waiting:
+/// drain once through the main dispatch queue, then check whether the
+/// observer is still firing.
+#[cfg(target_os = "macos")]
+pub fn rescue_main_thread_queue() {
+    unsafe {
+        dispatch::dispatch_async_f(
+            &dispatch::MAIN_QUEUE,
+            monotonic_ms() as usize as *mut std::ffi::c_void,
+            rescue_on_main_queue,
+        );
+    }
+}
+
+/// One line for the stall log: how long since the observer drained, and how
+/// much is waiting.
+#[cfg(target_os = "macos")]
+pub fn main_thread_queue_state() -> String {
+    let last_fired = OBSERVER_LAST_FIRED.load(Ordering::Relaxed);
+    let (high, low) = SPAWN_QUEUE.queued_counts();
+    format!(
+        "observer last fired {}ms ago, {high}+{low} tasks queued, dispatch fallback {}",
+        monotonic_ms().saturating_sub(last_fired),
+        if DISPATCH_FALLBACK.load(Ordering::Relaxed) {
+            "on"
+        } else {
+            "off"
+        }
+    )
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_drain_with_no_observer_fire_since_the_request_means_silence() {
+        assert!(observer_went_silent(100, 5000));
+        assert!(!observer_went_silent(5000, 5000));
+        assert!(!observer_went_silent(5001, 5000));
+        // Never fired at all.
+        assert!(observer_went_silent(0, 1));
     }
 }

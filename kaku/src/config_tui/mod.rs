@@ -227,6 +227,65 @@ where
     action_result.and(restore_result)
 }
 
+/// Turn remote access on or off in the user's config, the way the settings
+/// screen writes a value. Returns false, writing nothing, when `config.remote`
+/// holds settings besides `enabled`, which a whole-line rewrite would lose.
+#[cfg(feature = "remote")]
+pub(crate) fn set_remote_enabled(enabled: bool) -> anyhow::Result<bool> {
+    let path = ensure_editable_config_exists(Some(&config::effective_config_file_path()))?;
+    let content = std::fs::read_to_string(&path)?;
+    let Some(updated) = with_remote_enabled(&content, enabled) else {
+        return Ok(false);
+    };
+    crate::utils::write_atomic(&path, updated.as_bytes())?;
+    Ok(true)
+}
+
+/// `content` with remote access set to `enabled`, or None when its
+/// `config.remote` holds other settings.
+#[cfg(any(feature = "remote", test))]
+fn with_remote_enabled(content: &str, enabled: bool) -> Option<String> {
+    let lines: Vec<&str> = content.lines().collect();
+    // The line writer replaces every matching assignment, including overrides
+    // in conditional blocks. Check all of them before allowing any rewrite.
+    for start in lines.iter().enumerate().filter_map(|(i, line)| {
+        let after = line.trim().strip_prefix("config.remote")?;
+        after
+            .starts_with(|c: char| c.is_whitespace() || c == '=')
+            .then_some(i)
+    }) {
+        // `config.remote =` with its table on the next lines: the line writer
+        // would replace only this line and leave the table behind.
+        let after = lines[start].split_once('=').map(|(_, v)| v).unwrap_or("");
+        if after.split("--").next().unwrap_or("").trim().is_empty() {
+            return None;
+        }
+        let mut block = String::new();
+        let mut depth = 0;
+        for line in &lines[start..] {
+            block.push_str(line);
+            block.push('\n');
+            depth += App::count_brace_depth(line);
+            if depth <= 0 {
+                break;
+            }
+        }
+        let rest = block
+            .replacen("config.remote", "", 1)
+            .replace("enabled", "")
+            .replace("true", "")
+            .replace("false", "");
+        if rest
+            .chars()
+            .any(|c| !matches!(c, '=' | '{' | '}' | ',' | ';') && !c.is_whitespace())
+        {
+            return None;
+        }
+    }
+    let value = format!("{{ enabled = {enabled} }}");
+    Some(App::set_lua_config_line(content, "remote", &value))
+}
+
 pub(crate) fn ensure_editable_config_exists(config_path: Option<&Path>) -> anyhow::Result<PathBuf> {
     if let Some(path) = config_path {
         return config::ensure_config_exists_at_path(path);
@@ -242,6 +301,44 @@ enum Mode {
     Selecting,
 }
 
+/// Config keys whose presence in the user's file makes the Theme row's
+/// `color_scheme` cosmetic: `colors` is overlaid on the resolved scheme, and
+/// `window_frame` opts out of the bundled config's frame theming.
+const THEME_OVERRIDE_KEYS: [&str; 2] = ["colors", "window_frame"];
+
+/// Escapes a value for a single-quoted Lua string literal.
+fn escape_lua_string(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('\'', "\\'")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+}
+
+/// Fixed choice labels for a `ConfigField`. Choices that come from the user's
+/// environment, such as color schemes, are built at runtime instead.
+fn choices(values: &[&str]) -> Vec<String> {
+    values.iter().map(|value| value.to_string()).collect()
+}
+
+/// Theme labels for the Appearance row: Kaku's fixed entries followed by every
+/// user-provided scheme discovered on disk or in the user's Lua config.
+fn theme_choices() -> Vec<String> {
+    merge_theme_choices(config::user_color_schemes())
+}
+
+/// Appends discovered scheme names after the fixed labels, dropping duplicates
+/// so a scheme that shares a label cannot appear twice.
+fn merge_theme_choices(discovered: Vec<String>) -> Vec<String> {
+    let mut labels = choices(&["Auto", "Kaku Dark", "Pure Black", "Kaku Light"]);
+    for name in discovered {
+        if !labels.iter().any(|existing| existing == &name) {
+            labels.push(name);
+        }
+    }
+    labels
+}
+
 #[derive(Clone)]
 struct ConfigField {
     section: &'static str,
@@ -249,7 +346,7 @@ struct ConfigField {
     lua_key: &'static str,
     value: String,
     default: String,
-    options: Vec<&'static str>,
+    options: Vec<String>,
     /// If true, the field's config line exists but could not be fully parsed.
     /// save_config will leave the line untouched to avoid corrupting user config.
     skip_write: bool,
@@ -274,10 +371,19 @@ struct App {
     dirty: bool,
     /// Preserve whether the current window_decorations state keeps resize edges.
     window_decorations_resize: bool,
+    /// Config keys in the user's file that overlay the chosen `color_scheme`,
+    /// so the Theme row can say why picking a scheme changes nothing (#545).
+    theme_overridden_by: Vec<&'static str>,
 }
 
 impl App {
     fn new(config_path: PathBuf) -> Self {
+        Self::with_theme_choices(config_path, theme_choices())
+    }
+
+    /// `themes` is injected so tests can exercise the Appearance row without
+    /// depending on the user's real config directory.
+    fn with_theme_choices(config_path: PathBuf, themes: Vec<String>) -> Self {
         let fields = vec![
             // Appearance
             ConfigField {
@@ -286,7 +392,7 @@ impl App {
                 lua_key: "color_scheme",
                 value: String::new(),
                 default: "Auto".into(),
-                options: vec!["Auto", "Kaku Dark", "Kaku Light"],
+                options: themes,
                 skip_write: false,
             },
             ConfigField {
@@ -295,7 +401,7 @@ impl App {
                 lua_key: "font",
                 value: String::new(),
                 default: "JetBrains Mono".into(),
-                options: vec![],
+                options: Vec::new(),
                 skip_write: false,
             },
             ConfigField {
@@ -304,7 +410,7 @@ impl App {
                 lua_key: "font_size",
                 value: String::new(),
                 default: "17".into(),
-                options: vec![],
+                options: Vec::new(),
                 skip_write: false,
             },
             ConfigField {
@@ -313,7 +419,7 @@ impl App {
                 lua_key: "line_height",
                 value: String::new(),
                 default: "1.28".into(),
-                options: vec![],
+                options: Vec::new(),
                 skip_write: false,
             },
             ConfigField {
@@ -322,7 +428,7 @@ impl App {
                 lua_key: "macos_global_hotkey",
                 value: String::new(),
                 default: "Ctrl+Alt+Cmd+K".into(),
-                options: vec![],
+                options: Vec::new(),
                 skip_write: false,
             },
             ConfigField {
@@ -331,16 +437,16 @@ impl App {
                 lua_key: "tab_bar_at_bottom",
                 value: String::new(),
                 default: "Bottom".into(),
-                options: vec!["Bottom", "Top"],
+                options: choices(&["Bottom", "Top"]),
                 skip_write: false,
             },
             ConfigField {
                 section: "Window",
-                key: "Short Tab Titles",
+                key: "Compact Tab Titles",
                 lua_key: "tab_title_show_basename_only",
                 value: String::new(),
                 default: "Off".into(),
-                options: vec!["On", "Off"],
+                options: choices(&["On", "Off"]),
                 skip_write: false,
             },
             ConfigField {
@@ -349,7 +455,34 @@ impl App {
                 lua_key: "tab_title_show_foreground_process",
                 value: String::new(),
                 default: "Off".into(),
-                options: vec!["On", "Off"],
+                options: choices(&["On", "Off"]),
+                skip_write: false,
+            },
+            ConfigField {
+                section: "Window",
+                key: "Tab Numbers",
+                lua_key: "show_tab_index_in_tab_bar",
+                value: String::new(),
+                default: "Off".into(),
+                options: choices(&["On", "Off"]),
+                skip_write: false,
+            },
+            ConfigField {
+                section: "Window",
+                key: "New Tab Button",
+                lua_key: "show_new_tab_button_in_tab_bar",
+                value: String::new(),
+                default: "On".into(),
+                options: choices(&["On", "Off"]),
+                skip_write: false,
+            },
+            ConfigField {
+                section: "Window",
+                key: "Agent Title",
+                lua_key: "show_agent_title",
+                value: String::new(),
+                default: "On".into(),
+                options: choices(&["On", "Off"]),
                 skip_write: false,
             },
             ConfigField {
@@ -358,7 +491,7 @@ impl App {
                 lua_key: "enable_scroll_bar",
                 value: String::new(),
                 default: "Off".into(),
-                options: vec!["On", "Off"],
+                options: choices(&["On", "Off"]),
                 skip_write: false,
             },
             ConfigField {
@@ -367,16 +500,16 @@ impl App {
                 lua_key: "__wdeco_traffic_lights__",
                 value: String::new(),
                 default: "On".into(),
-                options: vec!["On", "Off"],
+                options: choices(&["On", "Off"]),
                 skip_write: false,
             },
             ConfigField {
                 section: "Window",
-                key: "Shadow",
+                key: "Window Shadow",
                 lua_key: "__wdeco_shadow__",
                 value: String::new(),
                 default: "On".into(),
-                options: vec!["On", "Off"],
+                options: choices(&["On", "Off"]),
                 skip_write: false,
             },
             ConfigField {
@@ -385,7 +518,7 @@ impl App {
                 lua_key: "window_background_opacity",
                 value: String::new(),
                 default: "1.0".into(),
-                options: vec![],
+                options: Vec::new(),
                 skip_write: false,
             },
             ConfigField {
@@ -394,7 +527,7 @@ impl App {
                 lua_key: "macos_window_background_blur",
                 value: String::new(),
                 default: "0".into(),
-                options: vec![],
+                options: Vec::new(),
                 skip_write: false,
             },
             ConfigField {
@@ -403,7 +536,7 @@ impl App {
                 lua_key: "copy_on_select",
                 value: String::new(),
                 default: "On".into(),
-                options: vec!["On", "Off"],
+                options: choices(&["On", "Off"]),
                 skip_write: false,
             },
             ConfigField {
@@ -412,7 +545,7 @@ impl App {
                 lua_key: "tab_close_confirmation",
                 value: String::new(),
                 default: "Smart".into(),
-                options: vec!["Never", "Smart", "Always"],
+                options: choices(&["Never", "Smart", "Always"]),
                 skip_write: false,
             },
             ConfigField {
@@ -421,16 +554,16 @@ impl App {
                 lua_key: "pane_close_confirmation",
                 value: String::new(),
                 default: "Smart".into(),
-                options: vec!["Never", "Smart", "Always"],
+                options: choices(&["Never", "Smart", "Always"]),
                 skip_write: false,
             },
             ConfigField {
                 section: "Behavior",
-                key: "Bell Tab Prefix",
+                key: "Bell Tab Dot",
                 lua_key: "bell_tab_indicator",
                 value: String::new(),
                 default: "On".into(),
-                options: vec!["On", "Off"],
+                options: choices(&["On", "Off"]),
                 skip_write: false,
             },
             ConfigField {
@@ -439,7 +572,16 @@ impl App {
                 lua_key: "bell_dock_badge",
                 value: String::new(),
                 default: "Off".into(),
-                options: vec!["On", "Off"],
+                options: choices(&["On", "Off"]),
+                skip_write: false,
+            },
+            ConfigField {
+                section: "Behavior",
+                key: "Bell Dock Bounce",
+                lua_key: "bell_dock_bounce",
+                value: String::new(),
+                default: "Off".into(),
+                options: choices(&["Off", "Once", "Until Focused"]),
                 skip_write: false,
             },
             ConfigField {
@@ -448,7 +590,7 @@ impl App {
                 lua_key: "remember_last_cwd",
                 value: String::new(),
                 default: "On".into(),
-                options: vec!["On", "Off"],
+                options: choices(&["On", "Off"]),
                 skip_write: false,
             },
             ConfigField {
@@ -457,7 +599,7 @@ impl App {
                 lua_key: "restore_previous_session",
                 value: String::new(),
                 default: "On".into(),
-                options: vec!["On", "Off"],
+                options: choices(&["On", "Off"]),
                 skip_write: false,
             },
             ConfigField {
@@ -466,7 +608,7 @@ impl App {
                 lua_key: "smart_tab_mode",
                 value: String::new(),
                 default: "Suggestion First".into(),
-                options: vec!["Completion First", "Suggestion First", "Off"],
+                options: choices(&["Completion First", "Suggestion First", "Off"]),
                 skip_write: false,
             },
         ];
@@ -482,6 +624,7 @@ impl App {
             select_index: 0,
             dirty: false,
             window_decorations_resize: true,
+            theme_overridden_by: Vec::new(),
         }
     }
 
@@ -515,6 +658,31 @@ impl App {
                 }
             }
         }
+
+        // A scheme can be selected without a matching `colors/*.toml` on disk,
+        // for example a table the user's config builds inline. Keep it in the
+        // list so the row still shows the active value instead of falling back
+        // to the first label.
+        if let Some(field) = self
+            .fields
+            .iter_mut()
+            .find(|field| field.lua_key == "color_scheme")
+        {
+            let current = field.value.clone();
+            if !current.is_empty() && !field.options.iter().any(|option| option == &current) {
+                field.options.push(current);
+            }
+        }
+
+        // `config.colors` is overlaid on top of the resolved scheme and
+        // `config.window_frame` suppresses the bundled config's frame theming,
+        // so either one keeps the window on its own colors no matter what
+        // Theme is set to here.
+        self.theme_overridden_by = THEME_OVERRIDE_KEYS
+            .iter()
+            .copied()
+            .filter(|key| Self::has_config_line(&content, key))
+            .collect();
 
         // Load window_decorations into the Traffic Lights / Shadow pseudo-fields.
         self.load_window_decorations(&content);
@@ -667,11 +835,7 @@ impl App {
                 return Some(Self::strip_trailing_comment(value_part));
             }
             if value_part.starts_with('\'') || value_part.starts_with('"') {
-                // Quoted string
-                let quote = value_part.chars().next().unwrap();
-                if let Some(end) = value_part[1..].find(quote) {
-                    return Some(value_part[1..1 + end].to_string());
-                }
+                return Self::parse_lua_short_string(value_part);
             }
             let value = Self::strip_trailing_comment(value_part);
             if key == "color_scheme" && Self::is_kaku_auto_color_scheme_expr(&value) {
@@ -682,6 +846,32 @@ impl App {
                 return Some(value);
             }
             return None;
+        }
+        None
+    }
+
+    /// Reads a quoted Lua string literal at the start of `s`, undoing the
+    /// escapes `escape_lua_string` writes (`\\`, `\'`, `\"`, `\n`, `\r`) and
+    /// `\t`. Any other escape, or a missing closing quote, returns None so the
+    /// line is left untouched rather than rewritten with a guessed value.
+    fn parse_lua_short_string(s: &str) -> Option<String> {
+        let mut chars = s.chars();
+        let quote = chars.next()?;
+        let mut value = String::new();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => value.push(match chars.next()? {
+                    '\\' => '\\',
+                    '\'' => '\'',
+                    '"' => '"',
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    _ => return None,
+                }),
+                c if c == quote => return Some(value),
+                c => value.push(c),
+            }
         }
         None
     }
@@ -829,11 +1019,14 @@ impl App {
             }
             "copy_on_select"
             | "enable_scroll_bar"
+            | "show_new_tab_button_in_tab_bar"
+            | "show_agent_title"
             | "bell_tab_indicator"
             | "bell_dock_badge"
             | "remember_last_cwd"
             | "tab_title_show_basename_only"
             | "tab_title_show_foreground_process"
+            | "show_tab_index_in_tab_bar"
             | "restore_previous_session" => {
                 if raw == "true" {
                     Some("On".into())
@@ -859,6 +1052,15 @@ impl App {
                     Some("Top".into())
                 } else {
                     None
+                }
+            }
+            "bell_dock_bounce" => {
+                let value = raw.trim().trim_matches('\'').trim_matches('"');
+                match value {
+                    "Disabled" => Some("Off".into()),
+                    "Once" => Some("Once".into()),
+                    "UntilFocused" => Some("Until Focused".into()),
+                    _ => None,
                 }
             }
             "smart_tab_mode" => {
@@ -953,7 +1155,7 @@ impl App {
                 let current_idx = field
                     .options
                     .iter()
-                    .position(|&o| o == current)
+                    .position(|option| option.as_str() == current)
                     .unwrap_or(0);
                 let next_idx = (current_idx + 1) % 2;
                 let next_value = field.options[next_idx].to_string();
@@ -966,7 +1168,7 @@ impl App {
                 self.select_index = field
                     .options
                     .iter()
-                    .position(|&o| o == current)
+                    .position(|option| option.as_str() == current)
                     .unwrap_or(0);
             }
         } else {
@@ -1030,14 +1232,14 @@ impl App {
     }
 
     fn confirm_select(&mut self) {
-        let selected_option = self.fields[self.selected].options[self.select_index];
+        let selected_option = self.fields[self.selected].options[self.select_index].clone();
         let current_value = self.display_value(&self.fields[self.selected]).to_string();
         if current_value == selected_option {
             self.mode = Mode::Normal;
             return;
         }
 
-        self.fields[self.selected].value = selected_option.to_string();
+        self.fields[self.selected].value = selected_option;
         // Same: explicit user choice overrides the skip_write protection.
         self.fields[self.selected].skip_write = false;
         self.mode = Mode::Normal;
@@ -1246,6 +1448,10 @@ impl App {
 
     /// Insert or replace a `config.<lua_key> = <lua_value>` line in the config.
     fn set_lua_config(&self, content: &str, lua_key: &str, lua_value: &str) -> String {
+        Self::set_lua_config_line(content, lua_key, lua_value)
+    }
+
+    fn set_lua_config_line(content: &str, lua_key: &str, lua_value: &str) -> String {
         let config_line = format!("config.{} = {}", lua_key, lua_value);
         let pattern = format!("config.{}", lua_key);
 
@@ -1316,7 +1522,9 @@ impl App {
                 if field.value == "Auto" {
                     KAKU_AUTO_COLOR_SCHEME_EXPR.into()
                 } else {
-                    format!("'{}'", field.value)
+                    // Scheme names come from the user, so quote them like Lua
+                    // string literals instead of interpolating raw text.
+                    format!("'{}'", escape_lua_string(&field.value))
                 }
             }
             "font" => format!("wezterm.font('{}')", field.value),
@@ -1326,11 +1534,14 @@ impl App {
             | "macos_window_background_blur" => field.value.clone(),
             "copy_on_select"
             | "enable_scroll_bar"
+            | "show_new_tab_button_in_tab_bar"
+            | "show_agent_title"
             | "bell_tab_indicator"
             | "bell_dock_badge"
             | "remember_last_cwd"
             | "tab_title_show_basename_only"
             | "tab_title_show_foreground_process"
+            | "show_tab_index_in_tab_bar"
             | "restore_previous_session" => {
                 if field.value == "On" {
                     "true".into()
@@ -1360,6 +1571,18 @@ impl App {
                     "true".into()
                 } else {
                     "false".into()
+                }
+            }
+            "bell_dock_bounce" => {
+                let effective = if field.value.is_empty() {
+                    &field.default
+                } else {
+                    &field.value
+                };
+                match effective.as_str() {
+                    "Once" => "'Once'".into(),
+                    "Until Focused" => "'UntilFocused'".into(),
+                    _ => "'Disabled'".into(),
                 }
             }
             "smart_tab_mode" => {
@@ -1440,15 +1663,28 @@ fn signal_config_changed() {
 #[cfg(test)]
 mod tests {
     use super::{
-        ensure_editable_config_exists, normal_mode_action, App, Mode, NormalModeAction,
-        KAKU_AUTO_COLOR_SCHEME_EXPR,
+        choices, ensure_editable_config_exists, normal_mode_action, with_remote_enabled, App,
+        ConfigField, Mode, NormalModeAction, KAKU_AUTO_COLOR_SCHEME_EXPR,
     };
     use crossterm::event::KeyCode;
     use std::path::PathBuf;
     use tempfile::tempdir;
 
+    fn test_app_at(config_path: PathBuf) -> App {
+        // Inject the fixed labels so tests never read the developer's real
+        // config directory; theme discovery has its own fixtures.
+        App::with_theme_choices(config_path, choices(&["Auto", "Kaku Dark", "Kaku Light"]))
+    }
+
     fn test_app() -> App {
-        App::new(PathBuf::from("/tmp/kaku-config-tui-test.lua"))
+        test_app_at(PathBuf::from("/tmp/kaku-config-tui-test.lua"))
+    }
+
+    fn theme_field(app: &App) -> &ConfigField {
+        app.fields
+            .iter()
+            .find(|f| f.lua_key == "color_scheme")
+            .expect("color_scheme field to exist")
     }
 
     #[test]
@@ -1543,6 +1779,127 @@ mod tests {
     }
 
     #[test]
+    fn discovered_schemes_append_after_the_fixed_theme_labels() {
+        let labels = super::merge_theme_choices(vec![
+            "Example Dark".to_string(),
+            "Kaku Dark".to_string(),
+            "Example Dark".to_string(),
+        ]);
+
+        assert_eq!(
+            labels,
+            choices(&[
+                "Auto",
+                "Kaku Dark",
+                "Pure Black",
+                "Kaku Light",
+                "Example Dark"
+            ])
+        );
+    }
+
+    #[test]
+    fn selecting_a_user_scheme_writes_its_name() {
+        let mut app = App::with_theme_choices(
+            PathBuf::from("/tmp/kaku-config-tui-test.lua"),
+            choices(&[
+                "Auto",
+                "Kaku Dark",
+                "Pure Black",
+                "Kaku Light",
+                "Example Dark",
+            ]),
+        );
+        app.selected = app
+            .fields
+            .iter()
+            .position(|f| f.lua_key == "color_scheme")
+            .expect("color_scheme field to exist");
+        app.mode = Mode::Selecting;
+        app.select_index = 4;
+        app.confirm_select();
+
+        assert_eq!(theme_field(&app).value, "Example Dark");
+        assert_eq!(app.to_lua_value(theme_field(&app)), "'Example Dark'");
+    }
+
+    #[test]
+    fn user_scheme_names_are_escaped_in_lua() {
+        let mut app = test_app();
+        let idx = app
+            .fields
+            .iter()
+            .position(|f| f.lua_key == "color_scheme")
+            .expect("color_scheme field to exist");
+        app.fields[idx].value = "O'Brien Dark".to_string();
+
+        assert_eq!(app.to_lua_value(&app.fields[idx]), "'O\\'Brien Dark'");
+    }
+
+    /// A name with a quote or backslash is escaped on write, so the reader
+    /// must undo Lua's escapes or the next load truncates it at the `\'`.
+    #[test]
+    fn user_scheme_names_with_quotes_survive_a_save_and_reload() {
+        let dir = tempdir().expect("tempdir");
+        let config_path = dir.path().join("kaku.lua");
+        for name in [
+            "O'Brien Dark",
+            r"Back\slash",
+            r"Trailing\",
+            "Say \"hi\"",
+            "中文 主题",
+        ] {
+            std::fs::write(&config_path, "config.color_scheme = 'Kaku Dark'\n")
+                .expect("write config");
+            let mut app = App::with_theme_choices(
+                config_path.clone(),
+                choices(&["Auto", "Kaku Dark", "Pure Black", "Kaku Light", name]),
+            );
+            app.load_config();
+            let idx = app
+                .fields
+                .iter()
+                .position(|f| f.lua_key == "color_scheme")
+                .expect("color_scheme field to exist");
+            app.fields[idx].value = name.to_string();
+            app.save_config().expect("save_config");
+
+            let mut reloaded = test_app_at(config_path.clone());
+            reloaded.load_config();
+            assert_eq!(theme_field(&reloaded).value, name, "round trip of {name:?}");
+            assert!(!theme_field(&reloaded).skip_write);
+        }
+        assert_eq!(
+            App::extract_lua_value(r#"config.color_scheme = "A \"B\" \\ C""#, "color_scheme"),
+            Some(r#"A "B" \ C"#.to_string())
+        );
+        assert_eq!(
+            App::extract_lua_value(r"config.color_scheme = 'A\x41'", "color_scheme"),
+            None,
+            "an escape the reader does not decode is left alone"
+        );
+    }
+
+    /// A scheme the user config selects without a matching `colors/*.toml`, for
+    /// example one built inline, must stay selectable instead of silently
+    /// reverting to the first label.
+    #[test]
+    fn load_config_keeps_a_selected_scheme_that_was_not_discovered() {
+        let dir = tempdir().expect("tempdir");
+        let config_path = dir.path().join("kaku.lua");
+        std::fs::write(&config_path, "config.color_scheme = 'Local Only'\n").expect("write config");
+
+        let mut app = test_app_at(config_path);
+        app.load_config();
+
+        assert_eq!(theme_field(&app).value, "Local Only");
+        assert_eq!(
+            theme_field(&app).options.last().map(String::as_str),
+            Some("Local Only")
+        );
+    }
+
+    #[test]
     fn color_scheme_update_strips_legacy_managed_theme_block() {
         let mut app = test_app();
         let idx = app
@@ -1603,6 +1960,37 @@ return config
         assert!(updated.contains("config.color_scheme = 'Kaku Light'"));
     }
 
+    /// #545: a user file carrying its own palette makes the Theme row cosmetic,
+    /// and saying nothing about that is what left the reporter changing the
+    /// setting over and over with no effect.
+    #[test]
+    fn load_config_flags_a_theme_overridden_by_user_colors() {
+        let dir = tempdir().expect("tempdir");
+        let config_path = dir.path().join("kaku.lua");
+        std::fs::write(
+            &config_path,
+            "config.color_scheme = 'Kaku Light'\nconfig.colors = { background = '#15141b' }\n",
+        )
+        .expect("write config");
+
+        let mut app = test_app_at(config_path);
+        app.load_config();
+
+        assert_eq!(app.theme_overridden_by, vec!["colors"]);
+    }
+
+    #[test]
+    fn load_config_leaves_theme_unflagged_without_palette_overrides() {
+        let dir = tempdir().expect("tempdir");
+        let config_path = dir.path().join("kaku.lua");
+        std::fs::write(&config_path, "config.color_scheme = 'Kaku Light'\n").expect("write config");
+
+        let mut app = test_app_at(config_path);
+        app.load_config();
+
+        assert!(app.theme_overridden_by.is_empty());
+    }
+
     #[test]
     fn load_config_round_trips_serialized_auto_theme_expression() {
         let dir = tempdir().expect("tempdir");
@@ -1613,7 +2001,7 @@ return config
         )
         .expect("write config");
 
-        let mut app = App::new(config_path);
+        let mut app = test_app_at(config_path);
         app.load_config();
 
         let field = app
@@ -1627,6 +2015,22 @@ return config
     }
 
     #[test]
+    fn new_tab_button_field_matches_bundled_default() {
+        let app = test_app();
+        let field = app
+            .fields
+            .iter()
+            .find(|f| f.lua_key == "show_new_tab_button_in_tab_bar")
+            .expect("show_new_tab_button_in_tab_bar field to exist");
+        let bundled = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../assets/macos/Kaku.app/Contents/Resources/kaku.lua");
+        let content = std::fs::read_to_string(bundled).expect("read bundled kaku.lua");
+
+        assert_eq!(field.default, "On");
+        assert!(content.contains("config.show_new_tab_button_in_tab_bar = true\n"));
+    }
+
+    #[test]
     fn scrollbar_field_defaults_to_off() {
         let app = test_app();
         let field = app
@@ -1637,6 +2041,24 @@ return config
 
         assert_eq!(field.default, "Off");
         assert_eq!(app.to_lua_value(field), "false");
+    }
+
+    #[test]
+    fn agent_title_field_defaults_on_and_writes_a_bool() {
+        let mut app = test_app();
+        let idx = app
+            .fields
+            .iter()
+            .position(|f| f.lua_key == "show_agent_title")
+            .expect("show_agent_title field to exist");
+
+        assert_eq!(app.fields[idx].default, "On");
+        assert_eq!(
+            App::normalize_value("show_agent_title", "false"),
+            Some("Off".into())
+        );
+        app.fields[idx].value = "Off".into();
+        assert_eq!(app.to_lua_value(&app.fields[idx]), "false");
     }
 
     #[test]
@@ -1678,6 +2100,30 @@ return config
     }
 
     #[test]
+    fn tab_numbers_default_to_off_and_round_trip() {
+        let mut app = test_app();
+        let idx = app
+            .fields
+            .iter()
+            .position(|f| f.lua_key == "show_tab_index_in_tab_bar")
+            .expect("show_tab_index_in_tab_bar field to exist");
+
+        assert_eq!(app.fields[idx].default, "Off");
+        assert_eq!(app.to_lua_value(&app.fields[idx]), "false");
+        app.fields[idx].value = "On".into();
+        assert_eq!(app.to_lua_value(&app.fields[idx]), "true");
+
+        // A config that already turned it on by hand opens with the toggle On.
+        let dir = tempdir().expect("tempdir");
+        let config_path = dir.path().join("kaku.lua");
+        std::fs::write(&config_path, "config.show_tab_index_in_tab_bar = true\n")
+            .expect("write config");
+        let mut app = test_app_at(config_path);
+        app.load_config();
+        assert_eq!(app.fields[idx].value, "On");
+    }
+
+    #[test]
     fn normalize_basename_only_tab_titles_bool_values() {
         assert_eq!(
             App::normalize_value("tab_title_show_basename_only", "true"),
@@ -1698,6 +2144,35 @@ return config
     }
 
     #[test]
+    fn bell_dock_bounce_round_trips_between_lua_and_settings() {
+        assert_eq!(
+            App::normalize_value("bell_dock_bounce", "'Disabled'"),
+            Some("Off".into())
+        );
+        assert_eq!(
+            App::normalize_value("bell_dock_bounce", "\"Once\""),
+            Some("Once".into())
+        );
+        assert_eq!(
+            App::normalize_value("bell_dock_bounce", "'UntilFocused'"),
+            Some("Until Focused".into())
+        );
+        assert_eq!(App::normalize_value("bell_dock_bounce", "true"), None);
+
+        let mut app = test_app();
+        let index = app
+            .fields
+            .iter()
+            .position(|f| f.lua_key == "bell_dock_bounce")
+            .expect("bell_dock_bounce field to exist");
+        assert_eq!(app.to_lua_value(&app.fields[index]), "'Disabled'");
+        for (shown, lua) in [("Once", "'Once'"), ("Until Focused", "'UntilFocused'")] {
+            app.fields[index].value = shown.into();
+            assert_eq!(app.to_lua_value(&app.fields[index]), lua);
+        }
+    }
+
+    #[test]
     fn close_confirmation_fields_default_to_smart() {
         let app = test_app();
         let tab_field = app
@@ -1713,8 +2188,8 @@ return config
 
         assert_eq!(tab_field.default, "Smart");
         assert_eq!(pane_field.default, "Smart");
-        assert_eq!(tab_field.options, vec!["Never", "Smart", "Always"]);
-        assert_eq!(pane_field.options, vec!["Never", "Smart", "Always"]);
+        assert_eq!(tab_field.options, choices(&["Never", "Smart", "Always"]));
+        assert_eq!(pane_field.options, choices(&["Never", "Smart", "Always"]));
         assert_eq!(app.to_lua_value(tab_field), "'SmartPrompt'");
         assert_eq!(app.to_lua_value(pane_field), "'SmartPrompt'");
     }
@@ -2008,6 +2483,57 @@ return config
     }
 
     #[test]
+    fn remote_access_is_switched_in_place_and_never_drops_other_settings() {
+        let fresh = "local config = {}\nreturn config\n";
+        assert_eq!(
+            with_remote_enabled(fresh, true).unwrap(),
+            "local config = {}\nconfig.remote = { enabled = true }\nreturn config\n"
+        );
+        let on = "local config = {}\nconfig.remote = { enabled = true }\nreturn config\n";
+        assert_eq!(
+            with_remote_enabled(on, false).unwrap(),
+            "local config = {}\nconfig.remote = { enabled = false }\nreturn config\n"
+        );
+        // A relay of their own, possibly over several lines, is theirs to edit.
+        let custom =
+            "config.remote = {\n  enabled = true,\n  tunnel_url = 'wss://x',\n}\nreturn config\n";
+        assert_eq!(with_remote_enabled(custom, false), None);
+        let allman = "config.remote =\n{\n  enabled = true,\n}\nreturn config\n";
+        assert_eq!(with_remote_enabled(allman, false), None);
+        // A commented-out line is not the setting.
+        let commented = "-- config.remote = { tunnel_url = 'wss://x' }\nreturn config\n";
+        assert_eq!(
+            with_remote_enabled(commented, true).unwrap(),
+            "-- config.remote = { tunnel_url = 'wss://x' }\nconfig.remote = { enabled = true }\nreturn config\n"
+        );
+    }
+
+    #[test]
+    fn remote_access_checks_every_assignment_before_rewriting() {
+        for later in [
+            "config.remote = { enabled = true, tunnel_url = 'wss://mine' }",
+            "if use_private_relay then\n  config.remote = {\n    enabled = true,\n    tunnel_url = 'wss://mine',\n  }\nend",
+            "config.remote = { enabled = true } -- keep my explanation",
+            "config.remote =\n{ enabled = true, tunnel = false }",
+        ] {
+            let content = format!(
+                "config.remote = {{ enabled = true }}\n{later}\nreturn config\n"
+            );
+            assert_eq!(with_remote_enabled(&content, false), None, "{content}");
+        }
+        let safe = "config.remote = { enabled = true }\nif on_laptop then\n  config.remote = { enabled = false }\nend\n-- config.remote = { tunnel_url = 'wss://mine' }\nreturn config\n";
+        let updated = with_remote_enabled(safe, false).unwrap();
+        assert_eq!(
+            updated
+                .matches("config.remote = { enabled = false }")
+                .count(),
+            2
+        );
+        assert!(updated.contains("-- config.remote = { tunnel_url = 'wss://mine' }"));
+        assert!(updated.contains("if on_laptop then\n"));
+    }
+
+    #[test]
     fn save_config_produces_trailing_newline() {
         let dir = tempdir().expect("tempdir");
         let config_path = dir.path().join("kaku.lua");
@@ -2018,7 +2544,7 @@ return config
         )
         .expect("write config");
 
-        let mut app = App::new(config_path.clone());
+        let mut app = test_app_at(config_path.clone());
         app.load_config();
 
         // Toggle copy_on_select (a binary field) to make the state dirty.
@@ -2109,7 +2635,7 @@ return config
             )
             .expect("write config");
 
-            let mut app = App::new(config_path);
+            let mut app = test_app_at(config_path);
             app.load_config();
 
             let tl = app
@@ -2174,7 +2700,7 @@ return config
             )
             .expect("write config");
 
-            let mut app = App::new(config_path.clone());
+            let mut app = test_app_at(config_path.clone());
             app.load_config();
 
             for f in app.fields.iter_mut() {
@@ -2209,7 +2735,7 @@ return config
         )
         .expect("write config");
 
-        let mut app = App::new(config_path.clone());
+        let mut app = test_app_at(config_path.clone());
         app.load_config();
         app.save_config().expect("save_config");
 
@@ -2231,7 +2757,7 @@ return config
         )
         .expect("write config");
 
-        let mut app = App::new(config_path.clone());
+        let mut app = test_app_at(config_path.clone());
         app.load_config();
 
         let shadow_idx = app
@@ -2261,7 +2787,7 @@ return config
         let original = "local wezterm = require 'wezterm'\nlocal config = {}\nconfig.window_decorations = \"TITLE|RESIZE\"\nreturn config\n";
         std::fs::write(&config_path, original).expect("write");
 
-        let mut app = App::new(config_path.clone());
+        let mut app = test_app_at(config_path.clone());
         app.load_config();
 
         // Verify skip_write is set and bits are extracted correctly
@@ -2305,7 +2831,7 @@ return config
         )
         .expect("write");
 
-        let mut app = App::new(config_path.clone());
+        let mut app = test_app_at(config_path.clone());
         app.load_config();
 
         // Verify extracted bits: TL=Off (no INTEGRATED_BUTTONS), Shadow=On
@@ -2342,7 +2868,7 @@ return config
         )
         .expect("write");
 
-        let mut app = App::new(config_path.clone());
+        let mut app = test_app_at(config_path.clone());
         app.load_config();
 
         // Verify extracted bits: TL=Off, Shadow=Off
@@ -2393,7 +2919,7 @@ return config
         )
         .expect("write");
 
-        let mut app = App::new(config_path.clone());
+        let mut app = test_app_at(config_path.clone());
         app.load_config();
 
         // Both loaded as "On" (default state). Save must keep the line

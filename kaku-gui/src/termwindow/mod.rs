@@ -21,30 +21,33 @@ use crate::termwindow::background::{
 };
 use crate::termwindow::keyevent::{KeyTableArgs, KeyTableState, KeyboardInputState};
 use crate::termwindow::modal::Modal;
-use crate::termwindow::mouseevent::WindowDragState;
+use crate::termwindow::mouseevent::{MouseInputState, WindowDragState};
 use crate::termwindow::render::paint::AllowImage;
 use crate::termwindow::render::{
     CachedLineState, LineQuadCacheKey, LineQuadCacheValue, LineToEleShapeCacheKey,
     LineToElementShapeItem,
 };
+use crate::termwindow::resize::ResizeLifecycleState;
 use crate::termwindow::webgpu::WebGpuState;
 use ::wezterm_term::input::{ClickPosition, MouseButton as TMB};
 use ::window::*;
 use anyhow::{anyhow, ensure, Context};
 use config::keyassignment::{
-    Confirmation, KeyAssignment, LauncherActionArgs, PaneDirection, PaneEncoding, Pattern,
-    PromptInputLine, QuickSelectArguments, RotationDirection, ScrollbackEraseMode, SpawnCommand,
-    SplitSize,
+    Confirmation, KeyAssignment, LauncherActionArgs, PaneDirection, PaneEncoding, PaneSelectMode,
+    Pattern, PromptInputLine, QuickSelectArguments, RotationDirection, ScrollbackEraseMode,
+    SpawnCommand, SplitSize,
 };
 use config::window::WindowLevel;
 use config::{
-    configuration, AudibleBell, ConfigHandle, Dimension, DimensionContext, FrontEndSelection,
-    GeometryOrigin, GuiPosition, TermConfig, WindowCloseConfirmation,
+    configuration, AudibleBell, ConfigHandle, Dimension, DimensionContext, DockBounce,
+    FrontEndSelection, GeometryOrigin, GuiPosition, NotificationHandling, TermConfig,
+    WindowCloseConfirmation,
 };
 use lfucache::*;
 use mlua::{FromLua, LuaSerdeExt, UserData, UserDataFields};
 use mux::pane::{
     CachePolicy, CloseReason, Pane, PaneId, Pattern as MuxPattern, PerformAssignmentResult,
+    WithPaneLines,
 };
 use mux::renderable::RenderableDimensions;
 use mux::tab::{
@@ -57,7 +60,7 @@ use mux_lua::MuxPane;
 use smol::channel::Sender;
 use smol::Timer;
 use std::cell::{RefCell, RefMut};
-use std::collections::{HashMap, LinkedList};
+use std::collections::{HashMap, HashSet};
 use std::ops::Add;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -66,12 +69,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use termwiz::hyperlink::Hyperlink;
-use termwiz::surface::SequenceNo;
+use termwiz::surface::{Line, SequenceNo};
 use wezterm_dynamic::Value;
 use wezterm_font::units::PixelLength;
 use wezterm_font::FontConfiguration;
 use wezterm_term::color::ColorPalette;
-use wezterm_term::input::LastMouseClick;
 use wezterm_term::{Alert, Progress, StableRowIndex, TerminalConfiguration, TerminalSize};
 use wezterm_toast_notification::ToastNotification;
 
@@ -91,7 +93,38 @@ pub mod resize;
 mod selection;
 pub mod spawn;
 pub mod tab_rename;
+mod title_format;
+mod touch;
 pub mod webgpu;
+mod wrapped_link;
+
+fn window_configuration(window_state: WindowState, overrides: &Value) -> ConfigHandle {
+    let result = if window_state.contains(WindowState::HOTKEY_WINDOW) {
+        config::hotkey_config(overrides)
+    } else if matches!(overrides, Value::Null)
+        || matches!(overrides, Value::Object(obj) if obj.is_empty())
+    {
+        return configuration();
+    } else {
+        config::overridden_config(overrides)
+    };
+    result.unwrap_or_else(|err| {
+        log::error!("Failed to resolve window configuration: {:#}", err);
+        configuration()
+    })
+}
+
+fn collect_running_processes_across_windows(mux: &Mux) -> Vec<String> {
+    let mut names = std::collections::BTreeSet::new();
+    for id in mux.iter_windows() {
+        if let Some(win) = mux.get_window(id) {
+            for name in win.running_stateful_process_names() {
+                names.insert(name);
+            }
+        }
+    }
+    names.into_iter().collect()
+}
 
 fn scrollback_erase_mode_for_pane(
     requested: ScrollbackEraseMode,
@@ -342,6 +375,49 @@ fn summarize_bell_tokens(tokens: &[&str]) -> Option<String> {
     None
 }
 
+/// Whether an OSC 9 / OSC 777 notification from a pane in this window should
+/// become a system notification. A notification you would be looking at as
+/// it arrives is noise, so the default only shows while the window is in the
+/// background; the Suppress* modes widen that to unseen panes and tabs.
+fn should_show_toast(
+    handling: NotificationHandling,
+    window_has_focus: bool,
+    in_active_tab: bool,
+    is_inactive_pane: bool,
+) -> bool {
+    match handling {
+        NotificationHandling::NeverShow => false,
+        NotificationHandling::AlwaysShow => true,
+        NotificationHandling::SuppressFromFocusedWindow => !window_has_focus,
+        NotificationHandling::SuppressFromFocusedTab => !window_has_focus || !in_active_tab,
+        NotificationHandling::SuppressFromFocusedPane => !window_has_focus || is_inactive_pane,
+    }
+}
+
+/// Whether Kaku is the active app, as opposed to one of its windows having
+/// focus while another Kaku window is in front.
+pub(crate) fn app_is_active() -> bool {
+    #[allow(unexpected_cfgs)]
+    unsafe {
+        use cocoa::appkit::NSApp;
+        use objc::*;
+        let app = NSApp();
+        let active: cocoa::base::BOOL = msg_send![app, isActive];
+        active != cocoa::base::NO
+    }
+}
+
+/// Panes whose bell already bounced the Dock icon since Kaku was last
+/// active. Shared by all windows: the Dock icon belongs to the app, and a
+/// pane in one window must bounce again whichever window brings Kaku back.
+static DOCK_BOUNCED_PANES: std::sync::Mutex<Option<HashSet<PaneId>>> = std::sync::Mutex::new(None);
+
+/// Whether a bell in `pane_id` bounces the Dock icon: only while Kaku is in
+/// the background, and once per pane until Kaku is active again.
+fn dock_bounce_for_bell(app_active: bool, pane_id: PaneId, bounced: &mut HashSet<PaneId>) -> bool {
+    !app_active && bounced.insert(pane_id)
+}
+
 fn bell_notification_message(
     last_command: Option<&str>,
     reported_program: Option<&str>,
@@ -454,13 +530,32 @@ struct RenderMetricsCacheKey {
 /// name resolves) into the key means a `font` change invalidates instead of
 /// serving stale cell geometry. The app version is included because shaping
 /// or metrics behavior can change between releases.
-fn font_config_fingerprint(config: &ConfigHandle) -> u64 {
+fn font_config_fingerprint(config: &config::Config) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     env!("CARGO_PKG_VERSION").hash(&mut hasher);
     format!("{:?}", config.font).hash(&mut hasher);
     format!("{:?}", config.font_dirs).hash(&mut hasher);
     hasher.finish()
+}
+
+/// The config inputs that size the cell grid. `underline_*` and
+/// `strikethrough_position` also feed `RenderMetrics` but are not in the key.
+/// Also recorded on each window so `apply_scale_change` can tell whether its
+/// current metrics are stale.
+fn render_metrics_key(
+    config: &config::Config,
+    dpi: usize,
+    font_scale: f64,
+) -> RenderMetricsCacheKey {
+    RenderMetricsCacheKey {
+        dpi,
+        font_scale_bits: font_scale.to_bits(),
+        font_size_bits: config.font_size.to_bits(),
+        line_height_bits: config.line_height.to_bits(),
+        cell_width_bits: config.cell_width.to_bits(),
+        font_fingerprint: font_config_fingerprint(config),
+    }
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -606,14 +701,7 @@ fn render_metrics_from_cache_or_compute(
     dpi: usize,
     font_scale: f64,
 ) -> anyhow::Result<(RenderMetrics, bool)> {
-    let key = RenderMetricsCacheKey {
-        dpi,
-        font_scale_bits: font_scale.to_bits(),
-        font_size_bits: config.font_size.to_bits(),
-        line_height_bits: config.line_height.to_bits(),
-        cell_width_bits: config.cell_width.to_bits(),
-        font_fingerprint: font_config_fingerprint(config),
-    };
+    let key = render_metrics_key(config, dpi, font_scale);
 
     {
         let mut cache = RENDER_METRICS_CACHE.lock().unwrap();
@@ -661,6 +749,13 @@ pub enum MouseCapture {
 /// context of the window-specific event loop
 pub enum TermWindowNotif {
     InvalidateShapeCache,
+    /// Close one tab in place without switching to it. Sent by the web
+    /// terminal after the browser already asked per tab_close_confirmation,
+    /// since a prompt drawn here would only be visible on the Mac.
+    #[cfg(feature = "remote")]
+    CloseConfirmedTab {
+        tab_id: TabId,
+    },
     PerformAssignment {
         pane_id: PaneId,
         assignment: KeyAssignment,
@@ -752,6 +847,23 @@ pub struct PaneState {
     pub has_unread_bell: bool,
     pub has_unread_notification: bool,
     pub mouse_terminal_coords: Option<(ClickPosition, StableRowIndex)>,
+    /// The pane's visible seqno when its output last repainted the window.
+    last_output_visible_seqno: Option<SequenceNo>,
+}
+
+/// The tab and pane index to jump to: the first pane that wants
+/// attention in tab order after `active_tab`, wrapping around and ending
+/// with the active tab's own other panes.
+fn next_attention_pane(active_tab: usize, tabs: &[Vec<bool>]) -> Option<(usize, usize)> {
+    let count = tabs.len();
+    (1..=count)
+        .map(|offset| (active_tab + offset) % count)
+        .find_map(|tab| {
+            tabs[tab]
+                .iter()
+                .position(|wants| *wants)
+                .map(|pane| (tab, pane))
+        })
 }
 
 /// The trailing tab cell only reports attention, never a running state:
@@ -940,14 +1052,28 @@ enum EventState {
 /// State tracked during a live split-divider drag.
 struct SplitDragState {
     tab_id: TabId,
+    /// Distance in cells from the line's center to where the drag started,
+    /// so a grab anywhere in the gutter does not snap the line to the pointer.
+    grab: f32,
 }
 
 /// State tracked during a live tab drag-reorder gesture.
 struct TabDragState {
     tab_idx: usize,
+    /// Tabs in the window at the press; see `mouseevent::tab_drag_is_current`.
+    tab_count: usize,
     start_event: MouseEvent,
     has_dragged: bool,
+    /// Where the dragged tab is drawn, relative to its current slot.
     drag_offset_x: f32,
+    /// Pointer distance from the tab's left edge at press, so the tab stays
+    /// under the point that was grabbed instead of snapping to the pointer.
+    grab_dx: f32,
+    slots: mouseevent::TabDragSlots,
+    /// Which way the tab is heading and the left edge that was measured
+    /// from; swaps only look that way (`mouseevent::tab_drag_heading`).
+    heading: Option<mouseevent::TabDragHeading>,
+    heading_anchor: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -979,40 +1105,51 @@ pub enum RenderBackend {
 
 pub struct TermWindow {
     pub window: Option<Window>,
+    window_destroyed: bool,
     pub config: ConfigHandle,
     pub config_overrides: wezterm_dynamic::Value,
     os_parameters: Option<parameters::Parameters>,
     /// When we most recently received keyboard focus
     pub focused: Option<Instant>,
+    /// Image pastes over ssh still running; the slow-paste toast is cleared
+    /// when the last one finishes.
+    pub(crate) ssh_pastes_in_flight: usize,
     fonts: Rc<FontConfiguration>,
     /// Window dimensions and dpi
     pub dimensions: Dimensions,
     pub window_state: WindowState,
-    pub resizes_pending: usize,
-    is_repaint_pending: bool,
-    pending_scale_changes: LinkedList<resize::ScaleChange>,
+    /// In-flight inner-size requests and work deferred until resizes settle.
+    /// See `ResizeLifecycleState` in `resize.rs`.
+    resize_state: ResizeLifecycleState,
     /// Terminal dimensions
     terminal_size: TerminalSize,
     pub mux_window_id: MuxWindowId,
     pub mux_window_id_for_subscriptions: Arc<Mutex<MuxWindowId>>,
+    /// Set when this window goes away; the mux subscription ends on its
+    /// next notification. Nothing else ends it: during a workspace switch
+    /// `mux_window_id` can briefly name a window that no longer exists.
+    mux_subscription_dead: Arc<AtomicBool>,
     pub render_metrics: RenderMetrics,
+    /// The `render_metrics_key` that `render_metrics` was computed for.
+    render_metrics_key: RenderMetricsCacheKey,
     render_state: Option<RenderState>,
     /// All keyboard-input state (input map, key tables, leader, dead keys).
     /// Bundled so the flat `TermWindow` field list stays smaller; see
     /// `KeyboardInputState` in `keyevent.rs`.
     keyboard: KeyboardInputState,
     show_tab_bar: bool,
+    touch_mode: bool,
     show_scroll_bar: bool,
     tab_bar: TabBarState,
     fancy_tab_bar: Option<box_model::ComputedElement>,
     pub right_status: String,
     pub left_status: String,
-    last_ui_item: Option<UIItem>,
-    last_mouse_coords: (usize, i64),
     /// All window-level drag / focus suppression flags (manual title-bar
     /// drag, OS edge-resize, click-to-focus). See `WindowDragState`.
     window_drag: WindowDragState,
-    current_mouse_event: Option<MouseEvent>,
+    /// Pointer position, held buttons, capture, click counting and UI hover.
+    /// See `MouseInputState` in `mouseevent.rs`.
+    mouse: MouseInputState,
     prev_cursor: PrevCursorPos,
     /// Scrollbar UI state (last-snapshot, hover, fade-out timer).
     /// Bundled to keep the `TermWindow` field list shorter.
@@ -1026,23 +1163,17 @@ pub struct TermWindow {
     window_background: Vec<LoadedBackgroundLayer>,
 
     current_modifier_and_leds: (Modifiers, KeyboardLedStatus),
-    current_mouse_buttons: Vec<MousePress>,
-    current_mouse_capture: Option<MouseCapture>,
-    /// True while the held left button is driving a terminal text selection,
-    /// i.e. the press/drag actually resolved to a SelectTextAtMouseCursor or
-    /// ExtendSelectionToMouseCursor assignment. A left press forwarded to a
-    /// mouse-reporting application (claude code, vim, tmux with mouse on)
-    /// leaves this false so wheel events are not hijacked into
-    /// selection-extension (#455).
-    selection_drag_active: bool,
 
     opengl_info: Option<String>,
 
-    /// Keeps track of double and triple clicks
-    last_mouse_click: Option<LastMouseClick>,
-
     /// The URL over which we are currently hovering
     current_highlight: Option<Arc<Hyperlink>>,
+    /// The hovered token last checked for a TUI-wrapped link, so the check
+    /// runs once per token rather than on every mouse move.
+    wrapped_link_probe: Option<(PaneId, StableRowIndex, SequenceNo, usize)>,
+    /// Pane that last received the IME caret, so input tools that track the
+    /// focused accessibility element hear about pane and tab switches.
+    text_input_pane: Option<PaneId>,
 
     quad_generation: usize,
     shape_generation: usize,
@@ -1068,6 +1199,9 @@ pub struct TermWindow {
     pending_output_invalidate: bool,
     status_update_queued: bool,
     title_update_queued: bool,
+    /// Inputs last passed to `format-tab-title` and `format-window-title`.
+    /// A matching pass skips both callbacks.
+    title_format_key: Option<title_format::TitleFormatKey>,
     cursor_blink_state: RefCell<ColorEase>,
     blink_state: RefCell<ColorEase>,
     rapid_blink_state: RefCell<ColorEase>,
@@ -1102,32 +1236,32 @@ pub struct TermWindow {
 
     connection_name: String,
 
-    /// Tracks whether we are currently in a live resize operation
-    live_resizing: bool,
-    pending_screen_change_resize: bool,
-    pending_pty_flush_after_resize: bool,
-
     /// The active GPU rendering backend. Exactly one variant is alive for
     /// the lifetime of the window; `None` only while the window is still
     /// initializing. Lifts the previous `gl: Option<_> + webgpu: Option<_>`
     /// pair into the type system so "both Some" is no longer representable.
     render_backend: Option<RenderBackend>,
     config_subscription: Option<config::ConfigSubscription>,
-    pending_config_reload_after_resize: bool,
     silent_reload_queued: bool,
     last_handled_appearance: Option<Appearance>,
-    deferred_layout_relayout_epoch: usize,
     layout_sticky_fullscreen_until: Option<Instant>,
     closed_tab_history: std::collections::VecDeque<PathBuf>,
 
     /// Toast notification: (start_time, message, lifetime)
     toast: Option<(Instant, String, Duration)>,
-    /// Shaped pixel width of the current toast message, keyed by
-    /// (message, dpi, config generation). The toast repaints every frame
-    /// while fading, and the message never changes mid-toast, so shaping it
-    /// once is enough; the generation guards against a config reload
-    /// changing the font under a repeated message.
-    toast_shaped_width: Option<(String, usize, usize, f32)>,
+    /// The current toast message as shaped, keyed by message, dpi and
+    /// config generation. The toast repaints every frame while fading, and
+    /// the message never changes mid-toast, so shaping it once is enough;
+    /// the generation guards against a config reload changing the font
+    /// under a repeated message.
+    toast_shaped_width: Option<render::paint::ToastShape>,
+    /// Title of the AI agent running in the active pane, drawn in the top
+    /// strip (`render/agent_title.rs`); refreshed with the window title.
+    agent_title: Option<render::agent_title::AgentTitle>,
+    /// `agent_title` cut to fit, keyed by (title, dpi, (config generation,
+    /// shape generation), max width), so a repaint does not reshape
+    /// unchanged text.
+    agent_title_fitted: Option<(String, usize, (usize, usize), usize, String)>,
     selection_copy_disabled_hint_shown: bool,
     last_window_title: String,
 
@@ -1136,6 +1270,11 @@ pub struct TermWindow {
     ai_chat_overlay_panes:
         HashMap<PaneId, std::sync::mpsc::Sender<crate::overlay::ai_chat::ChatPalette>>,
 }
+
+/// Set once WebGpu has failed to initialize in this process. Every later
+/// window then goes straight to OpenGL instead of paying the failed attempt
+/// again (#524).
+static WEBGPU_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
 
 impl TermWindow {
     /// Accessor for the OpenGL backend, if active.
@@ -1182,6 +1321,10 @@ impl TermWindow {
     }
 
     fn close_requested(&mut self, _window: &Window) {
+        if front_end().is_hotkey_window(self.mux_window_id) {
+            _window.order_out();
+            return;
+        }
         // AppKit sends `windowShouldClose:` to every NSWindow during Cmd+Q as
         // well as for plain Cmd+W. `on_app_terminating` sets the global flag
         // before those quit-time `windowShouldClose:` calls fan out, so this
@@ -1190,8 +1333,6 @@ impl TermWindow {
         // LOGICALLY_CLOSED_WINDOWS and starve the session save at main.rs:940.
         #[cfg(target_os = "macos")]
         let is_app_quitting = ::window::is_app_terminating();
-        #[cfg(not(target_os = "macos"))]
-        let is_app_quitting = false;
 
         if !is_app_quitting {
             if self.config.restore_previous_session {
@@ -1209,54 +1350,23 @@ impl TermWindow {
             _window.order_out();
             return;
         }
+    }
 
-        #[cfg(not(target_os = "macos"))]
-        {
-            let mux = Mux::get();
-            match self.config.window_close_confirmation {
-                WindowCloseConfirmation::NeverPrompt => {
-                    mux.kill_window(self.mux_window_id);
-                    _window.close();
-                    front_end().forget_known_window(_window);
-                }
-                // SmartPrompt and AlwaysPrompt share the same close path:
-                // both already skip the prompt when the window has no
-                // stateful process via can_close_without_prompting() below.
-                WindowCloseConfirmation::AlwaysPrompt | WindowCloseConfirmation::SmartPrompt => {
-                    let tab = match mux.get_active_tab_for_window(self.mux_window_id) {
-                        Some(tab) => tab,
-                        None => {
-                            mux.kill_window(self.mux_window_id);
-                            _window.close();
-                            front_end().forget_known_window(_window);
-                            return;
-                        }
-                    };
-
-                    let mux_window_id = self.mux_window_id;
-
-                    let can_close = mux
-                        .get_window(mux_window_id)
-                        .map_or(false, |w| w.can_close_without_prompting());
-                    if can_close {
-                        mux.kill_window(self.mux_window_id);
-                        _window.close();
-                        front_end().forget_known_window(_window);
-                        return;
-                    }
-                    if let Some(window) = self.window.clone() {
-                        let (overlay, future) = start_overlay(self, &tab, move |tab_id, term| {
-                            confirm_close_window(term, mux_window_id, window, tab_id)
-                        });
-                        self.assign_overlay(tab.tab_id(), overlay);
-                        promise::spawn::spawn(future).detach();
-                    }
-
-                    // Don't close right now; let the close happen from
-                    // the confirmation overlay
-                }
-            }
+    pub(super) fn sync_window_menu_states(&self) {
+        if self.focused.is_none() {
+            return;
         }
+        let zoom_pane = Mux::try_get()
+            .and_then(|mux| mux.get_active_tab_for_window(self.mux_window_id))
+            .is_some_and(|tab| tab.get_zoomed_pane().is_some());
+        crate::commands::CommandDef::sync_window_menu_states(
+            crate::commands::WindowMenuToggleStates {
+                full_screen: self.window_state.contains(WindowState::FULL_SCREEN),
+                always_on_top: self.window_state.as_window_level() == WindowLevel::AlwaysOnTop,
+                touch_mode: self.touch_mode,
+                zoom_pane,
+            },
+        );
     }
 
     fn focus_changed(&mut self, focused: bool, window: &Window) {
@@ -1268,11 +1378,22 @@ impl TermWindow {
             // otherwise the exit-time session save skips it forever and the stale
             // last_session.json resurrects tabs the user already closed.
             crate::session_restore::forget_logically_closed(self.mux_window_id);
+            front_end().record_window_focus(self.mux_window_id);
+            // Focus alone leaves a browser-sized tab alone: switching
+            // between the browser and Kaku resized it each time, and Claude
+            // Code redrew for every size, leaving copies of its output.
+            // Typing or clicking here still takes the tab back.
         }
         if !self.config.tab_bar_at_bottom && self.layout_is_effective_fullscreen() {
             self.arm_layout_sticky_fullscreen();
         }
         self.focused = if focused { Some(Instant::now()) } else { None };
+        if focused {
+            self.sync_window_menu_states();
+            if let Some(bounced) = DOCK_BOUNCED_PANES.lock().unwrap().as_mut() {
+                bounced.clear();
+            }
+        }
         self.quad_generation += 1;
         self.load_os_parameters();
         self.invalidate_fancy_tab_bar();
@@ -1281,11 +1402,19 @@ impl TermWindow {
             modal.focus_changed(focused, self);
         }
 
+        if focused && wezterm_toast_notification::take_blocked_notice() {
+            self.show_toast_for(
+                "Notifications are off for Kaku. Turn them on in Kaku > Notification Settings"
+                    .to_string(),
+                8000,
+            );
+        }
+
         if self.focused.is_none() {
-            self.last_mouse_click = None;
-            self.current_mouse_buttons.clear();
-            self.current_mouse_capture = None;
-            self.selection_drag_active = false;
+            self.mouse.last_mouse_click = None;
+            self.mouse.current_mouse_buttons.clear();
+            self.mouse.current_mouse_capture = None;
+            self.mouse.selection_drag_active = false;
             self.window_drag.is_click_to_focus = false;
 
             for state in self.pane_state.borrow_mut().values_mut() {
@@ -1401,6 +1530,66 @@ impl TermWindow {
 }
 
 impl TermWindow {
+    /// The web terminal sizes a tab to the browser while it is driving it.
+    /// Local input takes the tab back, so whichever side interacted last
+    /// decides the size.
+    /// The web terminal is showing this pane: clear its unread bell as
+    /// window focus does, so the tab's dot and the Dock count go away even
+    /// though this window never takes focus while the Mac is unattended.
+    #[cfg(feature = "remote")]
+    pub(crate) fn mark_pane_seen(&mut self, pane_id: PaneId) {
+        let mut state = self.pane_state(pane_id);
+        state.has_unread_notification = false;
+        if !state.has_unread_bell {
+            return;
+        }
+        state.has_unread_bell = false;
+        drop(state);
+        front_end().adjust_unread_bell_count(-1);
+        self.update_title();
+        if let Some(window) = self.window.as_ref() {
+            window.invalidate();
+        }
+    }
+
+    fn active_tab_id(&self) -> Option<TabId> {
+        Mux::get()
+            .get_active_tab_for_window(self.mux_window_id)
+            .map(|tab| tab.tab_id())
+    }
+
+    /// A press or key takes back the tab active when it arrives. When that
+    /// input switches tabs on this Mac, the tab it lands on is the one being
+    /// looked at, and stayed at a browser's size, cut off by the window, until
+    /// the next press. Only for input on this Mac: a browser switching tabs
+    /// goes through `TermWindowNotif` and keeps its own size.
+    fn reclaim_tab_switched_to(&mut self, tab_before: Option<TabId>) {
+        #[cfg(feature = "remote")]
+        if self.active_tab_id() != tab_before {
+            self.reclaim_active_tab_size();
+        }
+        #[cfg(not(feature = "remote"))]
+        let _ = tab_before;
+    }
+
+    #[cfg(feature = "remote")]
+    pub(crate) fn reclaim_active_tab_size(&mut self) {
+        let Some(tab) = Mux::get().get_active_tab_for_window(self.mux_window_id) else {
+            return;
+        };
+        self.reclaim_tab_size(&tab);
+    }
+
+    /// Size a tab a browser had sized back to this window.
+    #[cfg(feature = "remote")]
+    pub(crate) fn reclaim_tab_size(&mut self, tab: &Arc<Tab>) {
+        let size = tab.get_size();
+        if size.rows != self.terminal_size.rows || size.cols != self.terminal_size.cols {
+            tab.resize(self.terminal_size);
+        }
+        kaku_remote::release_web_size(tab.tab_id().into());
+    }
+
     fn arm_layout_sticky_fullscreen(&mut self) {
         if self.config.tab_bar_at_bottom {
             return;
@@ -1465,15 +1654,18 @@ impl TermWindow {
             } else {
                 16
             };
-        self.deferred_layout_relayout_epoch = self.deferred_layout_relayout_epoch.wrapping_add(1);
-        let epoch = self.deferred_layout_relayout_epoch;
+        self.resize_state.deferred_layout_relayout_epoch = self
+            .resize_state
+            .deferred_layout_relayout_epoch
+            .wrapping_add(1);
+        let epoch = self.resize_state.deferred_layout_relayout_epoch;
 
         let window = window.clone();
         promise::spawn::spawn_into_main_thread(async move {
             // Defer one frame so macOS can settle fullscreen/Space visibility state.
             Timer::after(Duration::from_millis(delay_ms)).await;
             window.notify(TermWindowNotif::Apply(Box::new(move |tw| {
-                if tw.deferred_layout_relayout_epoch != epoch {
+                if tw.resize_state.deferred_layout_relayout_epoch != epoch {
                     return;
                 }
                 if let Some(owned_window) = tw.window.as_ref().cloned() {
@@ -1510,18 +1702,35 @@ impl TermWindow {
 
     pub async fn new_window(mux_window_id: MuxWindowId) -> anyhow::Result<()> {
         crate::startup_trace::mark("TermWindow::new_window ENTER");
-        let config = configuration();
+        #[cfg(target_os = "macos")]
+        let initial_window_state = if front_end().is_hotkey_window(mux_window_id) {
+            WindowState::HOTKEY_WINDOW
+        } else {
+            WindowState::empty()
+        };
+        let config = window_configuration(initial_window_state, &Value::default());
         let dpi = config.dpi.unwrap_or_else(|| ::window::default_dpi()) as usize;
         crate::startup_trace::mark("  FontConfiguration#2 start");
         let fontconfig = Rc::new(FontConfiguration::new(Some(config.clone()), dpi)?);
         crate::startup_trace::mark("  FontConfiguration#2 done");
-        let persisted_font_scale = resize::load_persisted_font_scale(&config);
+        let persisted_font_scale = resize::load_persisted_font_scale(&config, initial_window_state);
         if let Some(font_scale) = persisted_font_scale {
             fontconfig.change_scaling(font_scale, dpi);
         }
 
         let mux = Mux::get();
         crate::startup_trace::mark("    mux.get_active_tab_for_window start");
+        {
+            let term_config: Arc<dyn TerminalConfiguration> =
+                Arc::new(TermConfig::with_config(config.clone()));
+            if let Some(window) = mux.get_window(mux_window_id) {
+                for tab in window.iter() {
+                    for pane in tab.iter_panes_ignoring_zoom() {
+                        pane.pane.set_config(Arc::clone(&term_config));
+                    }
+                }
+            }
+        }
         let size = match mux.get_active_tab_for_window(mux_window_id) {
             Some(tab) => tab.get_size(),
             None => {
@@ -1588,8 +1797,11 @@ impl TermWindow {
             pixel_max: terminal_size.pixel_width as f32,
             pixel_cell: render_metrics.cell_size.width as f32,
         };
-        let padding_left = config.window_padding.left.evaluate_as_pixels(h_context) as usize;
-        let padding_right = resize::effective_right_padding(&config, h_context) as usize;
+        let padding_left = resize::effective_window_padding(&config, initial_window_state)
+            .left
+            .evaluate_as_pixels(h_context) as usize;
+        let padding_right =
+            resize::effective_right_padding(&config, h_context, initial_window_state) as usize;
         let v_context = DimensionContext {
             dpi: dpi as f32,
             pixel_max: terminal_size.pixel_height as f32,
@@ -1601,7 +1813,7 @@ impl TermWindow {
             show_tab_bar,
             config.tab_bar_at_bottom,
             tab_bar_height,
-            false,
+            initial_window_state,
         );
 
         let mut dimensions = Dimensions {
@@ -1618,7 +1830,7 @@ impl TermWindow {
         // Mirror get_os_border() for non-fullscreen startup windows.
         let integrated_top_inset = crate::termwindow::render::borders::integrated_buttons_top_inset(
             &config,
-            false,
+            initial_window_state,
             show_tab_bar && !config.tab_bar_at_bottom,
             dpi as f32,
         );
@@ -1661,41 +1873,45 @@ impl TermWindow {
             last_frame_duration: Duration::ZERO,
             fps: 0.,
             config_subscription: None,
-            pending_config_reload_after_resize: false,
             silent_reload_queued: false,
             last_handled_appearance: None,
-            deferred_layout_relayout_epoch: 0,
             layout_sticky_fullscreen_until: None,
             closed_tab_history: std::collections::VecDeque::new(),
             os_parameters: None,
             render_backend: None,
             window: None,
+            window_destroyed: false,
             window_background,
             config: config.clone(),
             config_overrides: wezterm_dynamic::Value::default(),
             palette: None,
             focused: None,
+            ssh_pastes_in_flight: 0,
             mux_window_id,
             mux_window_id_for_subscriptions: Arc::new(Mutex::new(mux_window_id)),
+            mux_subscription_dead: Arc::new(AtomicBool::new(false)),
             fonts: Rc::clone(&fontconfig),
             render_metrics,
+            render_metrics_key: render_metrics_key(
+                &config,
+                dpi,
+                persisted_font_scale.unwrap_or(1.0),
+            ),
             dimensions,
-            window_state: WindowState::default(),
-            resizes_pending: 0,
-            is_repaint_pending: false,
-            pending_scale_changes: LinkedList::new(),
+            window_state: initial_window_state,
+            resize_state: ResizeLifecycleState::default(),
             terminal_size,
             render_state,
             keyboard: KeyboardInputState::new(InputMap::new(&config)),
             show_tab_bar,
             show_scroll_bar: config.enable_scroll_bar,
             tab_bar: TabBarState::default(),
+            touch_mode: false,
             fancy_tab_bar: None,
             right_status: String::new(),
             left_status: String::new(),
-            last_mouse_coords: (0, -1),
             window_drag: WindowDragState::default(),
-            current_mouse_event: None,
+            mouse: MouseInputState::default(),
             current_modifier_and_leds: Default::default(),
             prev_cursor: PrevCursorPos::new(),
             scrollbar: ScrollbarState::default(),
@@ -1703,11 +1919,9 @@ impl TermWindow {
             line_editor_selection_owner: None,
             tab_state: RefCell::new(HashMap::new()),
             pane_state: RefCell::new(HashMap::new()),
-            current_mouse_buttons: vec![],
-            current_mouse_capture: None,
-            selection_drag_active: false,
-            last_mouse_click: None,
             current_highlight: None,
+            wrapped_link_probe: None,
+            text_input_pane: None,
             quad_generation: 0,
             shape_generation: 0,
             shape_cache: RefCell::new(LfuCache::new(
@@ -1746,6 +1960,7 @@ impl TermWindow {
             pending_output_invalidate: false,
             status_update_queued: false,
             title_update_queued: false,
+            title_format_key: None,
             cursor_blink_state: RefCell::new(ColorEase::new(
                 config.cursor_blink_rate,
                 config.cursor_blink_ease_in,
@@ -1778,17 +1993,15 @@ impl TermWindow {
             split_drag_state: None,
             tab_drag_state: None,
             tab_position_animations: HashMap::new(),
-            last_ui_item: None,
             modal: RefCell::new(None),
             opengl_info: None,
             toast: None,
             toast_shaped_width: None,
+            agent_title: None,
+            agent_title_fitted: None,
             selection_copy_disabled_hint_shown: false,
             last_window_title: String::new(),
             ai_chat_overlay_panes: HashMap::new(),
-            live_resizing: false,
-            pending_screen_change_resize: false,
-            pending_pty_flush_after_resize: false,
         };
 
         let tw = Rc::new(RefCell::new(myself));
@@ -1860,17 +2073,31 @@ impl TermWindow {
         // NSWindow's NSAppearance to the resolved theme at window-creation time
         // (see apply_window_appearance in window/src/os/macos/window.rs).
         crate::startup_trace::mark("  window.show() start");
-        window.show();
+        #[cfg(target_os = "macos")]
+        if let Some(visible) = front_end().hotkey_window_initial_visibility(mux_window_id) {
+            window.initialize_hotkey_window(visible)?;
+        } else {
+            window.show();
+        }
         crate::startup_trace::mark("  window.show() done");
 
         crate::startup_trace::mark("  GPU init start");
-        let (gl, webgpu) = match config.front_end {
-            FrontEndSelection::WebGpu => match WebGpuState::new(&window, dimensions, &config).await
-            {
+        let want_webgpu = matches!(config.front_end, FrontEndSelection::WebGpu)
+            && !WEBGPU_UNAVAILABLE.load(Ordering::Relaxed);
+        let (gl, webgpu) = if want_webgpu {
+            match WebGpuState::new(&window, dimensions, &config).await {
                 Ok(state) => (None, Some(Rc::new(state))),
                 Err(err) => {
+                    // Whatever stops WebGpu from initializing is a property of
+                    // this machine's GPU stack, not of this window, so retrying
+                    // per window only repeats the cost. On an older Intel Mac
+                    // the failing attempt loses the device and takes upwards of
+                    // twenty seconds, which showed up as New Window and
+                    // Settings hanging on a spinner (#524).
+                    WEBGPU_UNAVAILABLE.store(true, Ordering::Relaxed);
                     log::error!(
-                        "WebGpu initialization failed; falling back to OpenGL. Error: {:#}",
+                        "WebGpu initialization failed; using OpenGL for this and \
+                         any later window. Error: {:#}",
                         err
                     );
                     let gl = window.enable_opengl().await.with_context(|| {
@@ -1878,8 +2105,9 @@ impl TermWindow {
                     })?;
                     (Some(gl), None)
                 }
-            },
-            _ => (Some(window.enable_opengl().await?), None),
+            }
+        } else {
+            (Some(window.enable_opengl().await?), None)
         };
         crate::startup_trace::mark("  GPU init done");
 
@@ -1934,9 +2162,16 @@ impl TermWindow {
         event: WindowEvent,
         window: &Window,
     ) -> anyhow::Result<bool> {
+        // AppKit can deliver a queued repaint or notification after Destroyed.
+        // `window.is_none()` also holds during native creation, so track teardown
+        // explicitly instead of dropping the initialization events as well.
+        if self.window_destroyed {
+            return Ok(false);
+        }
         log::trace!("{event:?}");
         match event {
             WindowEvent::Destroyed => {
+                self.window_destroyed = true;
                 self.window.take();
                 self.event_states.clear();
                 // Ensure that we cancel any overlays we had running, so
@@ -1981,6 +2216,47 @@ impl TermWindow {
             }
             WindowEvent::PerformKeyAssignment(action) => {
                 if let Some(pane) = self.get_active_pane_or_overlay() {
+                    let tab_before = self.active_tab_id();
+                    self.perform_key_assignment(&pane, &action)?;
+                    self.reclaim_tab_switched_to(tab_before);
+                    window.invalidate();
+                }
+                Ok(true)
+            }
+            WindowEvent::PerformKeyAssignmentForPane { action, pane_id } => {
+                let pane_id = PaneId::new(pane_id);
+                let mux = Mux::get();
+                let tab_id = match mux.resolve_pane_id(pane_id) {
+                    Some((_, window_id, tab_id)) if window_id == self.mux_window_id => tab_id,
+                    _ => return Ok(true),
+                };
+
+                // Close the menu's tab in place, like middle-click. Focusing it
+                // first would leave the user on its neighbor instead of the tab
+                // they were on.
+                if let KeyAssignment::CloseCurrentTab { confirm } = action {
+                    let tab_idx = mux
+                        .get_window(self.mux_window_id)
+                        .and_then(|window| window.idx_by_id(tab_id));
+                    if let Some(tab_idx) = tab_idx {
+                        self.close_specific_tab(tab_idx, confirm);
+                        window.invalidate();
+                    }
+                    return Ok(true);
+                }
+
+                // Actions such as SplitPane and CloseCurrentPane consult mux active
+                // state internally. Restore the clicked pane as active, then resolve
+                // its current overlay. If it exited while the menu was open, no-op.
+                if mux.focus_pane_and_containing_tab(pane_id).is_err() {
+                    return Ok(true);
+                }
+                let overlay = self
+                    .pane_state(pane_id)
+                    .overlay
+                    .as_ref()
+                    .map(|overlay| Arc::clone(&overlay.pane));
+                if let Some(pane) = overlay.or_else(|| mux.get_pane(pane_id)) {
                     self.perform_key_assignment(&pane, &action)?;
                     window.invalidate();
                 }
@@ -1995,7 +2271,10 @@ impl TermWindow {
                 Ok(true)
             }
             WindowEvent::MouseEvent(event) => {
+                let tab_before = self.active_tab_id();
                 self.mouse_event_impl(event, window);
+                self.reclaim_tab_switched_to(tab_before);
+                self.replay_long_press(window);
                 Ok(true)
             }
             WindowEvent::MouseLeave => {
@@ -2018,9 +2297,9 @@ impl TermWindow {
                 Ok(true)
             }
             WindowEvent::SetInnerSizeCompleted => {
-                self.resizes_pending -= 1;
-                if self.is_repaint_pending {
-                    self.is_repaint_pending = false;
+                self.resize_state.resizes_pending -= 1;
+                if self.resize_state.is_repaint_pending {
+                    self.resize_state.is_repaint_pending = false;
                     if self.webgpu().is_some() {
                         self.do_paint_webgpu()?;
                     } else {
@@ -2037,11 +2316,15 @@ impl TermWindow {
                 Ok(true)
             }
             WindowEvent::RawKeyEvent(event) => {
+                let tab_before = self.active_tab_id();
                 self.raw_key_event_impl(event, window);
+                self.reclaim_tab_switched_to(tab_before);
                 Ok(true)
             }
             WindowEvent::KeyEvent(event) => {
+                let tab_before = self.active_tab_id();
                 self.key_event_impl(event, window);
+                self.reclaim_tab_switched_to(tab_before);
                 Ok(true)
             }
             WindowEvent::AdviseDeadKeyStatus(status) => {
@@ -2058,8 +2341,8 @@ impl TermWindow {
                 Ok(true)
             }
             WindowEvent::NeedRepaint => {
-                if self.resizes_pending > 0 {
-                    self.is_repaint_pending = true;
+                if self.resize_state.resizes_pending > 0 {
+                    self.resize_state.is_repaint_pending = true;
                     Ok(true)
                 } else if self.webgpu().is_some() {
                     self.do_paint_webgpu()
@@ -2253,6 +2536,21 @@ impl TermWindow {
                 self.invalidate_modal();
                 window.invalidate();
             }
+            #[cfg(feature = "remote")]
+            TermWindowNotif::CloseConfirmedTab { tab_id } => {
+                let mux = Mux::get();
+                let in_this_window = mux
+                    .get_window(self.mux_window_id)
+                    .and_then(|w| w.idx_by_id(tab_id))
+                    .is_some();
+                if let (true, Some(tab)) = (in_this_window, mux.get_tab(tab_id)) {
+                    // Same bookkeeping as close_specific_tab, so Cmd+Shift+T
+                    // can reopen a tab closed from the browser.
+                    self.record_closed_tab_cwd(&tab);
+                    mux.remove_tab(tab_id);
+                    window.invalidate();
+                }
+            }
             TermWindowNotif::PerformAssignment {
                 pane_id,
                 assignment,
@@ -2407,9 +2705,37 @@ impl TermWindow {
                     }
                     drop(per_pane);
 
+                    // The bounce is decided apart from the unread mark: a
+                    // pane already marked while the window had focus still
+                    // bounces once its next bell rings in the background.
+                    let bounce = dock_bounce_for_bell(
+                        app_is_active(),
+                        pane_id,
+                        DOCK_BOUNCED_PANES
+                            .lock()
+                            .unwrap()
+                            .get_or_insert_with(HashSet::new),
+                    );
+                    if bounce {
+                        match self.config.bell_dock_bounce {
+                            DockBounce::Disabled => {}
+                            DockBounce::Once => Connection::get()
+                                .expect("on main thread")
+                                .request_attention(false),
+                            DockBounce::UntilFocused => Connection::get()
+                                .expect("on main thread")
+                                .request_attention(true),
+                        }
+                    }
+
                     // Update global Dock badge count
                     if should_mark_unread {
                         front_end().adjust_unread_bell_count(1);
+                        // The web terminal reads tab titles from the title
+                        // pass, which a repaint alone does not run, so the
+                        // bell dot would only show there on some later event.
+                        #[cfg(feature = "remote")]
+                        self.update_title();
                     }
 
                     // Show macOS system notification when window is not focused
@@ -2443,6 +2769,7 @@ impl TermWindow {
                             ),
                             url: None,
                             timeout: Some(Duration::from_secs(5)),
+                            pane_id: Some(pane_id.as_usize()),
                         }
                         .show();
                     }
@@ -2470,12 +2797,31 @@ impl TermWindow {
                         self.pane_state(pane_id).has_unread_notification = true;
                     }
 
-                    if !window_has_focus {
+                    // The only place OSC 9 / OSC 777 notifications become system
+                    // notifications; the frontend used to post a second copy.
+                    let in_active_tab = Mux::get()
+                        .get_active_tab_for_window(self.mux_window_id)
+                        .map_or(false, |tab| tab.contains_pane(pane_id));
+                    if !should_show_toast(
+                        self.config.notification_handling,
+                        window_has_focus,
+                        in_active_tab,
+                        is_inactive,
+                    ) {
+                        // Only the refusals, so a missing notification can be
+                        // told apart from one macOS received and dropped.
+                        log::info!(
+                            "osc notification not shown: notification_handling={:?} window_focused={window_has_focus} active_tab={in_active_tab} focused_pane={}",
+                            self.config.notification_handling,
+                            !is_inactive
+                        );
+                    } else {
                         ToastNotification {
                             title: title.unwrap_or_else(|| "Kaku".to_string()),
                             message: body,
                             url: None,
                             timeout: Some(Duration::from_secs(5)),
+                            pane_id: Some(pane_id.as_usize()),
                         }
                         .show();
                     }
@@ -2483,13 +2829,17 @@ impl TermWindow {
                     self.update_title();
                     window.invalidate();
                 }
-                MuxNotification::TabAddedToWindow {
-                    window_id: _,
-                    tab_id,
-                } => {
+                MuxNotification::TabAddedToWindow { window_id, tab_id } => {
+                    if window_id != self.mux_window_id {
+                        return Ok(());
+                    }
                     let mux = Mux::get();
                     let mut size = self.terminal_size;
                     if let Some(tab) = mux.get_tab(tab_id) {
+                        if front_end().is_hotkey_window(self.mux_window_id) {
+                            tab.resize(self.terminal_size);
+                            return Ok(());
+                        }
                         // If we attached to a remote domain and loaded in
                         // a tab async, we need to fixup its size, either
                         // by resizing it or resizes ourselves.
@@ -2515,7 +2865,9 @@ impl TermWindow {
                     }
                 }
                 MuxNotification::PaneOutput(pane_id) => {
-                    self.mux_pane_output_event(pane_id);
+                    if self.pane_output_changes_display(pane_id) {
+                        self.mux_pane_output_event(pane_id);
+                    }
                 }
                 MuxNotification::WindowInvalidated(_) => {
                     window.invalidate();
@@ -2564,6 +2916,7 @@ impl TermWindow {
                 MuxNotification::WorkspaceRenamed { .. }
                 | MuxNotification::WindowWorkspaceChanged(_)
                 | MuxNotification::ActiveWorkspaceChanged(_)
+                | MuxNotification::PaneProgramResumeChanged(_)
                 | MuxNotification::Empty
                 | MuxNotification::WindowCreated(_) => {}
             },
@@ -2615,7 +2968,7 @@ impl TermWindow {
     }
 
     fn set_inner_size(&mut self, window: &Window, width: usize, height: usize) {
-        self.resizes_pending += 1;
+        self.resize_state.resizes_pending += 1;
         window.set_inner_size(width, height);
     }
 
@@ -2663,17 +3016,6 @@ impl TermWindow {
     fn apply_icon(_window: &Window) -> anyhow::Result<()> {
         // On macOS the app bundle provides the icon via Info.plist;
         // set_icon() is a no-op there, so skip the PNG decode entirely.
-        #[cfg(not(target_os = "macos"))]
-        {
-            let image = image::load_from_memory(ICON_DATA)?.into_rgba8();
-            let (width, height) = image.dimensions();
-            _window.set_icon(Image::with_rgba32(
-                width as usize,
-                height as usize,
-                width as usize * 4,
-                image.as_raw(),
-            ));
-        }
         Ok(())
     }
 
@@ -2736,6 +3078,27 @@ impl TermWindow {
         })
     }
 
+    /// Output made only of titles, user vars, the working directory or
+    /// progress draws nothing in the pane, so it needs no repaint here:
+    /// what shows those repaints through its alert and `update_title`
+    /// (#585). Panes that cannot tell, such as overlays and remote panes,
+    /// always repaint. Other callers of `mux_pane_output_event` are not
+    /// filtered.
+    fn pane_output_changes_display(&mut self, pane_id: PaneId) -> bool {
+        let Some(pane) = Mux::get().get_pane(pane_id) else {
+            return true;
+        };
+        let Some(seqno) = pane.get_visible_seqno() else {
+            return true;
+        };
+        let mut state = self.pane_state(pane_id);
+        if state.last_output_visible_seqno == Some(seqno) {
+            return false;
+        }
+        state.last_output_visible_seqno = Some(seqno);
+        true
+    }
+
     fn mux_pane_output_event(&mut self, pane_id: PaneId) {
         metrics::histogram!("mux.pane_output_event.rate").record(1.);
         if self.is_pane_visible(pane_id) {
@@ -2784,14 +3147,13 @@ impl TermWindow {
             | MuxNotification::PaneRemoved(_)
             | MuxNotification::PaneOutput(_)
             | MuxNotification::Alert { .. } => {
-                // Verify window still exists
+                // The window can be missing while a workspace switch is
+                // still settling its id: skip this notification but keep
+                // the subscription, or the window stops repainting until
+                // the next key (upstream WezTerm #7444).
                 let mux = Mux::get();
                 if mux.get_window(mux_window_id).is_none() {
-                    log::debug!(
-                        "mux_window_id={} not found, cancel subscription",
-                        mux_window_id
-                    );
-                    return false;
+                    return true;
                 }
             }
             MuxNotification::PaneAdded(_) => {
@@ -2810,7 +3172,7 @@ impl TermWindow {
         let window = self.window.clone().expect("window to be valid on startup");
         let mux_window_id = Arc::clone(&self.mux_window_id_for_subscriptions);
         let mux = Mux::get();
-        let dead = Arc::new(AtomicBool::new(false));
+        let dead = Arc::clone(&self.mux_subscription_dead);
         mux.subscribe(move |n| {
             if dead.load(Ordering::Relaxed) {
                 return false;
@@ -2833,12 +3195,10 @@ impl TermWindow {
                         return true;
                     }
                 }
-                MuxNotification::WindowRemoved(window_id) => {
-                    if *window_id != mux_window_id {
-                        return true;
-                    }
-                    dead.store(true, Ordering::Relaxed);
-                    return false;
+                // Even our own id: it may be the old one of a workspace
+                // switch. The subscription ends when this window drops.
+                MuxNotification::WindowRemoved(_) => {
+                    return true;
                 }
                 // Notifications with pane_id: check pane ownership
                 MuxNotification::PaneOutput(pane_id)
@@ -2888,6 +3248,7 @@ impl TermWindow {
                 | MuxNotification::WindowCreated(_)
                 | MuxNotification::ActiveWorkspaceChanged(_)
                 | MuxNotification::WorkspaceRenamed { .. }
+                | MuxNotification::PaneProgramResumeChanged(_)
                 | MuxNotification::Empty
                 | MuxNotification::WindowWorkspaceChanged(_) => {
                     return true;
@@ -3034,19 +3395,26 @@ impl TermWindow {
             &self.config,
             DimensionContext {
                 dpi: self.dimensions.dpi as f32,
-                pixel_max: self.terminal_size.pixel_height as f32,
+                pixel_max: resize::padding_pixel_max(
+                    self.window_state,
+                    self.dimensions.pixel_height,
+                    self.terminal_size.pixel_height,
+                ),
                 pixel_cell: self.render_metrics.cell_size.height as f32,
             },
             self.show_tab_bar,
             self.config.tab_bar_at_bottom,
             tab_bar_height,
-            self.layout_uses_edge_to_edge_padding(),
+            self.window_state,
         )
     }
 
     /// Decide whether the tab bar should be visible based on tab count,
     /// fullscreen state, and config.
     fn should_show_tab_bar(&self, num_tabs: usize) -> bool {
+        if self.touch_mode {
+            return true;
+        }
         let is_full_screen = self.layout_is_effective_fullscreen();
         if is_full_screen {
             // Always show tab bar in fullscreen mode to display the right status (time)
@@ -3081,17 +3449,23 @@ impl TermWindow {
     fn palette(&mut self) -> &ColorPalette {
         if self.palette.is_none() {
             self.palette
-                .replace(config::TermConfig::new().color_palette());
+                .replace(TermConfig::with_config(self.config.clone()).color_palette());
         }
         self.palette.as_ref().unwrap()
+    }
+
+    /// The frame color of confirmation dialogs, from this window's palette.
+    fn confirm_frame_color(&mut self) -> termwiz::color::SrgbaTuple {
+        let palette = self.palette();
+        crate::overlay::divider_color(palette.background, palette.foreground)
     }
 
     pub fn config_was_reloaded(&mut self) {
         // Skip config reload during live resizing to avoid performance issues
         // when dragging the window. The reload will be processed after resize completes.
-        if self.live_resizing {
+        if self.resize_state.live_resizing {
             log::trace!("Skipping config reload during live resizing");
-            self.pending_config_reload_after_resize = true;
+            self.resize_state.pending_config_reload_after_resize = true;
             return;
         }
 
@@ -3099,8 +3473,8 @@ impl TermWindow {
     }
 
     fn config_was_reloaded_silently(&mut self) {
-        if self.live_resizing {
-            self.pending_config_reload_after_resize = true;
+        if self.resize_state.live_resizing {
+            self.resize_state.pending_config_reload_after_resize = true;
             return;
         }
         self.config_was_reloaded_impl();
@@ -3121,28 +3495,20 @@ impl TermWindow {
             },
             |conn| conn.name(),
         );
-        let config = if matches!(&self.config_overrides, Value::Null)
-            || matches!(&self.config_overrides, Value::Object(obj) if obj.is_empty())
-        {
-            configuration()
-        } else {
-            match config::overridden_config(&self.config_overrides) {
-                Ok(config) => config,
-                Err(err) => {
-                    log::error!(
-                        "Failed to apply config overrides to window: {:#}: {:?}",
-                        err,
-                        self.config_overrides
-                    );
-                    configuration()
-                }
-            }
-        };
+        let config = window_configuration(self.window_state, &self.config_overrides);
+        let reset_hotkey_font_scale = self.window_state.contains(WindowState::HOTKEY_WINDOW)
+            && self.config.font_size != config.font_size;
         self.config = config.clone();
         self.palette.take();
         let chat_colors = ai_chat::chat_palette(self.palette());
-        self.ai_chat_overlay_panes
-            .retain(|_, sender| sender.send(chat_colors.clone()).is_ok());
+        self.ai_chat_overlay_panes.retain(|_pane_id, sender| {
+            let open = sender.send(chat_colors.clone()).is_ok();
+            #[cfg(feature = "remote")]
+            if !open {
+                kaku_remote::set_ai_chat_open((*_pane_id).into(), false);
+            }
+            open
+        });
 
         let mux = Mux::get();
         let window = match mux.get_window(self.mux_window_id) {
@@ -3197,6 +3563,9 @@ impl TermWindow {
         if let Err(err) = self.fonts.config_changed(&config) {
             log::error!("Failed to load font configuration: {:#}", err);
         }
+        if reset_hotkey_font_scale {
+            self.fonts.change_scaling(1.0, self.dimensions.dpi as usize);
+        }
 
         // Recreate texture atlas to ensure subpixel AA and font rendering changes
         // correctly flush out the old cached glyphs when theme changes.
@@ -3237,7 +3606,10 @@ impl TermWindow {
             self.apply_dimensions(&dimensions, None, &window, true);
             self.update_scrollbar();
             // Rebuild tab bar state synchronously so tab bar colors match the
-            // new palette in the same invalidate cycle as pane colors.
+            // new palette in the same invalidate cycle as pane colors. A
+            // per-window override keeps the global config generation, so the
+            // cached title inputs would compare equal and skip the rebuild.
+            self.title_format_key = None;
             self.update_title_impl();
             window.config_did_change(&config);
             self.quad_generation += 1;
@@ -3349,9 +3721,15 @@ impl TermWindow {
     }
 
     fn update_scrollbar_hovering(&mut self, pane: &Arc<dyn Pane>, context: &dyn WindowOps) {
-        let hovering = self.current_mouse_event.as_ref().is_some_and(|event| {
-            matches!(self.current_mouse_capture, None | Some(MouseCapture::UI))
-                && self.scrollbar_track_for_pane(pane).is_some_and(|track| {
+        let hovering = self
+            .mouse
+            .current_mouse_event
+            .as_ref()
+            .is_some_and(|event| {
+                matches!(
+                    self.mouse.current_mouse_capture,
+                    None | Some(MouseCapture::UI)
+                ) && self.scrollbar_track_for_pane(pane).is_some_and(|track| {
                     scrollbar_hover_hit(
                         track.x,
                         track.top,
@@ -3361,7 +3739,7 @@ impl TermWindow {
                         event.coords.y,
                     )
                 })
-        });
+            });
 
         if hovering != self.scrollbar.hovering {
             self.scrollbar.hovering = hovering;
@@ -3411,7 +3789,7 @@ impl TermWindow {
         let is_scrolled = self.effective_viewport(pane).is_some();
         let is_dragging = self.scrollbar_is_dragging();
         let is_hovering = matches!(
-            &self.current_mouse_event,
+            &self.mouse.current_mouse_event,
             Some(event)
                 if scrollbar_hover_hit(
                     track_x,
@@ -3420,7 +3798,7 @@ impl TermWindow {
                     track_height,
                     event.coords.x,
                     event.coords.y,
-                ) && matches!(self.current_mouse_capture, None | Some(MouseCapture::UI))
+                ) && matches!(self.mouse.current_mouse_capture, None | Some(MouseCapture::UI))
         );
         let is_light = is_light_color(&pane.palette().background);
         let mut alpha: f32 = if is_scrolled {
@@ -3572,66 +3950,122 @@ impl TermWindow {
         self.schedule_title_update();
     }
 
-    fn update_title_impl(&mut self) {
+    pub(crate) fn update_title_impl(&mut self) {
         let mux = Mux::get();
         let window = match mux.get_window(self.mux_window_id) {
             Some(window) => window,
             _ => return,
         };
-        let tabs = self.get_tab_information();
-        let panes = self.get_pane_information();
-        let active_tab = tabs.iter().find(|t| t.is_active).cloned();
-        let active_pane = panes.iter().find(|p| p.is_active).cloned();
+        let num_tabs = window.len();
+        let key = self.capture_title_format_key(&window);
+        let inputs_changed = self.title_format_key.as_ref() != Some(&key);
 
-        let border = self.get_os_border();
-        let tab_bar_height = self.tab_bar_pixel_height().unwrap_or(0.);
-        let tab_bar_y = if self.config.tab_bar_at_bottom {
-            ((self.dimensions.pixel_height as f32) - (tab_bar_height + border.bottom.get() as f32))
-                .max(0.)
-        } else {
-            border.top.get() as f32
-        };
+        // Progress ticks and other alerts call this on every update. The
+        // callbacks serialize the whole config, so skip them when the values
+        // they read are unchanged. Agent title, menu state and tab-bar
+        // visibility still run below.
+        let formatted = if inputs_changed {
+            self.title_format_key = Some(key);
+            let tabs = self.get_tab_information();
+            let panes = self.get_pane_information();
+            let active_tab = tabs.iter().find(|t| t.is_active).cloned();
+            let active_pane = panes.iter().find(|p| p.is_active).cloned();
 
-        let tab_bar_height = self.tab_bar_pixel_height().unwrap_or(0.);
-
-        let hovering_in_tab_bar = match &self.current_mouse_event {
-            Some(event) => {
-                let mouse_y = event.coords.y as f32;
-                mouse_y >= tab_bar_y as f32 && mouse_y < tab_bar_y as f32 + tab_bar_height
-            }
-            None => false,
-        };
-
-        let new_tab_bar = TabBarState::new(
-            self.dimensions.pixel_width / self.render_metrics.cell_size.width as usize,
-            if hovering_in_tab_bar {
-                Some(self.last_mouse_coords.0)
+            let border = self.get_os_border();
+            let tab_bar_height = self.tab_bar_pixel_height().unwrap_or(0.);
+            let tab_bar_y = if self.config.tab_bar_at_bottom {
+                ((self.dimensions.pixel_height as f32)
+                    - (tab_bar_height + border.bottom.get() as f32))
+                    .max(0.)
             } else {
-                None
-            },
-            &tabs,
-            &panes,
-            self.layout_is_effective_fullscreen(),
-            self.config.resolved_palette.tab_bar.as_ref(),
-            &self.config,
-            &self.left_status,
-            &self.right_status,
-        );
-        if new_tab_bar != self.tab_bar {
-            self.tab_bar = new_tab_bar;
-            self.invalidate_fancy_tab_bar();
-            self.invalidate_modal();
+                border.top.get() as f32
+            };
+
+            let new_tab_bar = TabBarState::new(
+                self.dimensions.pixel_width / self.render_metrics.cell_size.width.max(1) as usize,
+                self.mouse.tab_bar_mouse_column(
+                    tab_bar_y,
+                    tab_bar_height,
+                    self.render_metrics.cell_size.width.max(1) as usize,
+                    self.config.use_fancy_tab_bar,
+                ),
+                &tabs,
+                &panes,
+                self.layout_is_effective_fullscreen(),
+                self.config.resolved_palette.tab_bar.as_ref(),
+                &self.config,
+                &self.left_status,
+                &self.right_status,
+                self.touch_mode,
+            );
+            if new_tab_bar != self.tab_bar {
+                self.tab_bar = new_tab_bar;
+                self.invalidate_fancy_tab_bar();
+                self.invalidate_modal();
+                // A hidden tab bar draws nothing, so a title or progress change in
+                // it needs no repaint (#585). Showing the bar later relayouts and
+                // repaints through the visibility sync at the end of this function.
+                if self.show_tab_bar {
+                    if let Some(window) = self.window.as_ref() {
+                        window.invalidate();
+                    }
+                }
+            }
+            Some((tabs, panes, active_tab, active_pane))
+        } else {
+            log::trace!(
+                "title inputs unchanged; skipping format-tab-title and format-window-title"
+            );
+            None
+        };
+
+        let agent_title = self.active_agent_title();
+        if agent_title != self.agent_title {
+            self.agent_title = agent_title;
             if let Some(window) = self.window.as_ref() {
                 window.invalidate();
             }
         }
 
-        let num_tabs = window.len();
         if num_tabs == 0 {
             return;
         }
         drop(window);
+        self.sync_window_menu_states();
 
+        let title = formatted.map(|(tabs, panes, active_tab, active_pane)| {
+            self.format_window_title(num_tabs, tabs, panes, active_tab, active_pane)
+        });
+
+        if let Some(window) = self.window.as_ref().cloned() {
+            if let Some(title) = title {
+                if title != self.last_window_title {
+                    self.last_window_title = title.clone();
+                    window.set_title(&title);
+                }
+            }
+
+            // If the number of tabs changed and caused the tab bar to
+            // hide/show, then we'll need to resize things. We only update
+            // what's needed for tab bar visibility to avoid the stutter
+            // caused by a full config_was_reloaded() call.
+            if self.sync_tab_bar_visibility_for_window_state("update_title:sync_tab_bar") {
+                let dimensions = self.dimensions;
+                self.apply_dimensions(&dimensions, None, &window, true);
+                window.invalidate();
+            }
+        }
+        self.schedule_next_status_update();
+    }
+
+    fn format_window_title(
+        &self,
+        num_tabs: usize,
+        tabs: Vec<TabInformation>,
+        panes: Vec<PaneInformation>,
+        active_tab: Option<TabInformation>,
+        active_pane: Option<PaneInformation>,
+    ) -> String {
         let title = match config::run_immediate_with_lua_config(|lua| {
             if let Some(lua) = lua {
                 let tabs = lua.create_sequence_from(tabs.clone().into_iter())?;
@@ -3665,7 +4099,7 @@ impl TermWindow {
             }
         };
 
-        let title = match title {
+        match title {
             Some(title) => title,
             None => {
                 if let (Some(pos), Some(tab)) = (active_pane, active_tab) {
@@ -3684,25 +4118,7 @@ impl TermWindow {
                     "".to_string()
                 }
             }
-        };
-
-        if let Some(window) = self.window.as_ref().cloned() {
-            if title != self.last_window_title {
-                self.last_window_title = title.clone();
-                window.set_title(&title);
-            }
-
-            // If the number of tabs changed and caused the tab bar to
-            // hide/show, then we'll need to resize things. We only update
-            // what's needed for tab bar visibility to avoid the stutter
-            // caused by a full config_was_reloaded() call.
-            if self.sync_tab_bar_visibility_for_window_state("update_title:sync_tab_bar") {
-                let dimensions = self.dimensions;
-                self.apply_dimensions(&dimensions, None, &window, true);
-                window.invalidate();
-            }
         }
-        self.schedule_next_status_update();
     }
 
     fn schedule_next_status_update(&mut self) {
@@ -3727,25 +4143,28 @@ impl TermWindow {
         if let Some(win) = self.window.as_ref() {
             let cursor = pos.pane.get_cursor_position();
             let top = pos.pane.get_dimensions().physical_top;
-            let tab_bar_height = if self.show_tab_bar && !self.config.tab_bar_at_bottom {
-                self.tab_bar_pixel_height().unwrap()
-            } else {
-                0.0
-            };
-            let (padding_left, padding_top) = self.padding_left_top();
+            // Use the same origin the pane renderer uses, so the IME candidate
+            // window and accessibility caret land on the drawn cursor cell. The
+            // os border carries the integrated-buttons top clearance (#615).
+            let (_, padding_top) = self.padding_left_top();
+            let content_left = self.content_left_inset();
+            let first_row_y = self.terminal_first_row_offset() + padding_top;
 
             let r = Rect::new(
                 Point::new(
                     (((cursor.x + pos.left) as isize).max(0) * self.render_metrics.cell_size.width)
-                        .add(padding_left as isize),
+                        .add(content_left as isize),
                     ((cursor.y + pos.top as isize - top).max(0)
                         * self.render_metrics.cell_size.height)
-                        .add(tab_bar_height as isize)
-                        .add(padding_top as isize),
+                        .add(first_row_y as isize),
                 ),
                 self.render_metrics.cell_size,
             );
             win.set_text_cursor_position(r);
+            let pane_id = pos.pane.pane_id();
+            if self.text_input_pane.replace(pane_id) != Some(pane_id) {
+                win.notify_text_input_target_changed();
+            }
         }
     }
 
@@ -3838,6 +4257,66 @@ impl TermWindow {
         Ok(())
     }
 
+    /// Cmd+J: go to the next pane, in tab order after the current one,
+    /// whose tab dot is lit (`tab_wants_attention`'s rule), activating its
+    /// tab and then the pane itself. Does nothing when no pane wants you.
+    fn activate_next_attention_tab(&mut self) -> anyhow::Result<()> {
+        let mux = Mux::get();
+        let (active_idx, tabs) = {
+            let window = mux
+                .get_window(self.mux_window_id)
+                .ok_or_else(|| anyhow!("no such window"))?;
+            (
+                window.get_active_idx(),
+                window.iter().cloned().collect::<Vec<_>>(),
+            )
+        };
+        let active_pane = self.get_active_pane_no_overlay().map(|p| p.pane_id());
+        let wants = {
+            let pane_state = self.pane_state.borrow();
+            tabs.iter()
+                .map(|tab| {
+                    tab.iter_panes_ignoring_zoom()
+                        .into_iter()
+                        .map(|pos| {
+                            let state = pane_state.get(&pos.pane.pane_id());
+                            let unread = state.is_some_and(|state| {
+                                state.has_unread_notification
+                                    || (self.config.bell_tab_indicator && state.has_unread_bell)
+                            });
+                            (
+                                pos.pane.clone(),
+                                Some(pos.pane.pane_id()) != active_pane
+                                    && (unread
+                                        || matches!(
+                                            pos.pane.get_progress(),
+                                            Progress::Paused | Progress::Error(_)
+                                        )),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        let flags: Vec<Vec<bool>> = wants
+            .iter()
+            .map(|panes| panes.iter().map(|(_, wants)| *wants).collect())
+            .collect();
+        let Some((tab_idx, pane_idx)) = next_attention_pane(active_idx, &flags) else {
+            return Ok(());
+        };
+        let pane = wants[tab_idx][pane_idx].0.clone();
+        if tab_idx != active_idx {
+            self.activate_tab(tab_idx as isize)?;
+        }
+        tabs[tab_idx].focus_pane_unzooming(&pane);
+        self.update_title();
+        if let Some(window) = self.window.as_ref() {
+            window.invalidate();
+        }
+        Ok(())
+    }
+
     fn activate_tab_relative(&mut self, delta: isize, wrap: bool) -> anyhow::Result<()> {
         let mux = Mux::get();
         let window = mux
@@ -3902,6 +4381,48 @@ impl TermWindow {
         self.update_title();
         self.update_scrollbar();
 
+        Ok(())
+    }
+
+    /// Move the focused pane out of its split, into a new tab or window.
+    ///
+    /// This used to open the letter-labelled pane picker first, which users
+    /// found confusing; the pane they mean is the one they are in.
+    fn move_active_pane_out(
+        &mut self,
+        pane: &Arc<dyn Pane>,
+        new_window: bool,
+    ) -> anyhow::Result<()> {
+        let mux = Mux::get();
+        let tab = mux
+            .get_active_tab_for_window(self.mux_window_id)
+            .ok_or_else(|| anyhow!("no active tab"))?;
+
+        // A lone pane already is the whole tab: moving it to a new tab would
+        // only reorder tabs, and a new window is exactly MoveTabToNewWindow.
+        if tab.count_panes_blocking() < 2 {
+            if new_window {
+                self.move_tab_to_new_window()?;
+            }
+            return Ok(());
+        }
+
+        let pane_id = pane.pane_id();
+        let window_id = if new_window {
+            None
+        } else {
+            Some(self.mux_window_id)
+        };
+        promise::spawn::spawn(async move {
+            if let Err(err) = mux.move_pane_to_new_tab(pane_id, window_id, None).await {
+                log::error!("failed to move_pane_to_new_tab: {err:#}");
+                return;
+            }
+            if !new_window {
+                mux.focus_pane_and_containing_tab(pane_id).ok();
+            }
+        })
+        .detach();
         Ok(())
     }
 
@@ -4085,8 +4606,9 @@ impl TermWindow {
         let gui_win = GuiWin::new(self);
         let pane = MuxPane(pane.pane_id());
 
+        let frame = self.confirm_frame_color();
         let (overlay, future) = start_overlay(self, &tab, move |_tab_id, term| {
-            crate::overlay::confirm::show_confirmation_overlay(term, args, gui_win, pane)
+            crate::overlay::confirm::show_confirmation_overlay(frame, term, args, gui_win, pane)
         });
         self.assign_overlay(tab.tab_id(), overlay);
         promise::spawn::spawn(future).detach();
@@ -4104,8 +4626,10 @@ impl TermWindow {
         };
 
         if let Some(window) = self.window.clone() {
+            let running_processes = collect_running_processes_across_windows(&mux);
+            let frame = self.confirm_frame_color();
             let (overlay, future) = start_overlay(self, &tab, move |tab_id, term| {
-                crate::overlay::confirm_apply_update(term, window, tab_id)
+                crate::overlay::confirm_apply_update(frame, term, window, tab_id, running_processes)
             });
             self.assign_overlay(tab.tab_id(), overlay);
             promise::spawn::spawn(future).detach();
@@ -4185,10 +4709,12 @@ impl TermWindow {
             }
         };
 
-        let domain_id_of_current_pane = tab
-            .get_active_pane()
-            .expect("tab has no panes!")
-            .domain_id();
+        // Release builds abort on panic, so a tab caught mid-teardown must not
+        // take every window down with it.
+        let Some(domain_id_of_current_pane) = tab.get_active_pane().map(|pane| pane.domain_id())
+        else {
+            return;
+        };
         let pane_id = pane.pane_id();
         let tab_id = tab.tab_id();
         let title = args.title.unwrap();
@@ -4404,7 +4930,7 @@ impl TermWindow {
     }
 
     fn scroll_by_current_event_wheel_delta(&mut self, pane: &Arc<dyn Pane>) -> anyhow::Result<()> {
-        if let Some(event) = &self.current_mouse_event {
+        if let Some(event) = &self.mouse.current_mouse_event {
             let amount = match event.kind {
                 MouseEventKind::VertWheel(amount) => -amount,
                 _ => return Ok(()),
@@ -4635,6 +5161,7 @@ impl TermWindow {
                 self.activate_tab_relative(*n, false)?;
             }
             ActivateLastTab => self.activate_last_tab()?,
+            ActivateNextAttentionTab => self.activate_next_attention_tab()?,
             DecreaseFontSize => self.decrease_font_size(),
             IncreaseFontSize => self.increase_font_size(),
             ResetFontSize => self.reset_font_size(),
@@ -4713,7 +5240,9 @@ impl TermWindow {
             ScrollToPrompt(n) => self.scroll_to_prompt(*n, pane)?,
             ScrollToTop => self.scroll_to_top(pane),
             ScrollToBottom => self.scroll_to_bottom(pane),
+            ToggleTouchMode => self.toggle_touch_mode(),
             ShowTabNavigator => self.show_tab_navigator(),
+            RenameCurrentTab => self.begin_active_tab_rename()?,
             ShowDebugOverlay => {
                 crate::frontend::run_kaku_doctor_in_new_tab();
             }
@@ -4755,8 +5284,10 @@ impl TermWindow {
                     };
 
                     if let Some(window) = self.window.clone() {
+                        let running_processes = collect_running_processes_across_windows(&mux);
+                        let frame = self.confirm_frame_color();
                         let (overlay, future) = start_overlay(self, &tab, move |tab_id, term| {
-                            confirm_quit_program(term, window, tab_id)
+                            confirm_quit_program(frame, term, window, tab_id, running_processes)
                         });
                         self.assign_overlay(tab.tab_id(), overlay);
                         promise::spawn::spawn(future).detach();
@@ -4768,11 +5299,6 @@ impl TermWindow {
                             ::window::QuitOrigin::WindowScopeQuitApplication,
                         );
                     }
-                    #[cfg(not(target_os = "macos"))]
-                    {
-                        let con = Connection::get().expect("call on gui thread");
-                        con.terminate_message_loop();
-                    }
                 }
             }
             SelectTextAtMouseCursor(mode) => self.select_text_at_mouse_cursor(*mode, pane),
@@ -4783,7 +5309,7 @@ impl TermWindow {
                 self.clear_selection(pane);
             }
             StartWindowDrag => {
-                self.window_drag.position = self.current_mouse_event.clone();
+                self.window_drag.position = self.mouse.current_mouse_event.clone();
                 self.window_drag.is_window_dragging = self.window_drag.position.is_some();
             }
             OpenLinkAtMouseCursor => {
@@ -5018,6 +5544,7 @@ impl TermWindow {
                     None => return Ok(PerformAssignmentResult::Handled),
                 };
                 tab.toggle_zoom();
+                self.sync_window_menu_states();
             }
             SetPaneZoomState(zoomed) => {
                 let mux = Mux::get();
@@ -5026,6 +5553,7 @@ impl TermWindow {
                     None => return Ok(PerformAssignmentResult::Handled),
                 };
                 tab.set_zoomed(*zoomed);
+                self.sync_window_menu_states();
             }
             SwitchWorkspaceRelative(delta) => {
                 let mux = Mux::get();
@@ -5053,7 +5581,7 @@ impl TermWindow {
                 let switcher = crate::frontend::WorkspaceSwitcher::new(&name);
                 mux.set_active_workspace(&name);
 
-                if mux.iter_windows_in_workspace(&name).is_empty() {
+                if !front_end().workspace_has_ordinary_windows(&name) {
                     let spawn = spawn.as_ref().map(|s| s.clone()).unwrap_or_default();
                     let size = self.terminal_size;
                     let term_config = Arc::new(TermConfig::with_config(self.config.clone()));
@@ -5174,10 +5702,14 @@ impl TermWindow {
                     }),
                 );
             }
-            PaneSelect(args) => {
-                let modal = crate::termwindow::paneselect::PaneSelector::new(self, args);
-                self.set_modal(Rc::new(modal));
-            }
+            PaneSelect(args) => match args.mode {
+                PaneSelectMode::MoveToNewTab => self.move_active_pane_out(pane, false)?,
+                PaneSelectMode::MoveToNewWindow => self.move_active_pane_out(pane, true)?,
+                _ => {
+                    let modal = crate::termwindow::paneselect::PaneSelector::new(self, args);
+                    self.set_modal(Rc::new(modal));
+                }
+            },
             CharSelect(args) => {
                 let modal = crate::termwindow::charselect::CharSelector::new(self, args);
                 self.set_modal(Rc::new(modal));
@@ -5266,8 +5798,6 @@ impl TermWindow {
                                 && crate::macos::file_link::should_open_with_default_app(
                                     &target.path,
                                 );
-                            #[cfg(not(target_os = "macos"))]
-                            let use_default_app = false;
 
                             crate::thread_util::spawn_with_pool(move || {
                                 if let Err(err) = TermWindow::open_file_link_target(
@@ -5308,7 +5838,186 @@ impl TermWindow {
         }
     }
 
+    /// When the hovered token is one fragment of a link that a TUI wrapped
+    /// with a real newline, give every fragment the joined link so hover,
+    /// underline and click all see one target. A file path is joined only
+    /// when the joined path exists; a URL only on the alternate screen and
+    /// across rows that the URL fills to the last column.
+    pub(super) fn rejoin_wrapped_link(
+        &mut self,
+        pane: &Arc<dyn Pane>,
+        stable_row: StableRowIndex,
+        column: usize,
+    ) {
+        let dims = pane.get_dimensions();
+        let Some((top, hover_row, lines)) =
+            wrapped_link::rows_around(stable_row, dims.scrollback_top, |range| {
+                pane.get_lines(range)
+            })
+        else {
+            return;
+        };
+        let line = &lines[hover_row];
+        let Some(hover_byte) = wrapped_link::byte_offset_of_column(line, column) else {
+            return;
+        };
+        let text = line.as_str();
+        if !text.is_char_boundary(hover_byte) || hover_byte > text.len() {
+            return;
+        }
+        let probe = (
+            pane.pane_id(),
+            stable_row,
+            line.current_seqno(),
+            wrapped_link::probe_start(&text, hover_byte),
+        );
+        if self.wrapped_link_probe == Some(probe) {
+            return;
+        }
+        self.wrapped_link_probe = Some(probe);
+
+        let hovered = line
+            .get_cell(column)
+            .and_then(|cell| cell.attrs().hyperlink().cloned());
+        let cols = dims.cols;
+        let texts: Vec<String> = lines
+            .iter()
+            .map(|line| line.as_str().into_owned())
+            .collect();
+        let rows: Vec<wrapped_link::LinkRow> = lines
+            .iter()
+            .zip(&texts)
+            .map(|(line, text)| wrapped_link::LinkRow::new(line, text, cols))
+            .collect();
+        // Hover runs on the GUI thread, so these checks go through fs_probe,
+        // which never waits long on a network mount.
+        let path_kind = |uri: &str| {
+            let target = Self::resolve_file_uri_with(
+                uri,
+                dirs_next::home_dir(),
+                || {
+                    pane.get_current_working_dir(CachePolicy::AllowStale)
+                        .and_then(|url| url.to_file_path().ok())
+                },
+                crate::fs_probe::exists,
+            );
+            match target.map(|target| crate::fs_probe::kind(&target.path)) {
+                Some(crate::fs_probe::Kind::Dir) => wrapped_link::PathKind::Dir,
+                Some(crate::fs_probe::Kind::File) => wrapped_link::PathKind::File,
+                _ => wrapped_link::PathKind::Missing,
+            }
+        };
+        let Some(rejoined) = wrapped_link::hover_link(
+            &rows,
+            hover_row,
+            hover_byte,
+            hovered.as_ref(),
+            &self.config.hyperlink_rules,
+            pane.is_alt_screen_active(),
+            &path_kind,
+        ) else {
+            return;
+        };
+        log::debug!("Hover link {}", rejoined.link.uri());
+        Self::apply_rejoined_link(pane, top, &texts, &rejoined);
+    }
+
+    /// Put `rejoined.link` on the cells it covers, skipping a row whose text
+    /// no longer matches `texts` and never replacing an explicit OSC 8 link.
+    fn apply_rejoined_link(
+        pane: &Arc<dyn Pane>,
+        top: StableRowIndex,
+        texts: &[String],
+        rejoined: &wrapped_link::Rejoined,
+    ) {
+        struct ApplyRejoined<'a> {
+            top: StableRowIndex,
+            texts: &'a [String],
+            rejoined: &'a wrapped_link::Rejoined,
+        }
+        impl WithPaneLines for ApplyRejoined<'_> {
+            fn with_lines_mut(&mut self, stable_top: StableRowIndex, lines: &mut [&mut Line]) {
+                for (row, bytes) in &self.rejoined.segments {
+                    let idx = self.top + *row as StableRowIndex - stable_top;
+                    if idx < 0 || idx as usize >= lines.len() {
+                        continue;
+                    }
+                    let line = &mut lines[idx as usize];
+                    // The rows were read a moment ago; skip one that changed.
+                    if line.as_str() != self.texts[*row] {
+                        continue;
+                    }
+                    wrapped_link::apply_link_to_line(line, bytes, &self.rejoined.link);
+                    line.clear_appdata();
+                }
+            }
+        }
+        let end = top + texts.len() as StableRowIndex;
+        pane.with_lines_mut(
+            top..end,
+            &mut ApplyRejoined {
+                top,
+                texts,
+                rejoined,
+            },
+        );
+    }
+
     fn resolve_file_path(&self, pane: &Arc<dyn Pane>, uri: &str) -> Option<FileLinkTarget> {
+        Self::resolve_file_uri(uri, dirs_next::home_dir(), || {
+            pane.get_current_working_dir(CachePolicy::AllowStale)
+                .and_then(|url| url.to_file_path().ok())
+        })
+    }
+
+    /// A link the hyperlink rules found in plain text that names a relative
+    /// path (`3/4`, `and/or`, `../notes.md`), which only counts as a link
+    /// when the path exists: the rule cannot tell a fraction from a folder,
+    /// and a click on a missing path opens nothing. Absolute paths keep the
+    /// link, since an `open-uri` handler may map them to a remote host.
+    pub(crate) fn rule_link_needs_existing_target(link: &Hyperlink) -> bool {
+        link.is_implicit()
+            && link
+                .uri()
+                .strip_prefix("file://")
+                .is_some_and(|path| !path.starts_with('/'))
+    }
+
+    /// Whether hover shows `link` as a link at all.
+    fn hover_shows_link(&self, pane: &Arc<dyn Pane>, link: &Hyperlink) -> bool {
+        if !Self::rule_link_needs_existing_target(link) {
+            return true;
+        }
+        Self::resolve_file_uri_with(
+            link.uri(),
+            dirs_next::home_dir(),
+            || {
+                pane.get_current_working_dir(CachePolicy::AllowStale)
+                    .and_then(|url| url.to_file_path().ok())
+            },
+            crate::fs_probe::exists,
+        )
+        .is_some_and(|target| crate::fs_probe::exists(&target.path))
+    }
+
+    /// `resolve_file_path` without the pane: `~/` resolves against `home`
+    /// and a relative path against `cwd()`.
+    fn resolve_file_uri(
+        uri: &str,
+        home: Option<PathBuf>,
+        cwd: impl FnOnce() -> Option<PathBuf>,
+    ) -> Option<FileLinkTarget> {
+        Self::resolve_file_uri_with(uri, home, cwd, |path| path.exists())
+    }
+
+    /// `resolve_file_uri` with the existence check supplied, so hover can
+    /// use one that does not block on a network mount.
+    fn resolve_file_uri_with(
+        uri: &str,
+        home: Option<PathBuf>,
+        cwd: impl FnOnce() -> Option<PathBuf>,
+        exists: impl Fn(&std::path::Path) -> bool,
+    ) -> Option<FileLinkTarget> {
         let decoded_uri_path = url::Url::parse(uri)
             .ok()
             .and_then(|url| url.to_file_path().ok())
@@ -5317,18 +6026,33 @@ impl TermWindow {
         let path_str = decoded_uri_path
             .as_deref()
             .unwrap_or_else(|| uri.strip_prefix("file://").unwrap_or(uri));
+        let mut cwd = Some(cwd);
+        let mut cwd_path = None;
+        let mut locate = |base: &str| -> Option<PathBuf> {
+            if base.starts_with('/') {
+                Some(PathBuf::from(base))
+            } else if let Some(rest) = base.strip_prefix("~/") {
+                home.as_ref().map(|home| home.join(rest))
+            } else {
+                if let Some(cwd) = cwd.take() {
+                    cwd_path = cwd();
+                }
+                cwd_path.as_ref().map(|cwd| cwd.join(base))
+            }
+        };
+
+        // A name that exists as written wins over reading its tail as a
+        // location: `Archive (1)` and `Project(1)` are folders, not line 1.
+        let literal = locate(path_str)?;
+        if exists(&literal) {
+            return Some(FileLinkTarget {
+                path: literal,
+                line: None,
+                col: None,
+            });
+        }
         let (base_path, line, col) = Self::parse_file_location(path_str);
-
-        let path = if base_path.starts_with('/') {
-            Some(PathBuf::from(&base_path))
-        } else if base_path.starts_with("~/") {
-            dirs_next::home_dir().map(|home| home.join(&base_path[2..]))
-        } else {
-            pane.get_current_working_dir(CachePolicy::AllowStale)
-                .and_then(|url| url.to_file_path().ok())
-                .map(|cwd| cwd.join(&base_path))
-        }?;
-
+        let path = locate(&base_path)?;
         Some(FileLinkTarget { path, line, col })
     }
 
@@ -5338,6 +6062,13 @@ impl TermWindow {
         use_default_app: bool,
         configured_editor: Option<&str>,
     ) -> anyhow::Result<()> {
+        #[cfg(target_os = "macos")]
+        if crate::macos::file_link::should_open_in_finder(&target.path)
+            && Self::try_open_path_with_default_app(&target.path)?
+        {
+            return Ok(());
+        }
+
         let mut configured_editor_error = None;
         if let Some(editor) = configured_editor {
             match Self::try_open_configured_editor(editor, target) {
@@ -5593,6 +6324,20 @@ impl TermWindow {
     }
 
     fn parse_file_location(path: &str) -> (String, Option<usize>, Option<usize>) {
+        // tsc and MSBuild: `src/index.ts(12,5)` or `src/index.ts(12)`.
+        if let Some((file, loc)) = path.strip_suffix(')').and_then(|p| p.rsplit_once('(')) {
+            let parsed = match loc.split_once(',') {
+                Some((line, col)) => line
+                    .parse::<usize>()
+                    .ok()
+                    .zip(col.parse::<usize>().ok())
+                    .map(|(line, col)| (line, Some(col))),
+                None => loc.parse::<usize>().ok().map(|line| (line, None)),
+            };
+            if let Some((line, col)) = parsed {
+                return (file.to_string(), Some(line), col);
+            }
+        }
         let parts: Vec<&str> = path.rsplitn(3, ':').collect();
 
         match parts.as_slice() {
@@ -5651,8 +6396,17 @@ impl TermWindow {
             });
         if should_confirm {
             if let Some(window) = self.window.clone() {
+                let running_processes = pane.running_stateful_process_names();
+                let frame = self.confirm_frame_color();
                 let (overlay, future) = start_overlay_pane(self, &pane, move |pane_id, term| {
-                    confirm_close_pane(pane_id, term, mux_window_id, window)
+                    confirm_close_pane(
+                        pane_id,
+                        frame,
+                        term,
+                        mux_window_id,
+                        window,
+                        running_processes,
+                    )
                 });
                 self.assign_overlay_for_pane(pane_id, overlay);
                 promise::spawn::spawn(future).detach();
@@ -5696,9 +6450,11 @@ impl TermWindow {
             let host_tab_id = host_tab.tab_id();
             if let Some(window) = self.window.clone() {
                 let notify_window = window.clone();
+                let frame = self.confirm_frame_color();
                 let (overlay, future) = start_overlay(self, &host_tab, move |_tab_id, mut term| {
                     crate::overlay::confirm::run_confirmation(
                         "Close this tab?\nAll panes in this tab will be terminated.",
+                        frame,
                         &mut term,
                     )
                 });
@@ -5788,8 +6544,17 @@ impl TermWindow {
             }
 
             if let Some(window) = self.window.clone() {
+                let running_processes = tab.running_stateful_process_names();
+                let frame = self.confirm_frame_color();
                 let (overlay, future) = start_overlay(self, &tab, move |tab_id, term| {
-                    confirm_close_tab(tab_id, term, mux_window_id, window)
+                    confirm_close_tab(
+                        tab_id,
+                        frame,
+                        term,
+                        mux_window_id,
+                        window,
+                        running_processes,
+                    )
                 });
                 self.assign_overlay(tab_id, overlay);
                 promise::spawn::spawn(future).detach();
@@ -5823,8 +6588,17 @@ impl TermWindow {
             // recorded from the confirmed branch of confirm_close_tab, which is
             // the only place that knows the user did not cancel.
             if let Some(window) = self.window.clone() {
+                let running_processes = tab.running_stateful_process_names();
+                let frame = self.confirm_frame_color();
                 let (overlay, future) = start_overlay(self, &tab, move |tab_id, term| {
-                    confirm_close_tab(tab_id, term, mux_window_id, window)
+                    confirm_close_tab(
+                        tab_id,
+                        frame,
+                        term,
+                        mux_window_id,
+                        window,
+                        running_processes,
+                    )
                 });
                 self.assign_overlay(tab_id, overlay);
                 promise::spawn::spawn(future).detach();
@@ -6021,8 +6795,8 @@ impl TermWindow {
         let viewport = state.viewport;
         let was_primary_peek = state.was_primary_peek;
         let pin_pruned_viewport = Self::selection_drag_controls_pane(
-            self.selection_drag_active,
-            self.current_mouse_capture.as_ref(),
+            self.mouse.selection_drag_active,
+            self.mouse.current_mouse_capture.as_ref(),
             pane_id,
         );
         let next_viewport = Self::reconcile_viewport(
@@ -6350,6 +7124,9 @@ impl TermWindow {
         if let Some(overlay) = self.tab_state(tab_id).overlay.take() {
             Mux::get().remove_pane(overlay.pane.pane_id());
         }
+        // Without this the title kept the overlay's text until the next
+        // user action (upstream wezterm ce8e6b14).
+        self.update_title();
         if let Some(window) = self.window.as_ref() {
             window.invalidate();
         }
@@ -6369,7 +7146,12 @@ impl TermWindow {
                 Mux::get().remove_pane(overlay.pane.pane_id());
             }
         }
+        self.update_title();
         let was_chat = self.ai_chat_overlay_panes.remove(&pane_id).is_some();
+        #[cfg(feature = "remote")]
+        if was_chat {
+            kaku_remote::set_ai_chat_open(pane_id.into(), false);
+        }
         if let Some(window) = self.window.as_ref() {
             window.invalidate();
         }
@@ -6410,6 +7192,7 @@ impl TermWindow {
         match pattern {
             Pattern::CaseSensitiveString(s) => MuxPattern::CaseSensitiveString(s),
             Pattern::CaseInSensitiveString(s) => MuxPattern::CaseInSensitiveString(s),
+            Pattern::CaseSmartString(s) => MuxPattern::CaseSmartString(s),
             Pattern::Regex(s) => MuxPattern::Regex(s),
             Pattern::CurrentSelectionOrEmptyString => {
                 let text = self.selection_text(pane);
@@ -6418,7 +7201,8 @@ impl TermWindow {
                     .next()
                     .map(|s| s.to_string())
                     .unwrap_or_default();
-                MuxPattern::CaseSensitiveString(first_line)
+                // Matches either case until the query has an uppercase letter.
+                MuxPattern::CaseSmartString(first_line)
             }
         }
     }
@@ -6426,6 +7210,8 @@ impl TermWindow {
 
 impl Drop for TermWindow {
     fn drop(&mut self) {
+        // Ends the mux subscription on its next notification.
+        self.mux_subscription_dead.store(true, Ordering::Relaxed);
         self.clear_all_overlays();
         resize::clear_deferred_font_scale_pty_resize(self.mux_window_id);
         if let Some(window) = self.window.take() {
@@ -6439,13 +7225,316 @@ impl Drop for TermWindow {
 #[cfg(test)]
 mod tests {
     use super::{
-        aggregate_tab_progress, bell_notification_message, scrollback_erase_mode_for_pane,
-        FileLinkTarget, MouseCapture, RenderableDimensions, TermWindow,
+        aggregate_tab_progress, bell_notification_message, dock_bounce_for_bell,
+        next_attention_pane, scrollback_erase_mode_for_pane, FileLinkTarget, MouseCapture,
+        RenderableDimensions, TermWindow,
     };
     use config::keyassignment::ScrollbackEraseMode;
     use mux::pane::PaneId;
+    use std::collections::HashSet;
     use std::path::PathBuf;
     use wezterm_term::{Progress, StableRowIndex};
+
+    #[test]
+    fn next_attention_pane_goes_forward_and_wraps() {
+        // Tabs after the active one come first, in order.
+        let tabs = vec![vec![true], vec![false], vec![false, true], vec![true]];
+        assert_eq!(next_attention_pane(1, &tabs), Some((2, 1)));
+        // Past the last tab it wraps to the first.
+        assert_eq!(next_attention_pane(3, &tabs), Some((0, 0)));
+        // The active tab's own other panes come last.
+        let tabs = vec![vec![false, true], vec![false]];
+        assert_eq!(next_attention_pane(0, &tabs), Some((0, 1)));
+        // Nothing wants attention: no jump.
+        assert_eq!(next_attention_pane(0, &[vec![false], vec![false]]), None);
+        assert_eq!(next_attention_pane(0, &[]), None);
+    }
+
+    #[test]
+    fn hotkey_config_is_resolved_for_creation_and_reload() {
+        let source = include_str!("mod.rs").split("#[cfg(test)]").next().unwrap();
+        let creation = source.split("pub async fn new_window(").nth(1).unwrap();
+        let creation = creation.split("let dpi =").next().unwrap();
+        assert!(creation.contains("window_configuration(initial_window_state"));
+        let initialization = source.split("let mux = Mux::get();\n        crate::startup_trace::mark(\"    mux.get_active_tab_for_window start\");").nth(1).unwrap();
+        let initialization = initialization.split("let size =").next().unwrap();
+        assert!(
+            !initialization.contains("initial_window_state.contains(WindowState::HOTKEY_WINDOW)")
+        );
+        assert!(initialization.contains("TermConfig::with_config(config.clone())"));
+        assert!(initialization.contains("pane.pane.set_config(Arc::clone(&term_config))"));
+        let reload = source.split("fn config_was_reloaded_impl(").nth(1).unwrap();
+        let reload = reload
+            .split("self.config = config.clone();")
+            .next()
+            .unwrap();
+        assert!(reload.contains("window_configuration(self.window_state"));
+    }
+
+    #[test]
+    fn config_reload_drops_the_cached_title_inputs() {
+        // `ConfigHandle::overridden` reuses the global generation, so
+        // `window:set_config_overrides` leaves `TitleFormatKey` equal. The
+        // reload has to forget the key before it rebuilds the tab bar.
+        let source = include_str!("mod.rs").split("#[cfg(test)]").next().unwrap();
+        let reload = source.split("fn config_was_reloaded_impl(").nth(1).unwrap();
+        let reload = reload.split("\n    fn ").next().unwrap();
+        let (before_rebuild, _) = reload
+            .split_once("self.update_title_impl();")
+            .expect("reload rebuilds the tab bar");
+        assert!(before_rebuild.contains("self.title_format_key = None;"));
+    }
+
+    #[test]
+    fn confirmations_take_the_frame_color_from_the_window() {
+        let confirm = include_str!("../overlay/confirm.rs");
+        assert!(!confirm.contains("config::configuration()"));
+        let source = include_str!("mod.rs").split("#[cfg(test)]").next().unwrap();
+        assert_eq!(
+            source
+                .matches("let frame = self.confirm_frame_color();")
+                .count(),
+            7
+        );
+    }
+
+    #[test]
+    fn window_palette_uses_the_windows_effective_config() {
+        let source = include_str!("mod.rs").split("#[cfg(test)]").next().unwrap();
+        let palette = source.split("fn palette(&mut self)").nth(1).unwrap();
+        let palette = palette.split("pub fn config_was_reloaded").next().unwrap();
+        assert!(palette.contains("TermConfig::with_config(self.config.clone())"));
+        assert!(!palette.contains("TermConfig::new()"));
+    }
+
+    #[test]
+    fn bundled_hooks_preserve_hotkey_layers_and_follow_the_effective_theme() -> anyhow::Result<()> {
+        let source = include_str!("../../../assets/macos/Kaku.app/Contents/Resources/kaku.lua");
+        let update = source
+            .split("local function update_window_config(")
+            .nth(1)
+            .unwrap();
+        let update = update
+            .split("local function extract_path_from_cwd(")
+            .next()
+            .unwrap();
+        let hook = source
+            .split("wezterm.on('window-config-reloaded',")
+            .nth(1)
+            .unwrap();
+        let hook = hook
+            .split("config.bold_brightens_ansi_colors")
+            .next()
+            .unwrap();
+        let lua = mlua::Lua::new();
+        lua.load(format!(
+            r#"
+local config = {{color_scheme = 'Kaku Dark'}}
+local callback
+local wezterm = {{on = function(_, fn) callback = fn end}}
+local window_font_theme, window_has_managed_font_override = {{}}, {{}}
+local window_has_managed_window_frame_override = {{}}
+local user_has_custom_font, user_has_custom_font_rules, user_has_custom_window_frame = false, false, false
+local monotonic_now = function() return 1 end
+local resize_state_by_window = {{}}
+local resolve_kaku_color_scheme = function(scheme) return scheme end
+local sync_claude_code_theme = function() error('drawer must not rewrite shared CLI theme') end
+local build_font_config = function(light)
+  assert(light, 'managed fonts must follow the effective drawer theme')
+  return 'light-font', {{'light-rule'}}
+end
+local build_managed_window_frame = function(scheme)
+  assert(scheme == 'Kaku Light')
+  return {{marker = 'light-frame'}}
+end
+local window_frame_matches_theme = function() return false end
+local function update_window_config({update}
+wezterm.on('window-config-reloaded',{hook}
+local overrides = {{window_padding = {{top = 0}}, hide_tab_bar_if_only_one_tab = false}}
+local appearance = {{font = 'custom-font', window_frame = {{marker = 'custom-frame'}}}}
+local writes = 0
+local window = {{
+  get_config_overrides = function() return overrides end,
+  get_dimensions = function() return {{is_hotkey_window = true}} end,
+  effective_config = function()
+    return {{color_scheme = 'Kaku Light', macos_global_hotkey_appearance = appearance}}
+  end,
+  set_config_overrides = function(_, value) overrides = value; writes = writes + 1 end,
+}}
+callback(window)
+assert(writes == 0, 'explicit drawer font and frame must not acquire managed overrides')
+assert(overrides.window_padding.top == 0 and overrides.hide_tab_bar_if_only_one_tab == false)
+appearance = {{}}
+callback(window)
+assert(writes == 0, 'a drawer-only theme must inherit the ordinary font and frame, not create managed overrides')
+assert(overrides.font == nil and overrides.window_frame == nil)
+assert(overrides.window_padding.top == 0 and overrides.hide_tab_bar_if_only_one_tab == false)
+appearance = {{font_rules = {{}}, window_frame = {{marker = 'custom-frame'}}}}
+callback(window)
+assert(overrides.font == nil and overrides.font_rules == nil and overrides.window_frame == nil)
+assert(overrides.window_padding.top == 0 and overrides.hide_tab_bar_if_only_one_tab == false)
+"#
+        )).exec()?;
+        Ok(())
+    }
+
+    #[test]
+    fn fancy_tab_bar_reads_resolved_theme_colors() {
+        let source = include_str!("render/fancy_tab_bar.rs");
+        let body = source.split("pub fn build_fancy_tab_bar(").nth(1).unwrap();
+        let body = body.split("let mut left_status").next().unwrap();
+        assert!(body.contains(".resolved_palette\n            .tab_bar\n            .clone()"));
+    }
+
+    #[test]
+    fn tab_rename_fallback_reads_resolved_theme_colors() {
+        let source = include_str!("tab_rename.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        let body = source
+            .split("let tab_bar_colors = term_window")
+            .nth(1)
+            .unwrap();
+        let body = body.split("if self.is_active_in_window").next().unwrap();
+        assert!(body.contains(".resolved_palette\n            .tab_bar\n            .clone()"));
+    }
+
+    #[test]
+    fn tab_rename_editor_reads_resolved_theme_colors() {
+        let source = include_str!("tab_rename.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        let body = source.split("fn colors(").nth(1).unwrap();
+        let body = body.split("let active =").next().unwrap();
+        assert!(body.contains(".resolved_palette\n            .tab_bar\n            .clone()"));
+    }
+
+    #[test]
+    fn move_pane_commands_skip_the_letter_picker() {
+        // Move Pane to New Tab/Window act on the focused pane directly; only
+        // the remaining PaneSelect modes may open the PaneSelector modal.
+        let source = include_str!("mod.rs").split("#[cfg(test)]").next().unwrap();
+        let arm = source
+            .split("PaneSelect(args) => match args.mode {")
+            .nth(1)
+            .unwrap();
+        let arm = arm.split("CharSelect(args) =>").next().unwrap();
+        let modal = arm.find("PaneSelector::new(self, args)").unwrap();
+        let to_tab = arm
+            .find("PaneSelectMode::MoveToNewTab => self.move_active_pane_out(pane, false)?,")
+            .unwrap();
+        let to_window = arm
+            .find("PaneSelectMode::MoveToNewWindow => self.move_active_pane_out(pane, true)?,")
+            .unwrap();
+        assert!(to_tab < modal && to_window < modal);
+    }
+
+    #[test]
+    fn destroyed_window_events_stop_before_rendering_or_notifications() {
+        let source = include_str!("mod.rs").split("#[cfg(test)]").next().unwrap();
+        assert!(source.contains("window_destroyed: false,"));
+        let dispatch = source.split("fn dispatch_window_event(").nth(1).unwrap();
+        let (before_dispatch, arms) = dispatch.split_once("match event {").unwrap();
+        assert!(
+            before_dispatch.contains("if self.window_destroyed {\n            return Ok(false);")
+        );
+        assert!(!before_dispatch.contains("if self.window.is_none()"));
+        let destroyed = arms.split("WindowEvent::CloseRequested =>").next().unwrap();
+        let mark = destroyed.find("self.window_destroyed = true;").unwrap();
+        let release = destroyed.find("self.window.take();").unwrap();
+        assert!(mark < release);
+    }
+
+    /// Production source of `file` without its tests or `//` comment lines,
+    /// so a comment explaining a fix cannot satisfy a gate on the code.
+    fn production_code(file: &str) -> String {
+        file.split("#[cfg(test)]")
+            .next()
+            .unwrap()
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn webgpu_surface_errors_force_a_fresh_swapchain() {
+        // Sleep/wake and unplugging a display invalidate the Metal drawable
+        // without changing the window size (#458). resize() no-ops on equal
+        // dimensions, so recovering through it froze rendering on the last
+        // frame while the PTY kept taking input.
+        let source = production_code(include_str!("mod.rs"));
+        let paint = source
+            .split("fn do_paint_webgpu(&mut self)")
+            .nth(1)
+            .unwrap()
+            .split("fn do_paint_webgpu_impl(")
+            .next()
+            .unwrap();
+        let (_, arms) = paint
+            .split_once("Some(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {")
+            .expect("the paint path handles a lost or outdated surface");
+        let (lost, timeout) = arms
+            .split_once("Some(wgpu::SurfaceError::Timeout) => {")
+            .expect("the paint path handles a surface timeout");
+        let timeout = timeout.split("_ => {}").next().unwrap();
+        assert!(
+            lost.contains("webgpu.reconfigure_surface();"),
+            "a lost or outdated surface must be reconfigured, not resized to the same size"
+        );
+        assert!(
+            !lost.contains(".resize(dims);"),
+            "resize() no-ops on unchanged dimensions and cannot recover a lost surface"
+        );
+        assert!(
+            timeout.contains(".reconfigure_surface();"),
+            "repeated timeouts (a nil nextDrawable after wake) must reconfigure the surface"
+        );
+        assert!(
+            timeout.contains("self.schedule_webgpu_surface_recovery();"),
+            "an idle window must keep retrying until the surface recovers"
+        );
+        let webgpu = production_code(include_str!("webgpu.rs"));
+        let reconfigure = webgpu
+            .split("pub fn reconfigure_surface(&self) {")
+            .nth(1)
+            .expect("WebGpuState can reconfigure its surface at the same size")
+            .split("\n    }\n")
+            .next()
+            .unwrap();
+        assert!(reconfigure.contains("self.surface.configure(&self.device, &config);"));
+    }
+
+    #[test]
+    fn webgpu_failure_is_remembered_for_later_windows() {
+        // A failed WebGpu initialization is a property of the machine, so
+        // every later window goes straight to OpenGL instead of failing
+        // again; on an older Intel Mac each retry took 20 seconds (#524).
+        let source = production_code(include_str!("mod.rs"));
+        assert!(source.contains("static WEBGPU_UNAVAILABLE: AtomicBool = AtomicBool::new(false);"));
+        let init = source
+            .split("crate::startup_trace::mark(\"  GPU init start\");")
+            .nth(1)
+            .unwrap()
+            .split("crate::startup_trace::mark(\"  GPU init done\");")
+            .next()
+            .unwrap();
+        assert!(
+            init.contains("&& !WEBGPU_UNAVAILABLE.load(Ordering::Relaxed);"),
+            "a window must skip WebGpu once it has failed in this process"
+        );
+        let failed = init
+            .split_once("Err(err) => {")
+            .expect("the WebGpu attempt handles its failure")
+            .1;
+        let remember = failed
+            .find("WEBGPU_UNAVAILABLE.store(true, Ordering::Relaxed);")
+            .expect("a failed WebGpu initialization must be remembered");
+        let fallback = failed.find("window.enable_opengl()").unwrap();
+        assert!(remember < fallback);
+    }
 
     #[test]
     fn tab_progress_prioritizes_attention_across_panes() {
@@ -6505,6 +7594,18 @@ mod tests {
         assert_eq!(path, "/tmp/demo.rs");
         assert_eq!(line, Some(12));
         assert_eq!(col, Some(34));
+    }
+
+    #[test]
+    fn spaced_path_uri_decodes_back_to_the_same_path() {
+        // link_spaced_path builds `file://` + the raw path; opening goes
+        // through Url::to_file_path in resolve_file_path.
+        let path = "/Users/tw93/Movies/2026-11 吉隆坡旅行/吉隆坡 2026-11.mp4";
+        let decoded = url::Url::parse(&format!("file://{path}"))
+            .unwrap()
+            .to_file_path()
+            .unwrap();
+        assert_eq!(decoded, std::path::PathBuf::from(path));
     }
 
     #[test]
@@ -6701,6 +7802,54 @@ mod tests {
     }
 
     #[test]
+    fn osc_toasts_follow_notification_handling() {
+        use super::should_show_toast;
+        use config::NotificationHandling::*;
+
+        // (window focused, pane in active tab, pane inactive)
+        let background = (false, true, false);
+        let focused_active = (true, true, false);
+        let focused_other_pane = (true, true, true);
+        let focused_other_tab = (true, false, true);
+        let show = |h, (f, t, i)| should_show_toast(h, f, t, i);
+
+        for h in [
+            SuppressFromFocusedWindow,
+            SuppressFromFocusedTab,
+            SuppressFromFocusedPane,
+        ] {
+            assert!(
+                show(h, background),
+                "{:?} shows while Kaku is in the background",
+                h
+            );
+            assert!(
+                !show(h, focused_active),
+                "{:?} stays quiet for the pane in view",
+                h
+            );
+        }
+        assert!(!show(NeverShow, background));
+        // AlwaysShow means what it says, as in WezTerm and before V0.23.0;
+        // the default keeps the focused window quiet (#630).
+        for state in [
+            background,
+            focused_active,
+            focused_other_pane,
+            focused_other_tab,
+        ] {
+            assert!(show(AlwaysShow, state));
+        }
+        assert_eq!(
+            config::NotificationHandling::default(),
+            SuppressFromFocusedWindow
+        );
+        assert!(show(SuppressFromFocusedPane, focused_other_pane));
+        assert!(!show(SuppressFromFocusedTab, focused_other_pane));
+        assert!(show(SuppressFromFocusedTab, focused_other_tab));
+    }
+
+    #[test]
     fn bell_notification_message_prefers_last_command() {
         assert_eq!(
             bell_notification_message(
@@ -6762,6 +7911,23 @@ mod tests {
     }
 
     #[test]
+    fn a_pane_marked_unread_in_the_foreground_still_bounces_later() {
+        let mut bounced = HashSet::new();
+        let (seven, eight) = (PaneId::new(7), PaneId::new(8));
+        // A bell in an inactive split, or in a window behind another Kaku
+        // window, while Kaku is the active app.
+        assert!(!dock_bounce_for_bell(true, seven, &mut bounced));
+        // The user switches to another app; the same pane rings again.
+        assert!(dock_bounce_for_bell(false, seven, &mut bounced));
+        // Further bells from it stay quiet, another pane still bounces.
+        assert!(!dock_bounce_for_bell(false, seven, &mut bounced));
+        assert!(dock_bounce_for_bell(false, eight, &mut bounced));
+        // Any Kaku window taking focus starts over.
+        bounced.clear();
+        assert!(dock_bounce_for_bell(false, seven, &mut bounced));
+    }
+
+    #[test]
     fn bell_notification_message_handles_docker_compose_up() {
         assert_eq!(
             bell_notification_message(Some("docker compose up -d"), None, "kaku", None),
@@ -6783,5 +7949,34 @@ mod tests {
             bell_notification_message(None, None, "\u{273B}", None),
             "Background task complete"
         );
+    }
+
+    #[test]
+    fn config_reload_recomputes_cell_geometry_only_for_typography() {
+        // apply_scale_change keeps a window's cell geometry while this key is
+        // unchanged. A config reload keeps scale and dpi, so the Settings
+        // typography fields must be in the key or open windows never pick
+        // them up, while a theme flip must stay on the #401 fast path.
+        let key = |config: &config::Config| super::render_metrics_key(config, 144, 1.0);
+        let base = config::Config::default_config();
+
+        let mut line_height = base.clone();
+        line_height.line_height += 0.1;
+        let mut font_size = base.clone();
+        font_size.font_size += 1.0;
+        let mut cell_width = base.clone();
+        cell_width.cell_width += 0.1;
+        for changed in [&line_height, &font_size, &cell_width] {
+            assert_ne!(key(&base), key(changed));
+        }
+
+        let mut theme = base.clone();
+        theme.color_scheme = Some("Kaku Light".into());
+        assert_eq!(key(&base), key(&theme));
+
+        let source = include_str!("resize.rs");
+        let body = source.split("pub fn apply_scale_change(").nth(1).unwrap();
+        let guard = body.split("change_scaling(").next().unwrap();
+        assert!(guard.contains("key == self.render_metrics_key"));
     }
 }

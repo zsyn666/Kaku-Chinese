@@ -1,5 +1,5 @@
 use crate::inputmap::InputMap;
-use config::keyassignment::{ClipboardCopyDestination, ClipboardPasteSource, PaneEncoding, *};
+use config::keyassignment::{ClipboardCopyDestination, ClipboardPasteSource, *};
 use config::window::WindowLevel;
 use config::{ConfigHandle, DeferredKeyCode};
 use mux::domain::DomainState;
@@ -124,11 +124,13 @@ impl CommandDef {
 
             keys.push((mods, key.clone()));
 
-            if mods == Modifiers::SUPER {
-                // We want each SUPER/CMD version of the keys to also have
-                // CTRL+SHIFT version(s) for environments where SUPER/CMD
-                // is reserved for the window manager.
-                // This bit synthesizes those.
+            // We want each SUPER/CMD version of the keys to also have
+            // CTRL+SHIFT version(s) for environments where SUPER/CMD
+            // is reserved for the window manager.
+            // This bit synthesizes those. macOS never reserves Cmd, and the
+            // copies took Ctrl chords that shells and TUIs own: Ctrl+_ is
+            // readline/zsh undo, and Ctrl+Shift+L shadowed Kaku Doctor.
+            if mods == Modifiers::SUPER && !cfg!(target_os = "macos") {
                 keys.push((Modifiers::CTRL | Modifiers::SHIFT, key.clone()));
                 if ukey != key {
                     keys.push((Modifiers::CTRL | Modifiers::SHIFT, ukey.clone()));
@@ -225,8 +227,10 @@ impl CommandDef {
             CopyTo(ClipboardCopyDestination::Clipboard),
             PasteFrom(ClipboardPasteSource::Clipboard),
             Search(Pattern::CurrentSelectionOrEmptyString),
-            QuickSelect,
             ClearScrollback(ScrollbackEraseMode::ScrollbackOnly),
+            // Palette only, with no default key: an accidental chord into
+            // its key-grabbing modal looked like a frozen pane (#588).
+            CharSelect(CharSelectArguments::default()),
             // View menu
             ResetFontSize,
             IncreaseFontSize,
@@ -240,17 +244,19 @@ impl CommandDef {
             MaximizeWindow,
             Hide,
             ToggleAlwaysOnTop,
-            ToggleAlwaysOnBottom,
             ActivateWindowRelative(-1),
             ActivateWindowRelative(1),
             ActivateTabRelative(-1),
             ActivateTabRelative(1),
             ActivateLastTab,
+            ActivateNextAttentionTab,
             MoveTabRelative(-1),
             MoveTabRelative(1),
             MoveTabToNewWindow,
             TogglePaneZoomState,
             ShowTabNavigator,
+            RenameCurrentTab,
+            ToggleTouchMode,
             // Help menu
             ShowDebugOverlay,
             OpenUri("https://github.com/tw93/Kaku".to_string()),
@@ -496,7 +502,10 @@ impl CommandDef {
             });
         }
 
-        // Generate some stuff based on the mux state
+        // Generate some stuff based on the mux state. Items that change with
+        // domain attach or workspace state stay out of the menubar: it is only
+        // rebuilt on config reload, so they would show up after an appearance
+        // switch and then go stale. The palette still lists them.
         if let Some(mux) = Mux::try_get() {
             let mut domains = mux.iter_domains();
             domains.sort_by(|a, b| {
@@ -526,7 +535,7 @@ impl CommandDef {
                                 domain: SpawnTabDomain::DomainName(name.to_string()),
                                 ..SpawnCommand::default()
                             }),
-                            menubar: &["Shell"],
+                            menubar: if name == "local" { &["Shell"] } else { &[] },
                             icon: None,
                         });
                     } else {
@@ -535,7 +544,7 @@ impl CommandDef {
                             doc: "".into(),
                             keys: vec![],
                             action: KeyAssignment::AttachDomain(name.to_string()),
-                            menubar: &["Shell"],
+                            menubar: &[],
                             icon: None,
                         });
                     }
@@ -557,7 +566,7 @@ impl CommandDef {
                         action: KeyAssignment::DetachDomain(SpawnTabDomain::DomainName(
                             name.to_string(),
                         )),
-                        menubar: &["Shell"],
+                        menubar: &[],
                         icon: None,
                     });
                 }
@@ -574,22 +583,11 @@ impl CommandDef {
                             name: Some(workspace.clone()),
                             spawn: None,
                         },
-                        menubar: &["Window"],
+                        menubar: &[],
                         icon: None,
                     });
                 }
             }
-            result.push(ExpandedCommand {
-                brief: "Create new Workspace".into(),
-                doc: "".into(),
-                keys: vec![],
-                action: KeyAssignment::SwitchToWorkspace {
-                    name: None,
-                    spawn: None,
-                },
-                menubar: &["Window"],
-                icon: None,
-            });
         }
 
         // And sweep to pick up stuff from their key assignments
@@ -638,9 +636,6 @@ impl CommandDef {
         result
     }
 
-    #[cfg(not(target_os = "macos"))]
-    pub fn recreate_menubar(_config: &ConfigHandle) {}
-
     /// Redirect AppKit's "Spotlight for Help" injection to an orphan menu
     /// that is never attached to the menubar. On macOS 26, AppKit's
     /// injected NSMenuItem lifetime is mis-handled, PAC-faulting during
@@ -662,8 +657,11 @@ impl CommandDef {
     }
 
     /// Rebuild the macOS menubar from the current config and key bindings.
-    /// Uses a mark-sweep approach: tag existing items, update or create new
-    /// ones, then remove stale items at the end.
+    /// Called synchronously at startup and again on the main thread after a
+    /// config reload. Every item Kaku adds carries `KAKU_MENU_ITEM_TAG`; a
+    /// rebuild removes those and inserts the new set at the top of each
+    /// menu, so the fixed Kaku menu items, separators and rank order come out
+    /// as on the first build.
     #[cfg(target_os = "macos")]
     pub fn recreate_menubar(config: &ConfigHandle) {
         use window::os::macos::menu::*;
@@ -673,31 +671,33 @@ impl CommandDef {
 
         let inputmap = InputMap::new(config);
 
-        let mut candidates_for_removal = vec![];
         #[allow(unexpected_cfgs)] // <https://github.com/SSheldon/rust-objc/issues/125>
         let kaku_perform_key_assignment_sel = sel!(kakuPerformKeyAssignment:);
 
-        /// Mark menu items as candidates for removal
-        fn mark_candidates(menu: &Menu, candidates: &mut Vec<MenuItem>, action: SEL) {
-            for item in menu.items() {
-                if let Some(submenu) = item.get_sub_menu() {
-                    mark_candidates(&submenu, candidates, action);
-                }
-                if item.get_action() == Some(action) {
-                    item.set_tag(0);
-                    candidates.push(item);
-                }
-            }
+        const KAKU_MENU_ITEM_TAG: cocoa::foundation::NSInteger = 0x4b61_6b75;
+
+        /// Insert an item Kaku owns at `index`, ahead of anything AppKit
+        /// injected into the same menu.
+        fn insert_owned(menu: &Menu, item: &MenuItem, index: &mut usize) {
+            item.set_tag(KAKU_MENU_ITEM_TAG);
+            menu.insert_item(item, *index);
+            *index += 1;
         }
 
         let main_menu = match Menu::get_main_menu() {
             Some(existing) => {
-                mark_candidates(
-                    &existing,
-                    &mut candidates_for_removal,
-                    kaku_perform_key_assignment_sel,
-                );
-
+                // Keep the top-level menus themselves: AppKit adds AutoFill,
+                // Start Dictation and Emoji & Symbols to Edit only at launch,
+                // so a fresh Edit menu would lose them for good.
+                for top in existing.items() {
+                    if let Some(menu) = top.get_sub_menu() {
+                        for item in menu.items() {
+                            if item.get_tag() == KAKU_MENU_ITEM_TAG {
+                                menu.remove_item(&item);
+                            }
+                        }
+                    }
+                }
                 existing
             }
             None => {
@@ -766,19 +766,18 @@ impl CommandDef {
                     CenterWindow => 13,
                     MaximizeWindow => 14,
                     ToggleAlwaysOnTop => 15,
+                    ToggleTouchMode => 16,
                     ActivateWindowRelative(-1) => 20,
                     ActivateWindowRelative(1) => 21,
                     ActivateWindow(_) => 22,
                     ActivateTabRelative(-1) => 30,
                     ActivateTabRelative(1) => 31,
                     ActivateLastTab => 32,
+                    ActivateNextAttentionTab => 35,
                     ShowTabNavigator => 33,
+                    RenameCurrentTab => 34,
                     MoveTabRelative(-1) => 40,
                     MoveTabRelative(1) => 41,
-                    PaneSelect(PaneSelectArguments {
-                        mode: PaneSelectMode::Activate,
-                        ..
-                    }) => 50,
                     PaneSelect(PaneSelectArguments {
                         mode: PaneSelectMode::MoveToNewTab,
                         ..
@@ -823,8 +822,8 @@ impl CommandDef {
                     _ => 3,       // Scroll
                 },
                 "Window" => match rank {
-                    0..=15 => 1,  // Hide, FullScreen
-                    16..=25 => 2, // Window nav
+                    0..=16 => 1,  // Hide, FullScreen, AlwaysOnTop, TouchMode
+                    17..=25 => 2, // Window nav
                     26..=35 => 3, // Tab nav
                     36..=45 => 4, // Move tab
                     46..=55 => 5, // Pane select
@@ -847,6 +846,7 @@ impl CommandDef {
             });
 
             let mut prev_group: Option<usize> = None;
+            let mut next_index = 0;
             for cmd in menu_commands {
                 let rank = command_rank_for_menu(title, &cmd.action);
                 let group = separator_group_for_menu(title, rank);
@@ -869,7 +869,14 @@ impl CommandDef {
                     // have no value here.
                     if cmd.menubar[0] == "Kaku" {
                         menu.assign_as_app_menu();
+                    }
+                });
 
+                // The fixed Kaku menu items head the menu on every build,
+                // including a rebuild that reuses the existing menu.
+                if next_index == 0 {
+                    let menu = &submenu;
+                    if cmd.menubar[0] == "Kaku" {
                         let about_item = MenuItem::new_with(
                             &format!("Kaku V{}", config::wezterm_version()),
                             Some(kaku_perform_key_assignment_sel),
@@ -878,9 +885,9 @@ impl CommandDef {
                         about_item.set_represented_item(RepresentedItem::KeyAssignment(
                             KeyAssignment::EmitEvent("run-kaku-cli".to_string()),
                         ));
-                        menu.add_item(&about_item);
+                        insert_owned(menu, &about_item, &mut next_index);
 
-                        menu.add_item(&MenuItem::new_separator());
+                        insert_owned(menu, &MenuItem::new_separator(), &mut next_index);
 
                         #[allow(unexpected_cfgs)]
                         // <https://github.com/SSheldon/rust-objc/issues/125>
@@ -901,7 +908,7 @@ impl CommandDef {
                         if !app_delegate.is_null() {
                             settings_item.set_target(app_delegate);
                         }
-                        menu.add_item(&settings_item);
+                        insert_owned(menu, &settings_item, &mut next_index);
 
                         let check_update_label =
                             rust_i18n::t!("commands.menu.check_for_updates").into_owned();
@@ -913,7 +920,7 @@ impl CommandDef {
                         check_update.set_represented_item(RepresentedItem::KeyAssignment(
                             KeyAssignment::EmitEvent("run-kaku-update".to_string()),
                         ));
-                        menu.add_item(&check_update);
+                        insert_owned(menu, &check_update, &mut next_index);
 
                         // Show "Restart to Update" when a staged update is ready.
                         if let Some(info) = crate::update::staged_update_available() {
@@ -926,7 +933,7 @@ impl CommandDef {
                             restart_item.set_represented_item(RepresentedItem::KeyAssignment(
                                 KeyAssignment::EmitEvent("restart-to-update".to_string()),
                             ));
-                            menu.add_item(&restart_item);
+                            insert_owned(menu, &restart_item, &mut next_index);
                         }
 
                         let set_default_terminal_label =
@@ -944,26 +951,40 @@ impl CommandDef {
                         if let Some(conn) = Connection::get() {
                             set_default_terminal_item.set_state(conn.is_default_terminal());
                         }
-                        menu.add_item(&set_default_terminal_item);
+                        insert_owned(menu, &set_default_terminal_item, &mut next_index);
 
-                        menu.add_item(&MenuItem::new_separator());
+                        // macOS never asks again once notifications are denied,
+                        // so give the switch a place people can find.
+                        let notification_settings_item = MenuItem::new_with(
+                            "Notification Settings...",
+                            Some(kaku_perform_key_assignment_sel),
+                            "",
+                        );
+                        notification_settings_item.set_represented_item(
+                            RepresentedItem::KeyAssignment(KeyAssignment::OpenUri(
+                                wezterm_toast_notification::NOTIFICATION_SETTINGS_URL.to_string(),
+                            )),
+                        );
+                        insert_owned(menu, &notification_settings_item, &mut next_index);
+
+                        insert_owned(menu, &MenuItem::new_separator(), &mut next_index);
 
                         let services_label = rust_i18n::t!("commands.menu.services").into_owned();
                         let services_menu = Menu::new_with_title(&services_label);
                         services_menu.assign_as_services_menu();
                         let services_item = MenuItem::new_with(&services_label, None, "");
-                        menu.add_item(&services_item);
+                        insert_owned(menu, &services_item, &mut next_index);
                         services_item.set_sub_menu(&services_menu);
 
-                        menu.add_item(&MenuItem::new_separator());
+                        insert_owned(menu, &MenuItem::new_separator(), &mut next_index);
                     }
-                });
+                }
 
                 // Insert a separator when the logical group changes
                 if cmd.menubar.len() == 1 {
                     if let Some(pg) = prev_group {
                         if pg != group {
-                            submenu.add_item(&MenuItem::new_separator());
+                            insert_owned(&submenu, &MenuItem::new_separator(), &mut next_index);
                         }
                     }
                     prev_group = Some(group);
@@ -971,8 +992,12 @@ impl CommandDef {
 
                 // Fill out any submenu hierarchy
                 for sub_title in cmd.menubar.iter().skip(1) {
-                    let sub_title_localized = localize_menubar_segment(sub_title);
-                    submenu = submenu.get_or_create_sub_menu(&sub_title_localized, |_menu| {});
+                    let sub_title = localize_menubar_segment(sub_title);
+                    let parent = submenu;
+                    submenu = parent.get_or_create_sub_menu(&sub_title, |_menu| {});
+                    if let Some(container) = parent.item_with_title(&sub_title) {
+                        container.set_tag(KAKU_MENU_ITEM_TAG);
+                    }
                 }
 
                 let mut candidate = inputmap.locate_app_wide_key_assignment(&cmd.action);
@@ -1016,23 +1041,16 @@ impl CommandDef {
                     .map(|(key, _)| key_code_to_equivalent(key))
                     .unwrap_or_else(String::new);
 
-                let represented_item = RepresentedItem::KeyAssignment(cmd.action.clone());
-                let item = match submenu.get_item_with_represented_item(&represented_item) {
-                    Some(existing) => {
-                        existing.set_title(&cmd.brief);
-                        existing.set_key_equivalent(&short_cut);
-                        existing
-                    }
-                    None => {
-                        let item = MenuItem::new_with(
-                            &cmd.brief,
-                            Some(kaku_perform_key_assignment_sel),
-                            &short_cut,
-                        );
-                        submenu.add_item(&item);
-                        item
-                    }
-                };
+                let item = MenuItem::new_with(
+                    &cmd.brief,
+                    Some(kaku_perform_key_assignment_sel),
+                    &short_cut,
+                );
+                if cmd.menubar.len() == 1 {
+                    insert_owned(&submenu, &item, &mut next_index);
+                } else {
+                    submenu.add_item(&item);
+                }
 
                 if !short_cut.is_empty() {
                     let mods: Modifiers = candidate[0].1;
@@ -1058,21 +1076,109 @@ impl CommandDef {
                     item.set_key_equiv_modifier_mask(equiv_mods);
                 }
 
-                item.set_represented_item(represented_item);
-                // Update the tag to indicate that this item should
-                // not be removed by the sweep below
-                item.set_tag(1);
-            }
-        }
-
-        // Now sweep away any items that were not updated
-        for item in candidates_for_removal {
-            if item.get_tag() == 0 {
-                item.get_menu().map(|menu| menu.remove_item(&item));
+                item.set_represented_item(RepresentedItem::KeyAssignment(cmd.action.clone()));
+                if let Some(checked) = WindowMenuToggleStates::load().state_for(&cmd.action) {
+                    item.set_state(checked);
+                }
             }
         }
     }
+
+    pub fn sync_window_menu_states(states: WindowMenuToggleStates) {
+        #[cfg(target_os = "macos")]
+        {
+            use window::os::macos::menu::{Menu, RepresentedItem};
+            let bits = states.to_bits();
+            let prev = WINDOW_MENU_STATES.swap(bits, std::sync::atomic::Ordering::Relaxed);
+            if prev == bits {
+                return;
+            }
+            if let Some(main_menu) = Menu::get_main_menu() {
+                if let Some(window_item) = main_menu.item_with_title("Window") {
+                    if let Some(window_menu) = window_item.get_sub_menu() {
+                        for (action, checked) in [
+                            (KeyAssignment::ToggleFullScreen, states.full_screen),
+                            (KeyAssignment::ToggleAlwaysOnTop, states.always_on_top),
+                            (KeyAssignment::ToggleTouchMode, states.touch_mode),
+                            (KeyAssignment::TogglePaneZoomState, states.zoom_pane),
+                        ] {
+                            if let Some(item) = window_menu.get_item_with_represented_item(
+                                &RepresentedItem::KeyAssignment(action),
+                            ) {
+                                item.set_state(checked);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = states;
+        }
+    }
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WindowMenuToggleStates {
+    pub full_screen: bool,
+    pub always_on_top: bool,
+    pub touch_mode: bool,
+    pub zoom_pane: bool,
+}
+
+impl WindowMenuToggleStates {
+    const FULL_SCREEN: u8 = 1 << 0;
+    const ALWAYS_ON_TOP: u8 = 1 << 1;
+    const TOUCH_MODE: u8 = 1 << 2;
+    const ZOOM_PANE: u8 = 1 << 3;
+
+    fn to_bits(self) -> u8 {
+        let mut bits = 0;
+        if self.full_screen {
+            bits |= Self::FULL_SCREEN;
+        }
+        if self.always_on_top {
+            bits |= Self::ALWAYS_ON_TOP;
+        }
+        if self.touch_mode {
+            bits |= Self::TOUCH_MODE;
+        }
+        if self.zoom_pane {
+            bits |= Self::ZOOM_PANE;
+        }
+        bits
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn from_bits(bits: u8) -> Self {
+        Self {
+            full_screen: bits & Self::FULL_SCREEN != 0,
+            always_on_top: bits & Self::ALWAYS_ON_TOP != 0,
+            touch_mode: bits & Self::TOUCH_MODE != 0,
+            zoom_pane: bits & Self::ZOOM_PANE != 0,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn load() -> Self {
+        Self::from_bits(WINDOW_MENU_STATES.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn state_for(self, action: &KeyAssignment) -> Option<bool> {
+        match action {
+            KeyAssignment::ToggleFullScreen => Some(self.full_screen),
+            KeyAssignment::ToggleAlwaysOnTop => Some(self.always_on_top),
+            KeyAssignment::ToggleTouchMode => Some(self.touch_mode),
+            KeyAssignment::TogglePaneZoomState => Some(self.zoom_pane),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+static WINDOW_MENU_STATES: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Given "1" return "1st", "2" -> "2nd" and so on
 fn english_ordinal(n: isize) -> String {
@@ -1420,7 +1526,7 @@ pub fn derive_command_from_key_assignment(action: &KeyAssignment) -> Option<Comm
             icon: None,
         },
         QuickSelect => CommandDef {
-            brief: "QuickSelect".into(),
+            brief: "Quick Select".into(),
             doc: "Quick selection mode".into(),
             keys: vec![(Modifiers::CTRL.union(Modifiers::SHIFT), "Space".into())],
             args: &[ArgType::ActivePane],
@@ -1428,7 +1534,7 @@ pub fn derive_command_from_key_assignment(action: &KeyAssignment) -> Option<Comm
             icon: None,
         },
         QuickSelectArgs(_) => CommandDef {
-            brief: "Enter QuickSelect mode".into(),
+            brief: "Enter Quick Select mode".into(),
             doc: "Activates the quick selection UI for the current pane".into(),
             keys: vec![],
             args: &[ArgType::ActivePane],
@@ -1449,9 +1555,9 @@ pub fn derive_command_from_key_assignment(action: &KeyAssignment) -> Option<Comm
         }) => CommandDef {
             brief: "Select Pane".into(),
             doc: "Select a pane interactively".into(),
-            keys: vec![(Modifiers::SUPER.union(Modifiers::ALT), "p".into())],
+            keys: vec![],
             args: &[ArgType::ActivePane],
-            menubar: &["Window"],
+            menubar: &[],
             icon: None,
         },
         PaneSelect(PaneSelectArguments {
@@ -1481,13 +1587,8 @@ pub fn derive_command_from_key_assignment(action: &KeyAssignment) -> Option<Comm
             ..
         }) => CommandDef {
             brief: "Move Pane to New Tab".into(),
-            doc: "Move selected pane to a new tab".into(),
-            keys: vec![(
-                Modifiers::SUPER
-                    .union(Modifiers::ALT)
-                    .union(Modifiers::SHIFT),
-                "t".into(),
-            )],
+            doc: "Move the current pane to a new tab".into(),
+            keys: vec![],
             args: &[ArgType::ActivePane],
             menubar: &["Window"],
             icon: None,
@@ -1497,7 +1598,7 @@ pub fn derive_command_from_key_assignment(action: &KeyAssignment) -> Option<Comm
             ..
         }) => CommandDef {
             brief: "Move Pane to New Window".into(),
-            doc: "Move selected pane to a new window".into(),
+            doc: "Move the current pane to a new window".into(),
             keys: vec![(
                 Modifiers::SUPER
                     .union(Modifiers::ALT)
@@ -1511,10 +1612,7 @@ pub fn derive_command_from_key_assignment(action: &KeyAssignment) -> Option<Comm
         DecreaseFontSize => CommandDef {
             brief: "Decrease Font Size".into(),
             doc: "Make text smaller".into(),
-            keys: vec![
-                (Modifiers::SUPER, "-".into()),
-                (Modifiers::CTRL, "-".into()),
-            ],
+            keys: vec![(Modifiers::SUPER, "-".into())],
             args: &[ArgType::ActiveWindow],
             menubar: &["View"],
             icon: None,
@@ -1522,10 +1620,7 @@ pub fn derive_command_from_key_assignment(action: &KeyAssignment) -> Option<Comm
         IncreaseFontSize => CommandDef {
             brief: "Increase Font Size".into(),
             doc: "Make text larger".into(),
-            keys: vec![
-                (Modifiers::SUPER, "=".into()),
-                (Modifiers::CTRL, "=".into()),
-            ],
+            keys: vec![(Modifiers::SUPER, "=".into())],
             args: &[ArgType::ActiveWindow],
             menubar: &["View"],
             icon: None,
@@ -1533,10 +1628,7 @@ pub fn derive_command_from_key_assignment(action: &KeyAssignment) -> Option<Comm
         ResetFontSize => CommandDef {
             brief: "Reset Font Size".into(),
             doc: "Reset to configured font size".into(),
-            keys: vec![
-                (Modifiers::SUPER, "0".into()),
-                (Modifiers::CTRL, "0".into()),
-            ],
+            keys: vec![(Modifiers::SUPER, "0".into())],
             args: &[ArgType::ActiveWindow],
             menubar: &["View"],
             icon: None,
@@ -2245,6 +2337,16 @@ pub fn derive_command_from_key_assignment(action: &KeyAssignment) -> Option<Comm
             menubar: &["Window"],
             icon: None,
         },
+        ActivateNextAttentionTab => CommandDef {
+            brief: "Next Tab Needing You".into(),
+            doc:
+                "Switch to the next tab whose dot says a program is waiting on you, done or failed"
+                    .into(),
+            keys: vec![(Modifiers::SUPER, "j".into())],
+            args: &[ArgType::ActiveWindow],
+            menubar: &["Window"],
+            icon: None,
+        },
         ActivateLastTab => CommandDef {
             brief: "Last Active Tab".into(),
             doc: "Switch to last active tab".into(),
@@ -2277,10 +2379,26 @@ pub fn derive_command_from_key_assignment(action: &KeyAssignment) -> Option<Comm
             menubar: &[],
             icon: None,
         },
+        ToggleTouchMode => CommandDef {
+            brief: "Touch Mode".into(),
+            doc: "Enable remote touch controls (tab close buttons and long-press menus) in this window".into(),
+            keys: vec![],
+            args: &[ArgType::ActiveWindow],
+            menubar: &["Window"],
+            icon: None,
+        },
         ShowTabNavigator => CommandDef {
             brief: "Tab Navigator".into(),
             doc: "Interactive tab switcher".into(),
             keys: vec![(Modifiers::SUPER.union(Modifiers::SHIFT), "o".into())],
+            args: &[ArgType::ActiveWindow],
+            menubar: &["Window"],
+            icon: None,
+        },
+        RenameCurrentTab => CommandDef {
+            brief: "Rename Tab".into(),
+            doc: "Edit the title of the active tab".into(),
+            keys: vec![(Modifiers::SUPER.union(Modifiers::SHIFT), "i".into())],
             args: &[ArgType::ActiveWindow],
             menubar: &["Window"],
             icon: None,
@@ -2382,10 +2500,6 @@ pub fn derive_command_from_key_assignment(action: &KeyAssignment) -> Option<Comm
                 #[cfg(target_os = "macos")]
                 {
                     vec![(Modifiers::SUPER, "z".into())]
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    vec![]
                 }
             } else {
                 vec![]
@@ -2700,7 +2814,7 @@ pub fn derive_command_from_key_assignment(action: &KeyAssignment) -> Option<Comm
 /// included in the default key assignments and command palette.
 fn compute_default_actions() -> Vec<KeyAssignment> {
     // These are ordered by their position within the various menus
-    let mut actions = vec![
+    vec![
         // ----------------- Kaku
         #[cfg(target_os = "macos")]
         HideApplication,
@@ -2726,13 +2840,7 @@ fn compute_default_actions() -> Vec<KeyAssignment> {
         CloseCurrentPane { confirm: true },
         ReopenLastClosedTab,
         RestorePreviousWindow,
-        DetachDomain(SpawnTabDomain::CurrentPaneDomain),
-        ResetTerminal,
         // ----------------- Edit
-        #[cfg(not(target_os = "macos"))]
-        PasteFrom(ClipboardPasteSource::PrimarySelection),
-        #[cfg(not(target_os = "macos"))]
-        CopyTo(ClipboardCopyDestination::PrimarySelection),
         CopyTo(ClipboardCopyDestination::Clipboard),
         PasteFrom(ClipboardPasteSource::Clipboard),
         // Cmd+Z at the shell prompt: forward Ctrl+_ (0x1f), which zsh (ZLE
@@ -2743,10 +2851,6 @@ fn compute_default_actions() -> Vec<KeyAssignment> {
         SendStringIfNotAltScreen("\x1f".to_string()),
         ClearScrollback(ScrollbackEraseMode::ScrollbackOnly),
         ClearScrollback(ScrollbackEraseMode::ScrollbackAndViewport),
-        QuickSelect,
-        CharSelect(CharSelectArguments::default()),
-        ActivateCopyMode,
-        ClearKeyTableStack,
         ActivateCommandPalette,
         // ----------------- View
         DecreaseFontSize,
@@ -2766,21 +2870,6 @@ fn compute_default_actions() -> Vec<KeyAssignment> {
         Search(Pattern::CurrentSelectionOrEmptyString),
         PaneSelect(PaneSelectArguments {
             alphabet: String::new(),
-            mode: PaneSelectMode::Activate,
-            show_pane_ids: false,
-        }),
-        PaneSelect(PaneSelectArguments {
-            alphabet: String::new(),
-            mode: PaneSelectMode::SwapWithActive,
-            show_pane_ids: false,
-        }),
-        PaneSelect(PaneSelectArguments {
-            alphabet: String::new(),
-            mode: PaneSelectMode::SwapWithActiveKeepFocus,
-            show_pane_ids: false,
-        }),
-        PaneSelect(PaneSelectArguments {
-            alphabet: String::new(),
             mode: PaneSelectMode::MoveToNewTab,
             show_pane_ids: false,
         }),
@@ -2789,8 +2878,6 @@ fn compute_default_actions() -> Vec<KeyAssignment> {
             mode: PaneSelectMode::MoveToNewWindow,
             show_pane_ids: false,
         }),
-        RotatePanes(RotationDirection::Clockwise),
-        RotatePanes(RotationDirection::CounterClockwise),
         TogglePaneSplitDirection,
         ActivateTab(0),
         ActivateTab(1),
@@ -2818,30 +2905,25 @@ fn compute_default_actions() -> Vec<KeyAssignment> {
         ActivatePaneDirection(PaneDirection::Down),
         TogglePaneZoomState,
         ActivateLastTab,
+        ActivateNextAttentionTab,
         ShowTabNavigator,
+        RenameCurrentTab,
+        ToggleTouchMode,
         // ----------------- Help
         OpenUri("https://github.com/tw93/Kaku".to_string()),
         OpenUri("https://github.com/tw93/Kaku/issues/".to_string()),
         ShowDebugOverlay,
         // ----------------- Misc
         OpenLinkAtMouseCursor,
-    ];
-
-    actions.extend(
-        PaneEncoding::ordered_list()
-            .into_iter()
-            .map(KeyAssignment::SetPaneEncoding),
-    );
-
-    actions
+    ]
 }
 
 #[cfg(test)]
 mod tests {
     use super::{derive_command_from_key_assignment, CommandDef};
-    use config::keyassignment::KeyAssignment;
+    use config::keyassignment::{KeyAssignment, PaneSelectArguments, PaneSelectMode};
     use config::ConfigHandle;
-    use window::Modifiers;
+    use window::{KeyCode, Modifiers};
 
     #[test]
     fn deprecated_input_broadcast_actions_are_not_exposed() {
@@ -2865,6 +2947,171 @@ mod tests {
                 KeyAssignment::ToggleCurrentTabPanesInputBroadcast
                     | KeyAssignment::ToggleAllPanesInputBroadcast
             )));
+    }
+
+    #[test]
+    fn mux_state_commands_stay_out_of_the_menubar() {
+        // The menubar is only rebuilt on config reload (#570), so commands
+        // that follow domain attach or workspace state must stay palette-only.
+        let source = include_str!("commands.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("commands production source");
+        for (what, form) in [
+            (
+                "Attach Domain",
+                "action: KeyAssignment::AttachDomain(name.to_string()),\n                            menubar: &[],",
+            ),
+            (
+                "Detach Domain",
+                "name.to_string(),\n                        )),\n                        menubar: &[],",
+            ),
+            (
+                "New Tab (Domain X)",
+                "menubar: if name == \"local\" { &[\"Shell\"] } else { &[] },",
+            ),
+            (
+                "Switch to workspace",
+                "name: Some(workspace.clone()),\n                            spawn: None,\n                        },\n                        menubar: &[],",
+            ),
+        ] {
+            assert!(
+                source.contains(form),
+                "{} must not be added to the menubar",
+                what
+            );
+        }
+    }
+
+    #[test]
+    fn select_pane_is_not_exposed_by_default() {
+        // Cmd+Opt+P used to open a modal that labels each split with a letter
+        // and swallows clicks and scrolling until Esc, which users hit by
+        // accident and could not get out of. User configs can still bind it.
+        let config = ConfigHandle::default_config();
+        let select_pane = KeyAssignment::PaneSelect(PaneSelectArguments {
+            alphabet: String::new(),
+            mode: PaneSelectMode::Activate,
+            show_pane_ids: false,
+        });
+
+        let cmd = derive_command_from_key_assignment(&select_pane).expect("command");
+        assert!(cmd.keys.is_empty());
+        assert!(cmd.menubar.is_empty());
+        assert!(!CommandDef::default_key_assignments(&config).iter().any(
+            |(_, _, action)| matches!(
+                action,
+                KeyAssignment::PaneSelect(PaneSelectArguments {
+                    mode: PaneSelectMode::Activate,
+                    ..
+                })
+            )
+        ));
+        assert!(!CommandDef::actions_for_palette_only(&config)
+            .iter()
+            .any(|cmd| cmd.action == select_pane));
+    }
+
+    #[test]
+    fn rarely_used_wezterm_actions_are_not_exposed_by_default() {
+        // These either open an input-grabbing modal (QuickSelect, Copy Mode,
+        // the swap pane picker) or have no use in Kaku. User configs can
+        // still bind every one of them. CharSelect is covered by
+        // `char_select_is_in_the_palette_without_a_default_key`.
+        let config = ConfigHandle::default_config();
+        let is_removed = |action: &KeyAssignment| {
+            matches!(
+                action,
+                KeyAssignment::QuickSelect
+                    | KeyAssignment::ActivateCopyMode
+                    | KeyAssignment::ClearKeyTableStack
+                    | KeyAssignment::ResetTerminal
+                    | KeyAssignment::RotatePanes(_)
+                    | KeyAssignment::SetPaneEncoding(_)
+                    | KeyAssignment::DetachDomain(_)
+                    | KeyAssignment::ToggleAlwaysOnBottom
+                    | KeyAssignment::SwitchToWorkspace { name: None, .. }
+                    | KeyAssignment::PaneSelect(PaneSelectArguments {
+                        mode: PaneSelectMode::SwapWithActive
+                            | PaneSelectMode::SwapWithActiveKeepFocus,
+                        ..
+                    })
+            )
+        };
+
+        assert!(!CommandDef::default_key_assignments(&config)
+            .iter()
+            .any(|(_, _, action)| is_removed(action)));
+        assert!(!CommandDef::actions_for_palette_only(&config)
+            .iter()
+            .any(|cmd| is_removed(&cmd.action)));
+        assert!(!CommandDef::actions_for_palette_and_menubar(&config)
+            .iter()
+            .any(|cmd| is_removed(&cmd.action) && !cmd.menubar.is_empty()));
+
+        // Always on Top stays: Window menu, palette and Cmd+Shift+Up.
+        assert!(CommandDef::default_key_assignments(&config)
+            .iter()
+            .any(|(_, _, action)| *action == KeyAssignment::ToggleAlwaysOnTop));
+        assert!(CommandDef::actions_for_palette_only(&config)
+            .iter()
+            .any(|cmd| cmd.action == KeyAssignment::ToggleAlwaysOnTop));
+    }
+
+    #[test]
+    fn char_select_is_in_the_palette_without_a_default_key() {
+        // #588: the emoji and Nerd Font picker is reachable from the palette,
+        // but no default chord opens its key-grabbing modal by accident.
+        let config = ConfigHandle::default_config();
+        let is_char_select =
+            |action: &KeyAssignment| matches!(action, KeyAssignment::CharSelect(_));
+
+        let palette = CommandDef::actions_for_palette_only(&config);
+        let entry = palette
+            .iter()
+            .find(|cmd| is_char_select(&cmd.action))
+            .expect("CharSelect in the command palette");
+        assert!(entry.keys.is_empty(), "{:?}", entry.keys);
+        assert!(entry.menubar.is_empty());
+
+        assert!(!CommandDef::default_key_assignments(&config)
+            .iter()
+            .any(|(_, _, action)| is_char_select(action)));
+        let map = crate::inputmap::InputMap::new(&config);
+        assert!(!map
+            .keys
+            .default
+            .values()
+            .any(|entry| is_char_select(&entry.action)));
+    }
+
+    #[test]
+    fn ctrl_chords_stay_with_the_shell_on_macos() {
+        // Kaku binds its shortcuts on Cmd. The WezTerm-era Ctrl copies took
+        // chords that shells and TUIs own (Ctrl+_ is readline/zsh undo,
+        // Ctrl+Shift+Q quit the app) and Cmd+L's copy shadowed Ctrl+Shift+L.
+        let config = ConfigHandle::default_config();
+        let map = crate::inputmap::InputMap::new(&config);
+        for ((key, mods), entry) in map.keys.default.iter() {
+            if !mods.contains(Modifiers::CTRL) || mods.contains(Modifiers::SUPER) {
+                continue;
+            }
+            assert!(
+                matches!(
+                    entry.action,
+                    KeyAssignment::ActivateTabRelative(_)
+                        | KeyAssignment::MoveTabRelative(_)
+                        | KeyAssignment::ShowDebugOverlay
+                ),
+                "{mods:?} {key:?} must not be a default binding, it maps to {:?}",
+                entry.action
+            );
+        }
+        assert!(map.keys.default.iter().any(|((key, mods), entry)| {
+            *mods == Modifiers::CTRL | Modifiers::SHIFT
+                && *key == KeyCode::Char('l')
+                && entry.action == KeyAssignment::ShowDebugOverlay
+        }));
     }
 
     #[test]
@@ -2910,11 +3157,86 @@ mod tests {
     }
 
     #[test]
+    fn rename_current_tab_has_default_shortcut_palette_and_menubar() {
+        let config = ConfigHandle::default_config();
+        let cmd_shift = Modifiers::SUPER.union(Modifiers::SHIFT);
+        let cmd =
+            derive_command_from_key_assignment(&KeyAssignment::RenameCurrentTab).expect("command");
+
+        assert_eq!(cmd.brief, "Rename Tab");
+        assert_eq!(cmd.keys, vec![(cmd_shift, "i".into())]);
+        assert_eq!(cmd.menubar, &["Window"]);
+        // Cmd+R stays clear-screen; the rename chord must not collide with
+        // another default binding.
+        let map = crate::inputmap::InputMap::new(&config);
+        let bound: Vec<_> = map
+            .keys
+            .default
+            .iter()
+            .filter(|((key, mods), _)| {
+                *mods == cmd_shift && matches!(key, KeyCode::Char('i' | 'I'))
+            })
+            .map(|(_, entry)| entry.action.clone())
+            .collect();
+        assert!(!bound.is_empty());
+        assert!(bound
+            .iter()
+            .all(|action| *action == KeyAssignment::RenameCurrentTab));
+        assert!(CommandDef::actions_for_palette_only(&config)
+            .iter()
+            .any(|cmd| cmd.action == KeyAssignment::RenameCurrentTab));
+        assert!(CommandDef::actions_for_palette_and_menubar(&config)
+            .iter()
+            .any(|cmd| cmd.action == KeyAssignment::RenameCurrentTab && !cmd.menubar.is_empty()));
+    }
+
+    #[test]
     fn restore_previous_window_is_in_command_palette() {
         let config = ConfigHandle::default_config();
 
         assert!(CommandDef::actions_for_palette_only(&config)
             .iter()
             .any(|cmd| cmd.action == KeyAssignment::RestorePreviousWindow));
+    }
+
+    #[test]
+    fn touch_mode_is_reachable_from_palette_and_window_menubar() {
+        let config = ConfigHandle::default_config();
+
+        assert!(CommandDef::actions_for_palette_only(&config)
+            .iter()
+            .any(|cmd| cmd.action == KeyAssignment::ToggleTouchMode));
+        assert!(CommandDef::actions_for_palette_and_menubar(&config)
+            .iter()
+            .any(|cmd| cmd.action == KeyAssignment::ToggleTouchMode && cmd.menubar == ["Window"]));
+    }
+
+    #[test]
+    fn window_menu_toggle_states_round_trip_and_map_actions() {
+        let states = super::WindowMenuToggleStates {
+            full_screen: true,
+            always_on_top: false,
+            touch_mode: true,
+            zoom_pane: true,
+        };
+        let restored = super::WindowMenuToggleStates::from_bits(states.to_bits());
+        assert_eq!(restored, states);
+        assert_eq!(
+            restored.state_for(&KeyAssignment::ToggleFullScreen),
+            Some(true)
+        );
+        assert_eq!(
+            restored.state_for(&KeyAssignment::ToggleAlwaysOnTop),
+            Some(false)
+        );
+        assert_eq!(
+            restored.state_for(&KeyAssignment::ToggleTouchMode),
+            Some(true)
+        );
+        assert_eq!(
+            restored.state_for(&KeyAssignment::TogglePaneZoomState),
+            Some(true)
+        );
+        assert_eq!(restored.state_for(&KeyAssignment::Hide), None);
     }
 }

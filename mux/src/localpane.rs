@@ -18,13 +18,14 @@ use rangeset::RangeSet;
 use smol::channel::{bounded, Receiver, TryRecvError};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::convert::TryInto;
+use std::convert::{TryFrom, TryInto};
 use std::io::{Result as IoResult, Write};
 use std::ops::Range;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use termwiz::escape::csi::{Sgr, CSI};
+use termwiz::escape::osc::{OperatingSystemCommand, ProgramResume};
 use termwiz::escape::{Action, DeviceControlMode};
 use termwiz::input::KeyboardEncoding;
 use termwiz::surface::{Line, SequenceNo};
@@ -59,15 +60,9 @@ struct CachedProcInfo {
     foreground: LocalProcessInfo,
 }
 
-/// This is a bit horrible; it can take 700us to tcgetpgrp, so if we have
-/// 10 tabs open and run the mouse over them, hovering them each in turn,
-/// we can spend 7ms per evaluation of the tab bar state on fetching those
-/// pids alone, which can easily lead to stuttering when moving the mouse
-/// over all of the tabs.
-///
-/// This implements a cache holding that fg process and the often queried
-/// cwd and process path that allows for stale reads to proceed quickly
-/// while the writes can happen in a background thread.
+/// Cache cwd lookups while the tty's foreground group and executable are
+/// unchanged. A group switch, exec or leader exit must refresh immediately
+/// so the next input uses the current foreground program.
 #[cfg(unix)]
 #[derive(Clone)]
 struct CachedLeaderInfo {
@@ -150,6 +145,8 @@ pub struct LocalPane {
     foreground_proc: Mutex<Option<CachedForegroundProc>>,
     encoding: Arc<AtomicU8>,
     command_description: String,
+    program_resume: Arc<Mutex<crate::program_resume::ProgramResumeState>>,
+    program_resume_watcher_active: Arc<AtomicBool>,
 }
 
 #[async_trait(?Send)]
@@ -206,6 +203,10 @@ impl Pane for LocalPane {
 
     fn get_current_seqno(&self) -> SequenceNo {
         self.terminal.lock().current_seqno()
+    }
+
+    fn get_visible_seqno(&self) -> Option<SequenceNo> {
+        Some(self.terminal.lock().visible_seqno())
     }
 
     fn get_changed_since(
@@ -328,7 +329,7 @@ impl Pane for LocalPane {
                     ) {
                         (ExitBehavior::Close, _, _) => *proc = ProcessState::Dead,
                         (ExitBehavior::CloseOnCleanExit, false, _) => {
-                            brief = format!("⚠️  Process {cmd} didn't exit cleanly");
+                            brief = format!("Process {cmd} didn't exit cleanly");
                             terse = format!("{status}.");
                             trailer = format!("{EXIT_BEHAVIOR}=\"CloseOnCleanExit\"");
 
@@ -339,10 +340,10 @@ impl Pane for LocalPane {
                             trailer = format!("{EXIT_BEHAVIOR}=\"Hold\"");
 
                             if success {
-                                brief = format!("👍 Process {cmd} completed.");
+                                brief = format!("Process {cmd} completed.");
                                 terse = "done".to_string();
                             } else {
-                                brief = format!("⚠️  Process {cmd} didn't exit cleanly");
+                                brief = format!("Process {cmd} didn't exit cleanly");
                                 terse = format!("{status}");
                             }
                             *proc = ProcessState::DeadPendingClose { killed: false }
@@ -414,11 +415,16 @@ impl Pane for LocalPane {
         self.terminal.lock().set_config(config);
     }
 
+    fn config_palette_changed(&self) {
+        self.terminal.lock().config_palette_changed();
+    }
+
     fn get_config(&self) -> Option<Arc<dyn TerminalConfiguration>> {
         Some(self.terminal.lock().get_config())
     }
 
     fn perform_actions(&self, actions: Vec<termwiz::escape::Action>) {
+        self.handle_program_resume_actions(&actions);
         self.terminal.lock().perform_actions(actions)
     }
 
@@ -481,6 +487,11 @@ impl Pane for LocalPane {
         }))
     }
 
+    fn send_text(&self, text: &str) -> Result<(), Error> {
+        Mux::get().record_input_for_current_identity();
+        self.terminal.lock().send_text(text)
+    }
+
     fn send_paste(&self, text: &str) -> Result<(), Error> {
         Mux::get().record_input_for_current_identity();
         if self.tmux_domain.lock().is_some() {
@@ -508,6 +519,32 @@ impl Pane for LocalPane {
 
     fn get_progress(&self) -> Progress {
         self.terminal.lock().get_progress()
+    }
+
+    fn get_program_status(&self) -> Option<String> {
+        self.terminal
+            .lock()
+            .program_status()
+            .map(|state| state.as_str().to_string())
+    }
+
+    fn get_program_resume(
+        &self,
+        for_shutdown: bool,
+    ) -> Option<crate::program_resume::ProgramResumeSnapshot> {
+        // Every pane is asked on every session save; most have no record.
+        if !self.program_resume.lock().has_records() {
+            return None;
+        }
+        let fg_pgid = self
+            .pty
+            .lock()
+            .process_group_leader()
+            .and_then(|p| u32::try_from(p).ok())
+            .filter(|&p| p > 0);
+        self.program_resume
+            .lock()
+            .select_record_os(for_shutdown, fg_pgid)
     }
 
     fn palette(&self) -> ColorPalette {
@@ -588,11 +625,6 @@ impl Pane for LocalPane {
             let name = self.pty.lock().tty_name()?;
             Some(name.to_string_lossy().into_owned())
         }
-
-        #[cfg(windows)]
-        {
-            None
-        }
     }
 
     fn get_foreground_process_info(&self, policy: CachePolicy) -> Option<LocalProcessInfo> {
@@ -626,12 +658,23 @@ impl Pane for LocalPane {
             if let Some(path) = &leader.path {
                 return Some(path.to_string_lossy().to_string());
             }
-            return None;
-        }
-
-        #[cfg(windows)]
-        if let Some(fg) = self.divine_foreground_process(policy) {
-            return Some(fg.executable.to_string_lossy().to_string());
+            // A pipeline's group leader can exit before its pager. Reuse the
+            // cached shell tree, restricted to the group that still owns the tty.
+            // A fresh tree from the previous group is still the wrong snapshot.
+            let policy = if self
+                .proc_list
+                .lock()
+                .as_ref()
+                .map(|info| info.updated < leader.updated)
+                .unwrap_or(false)
+            {
+                CachePolicy::FetchImmediate
+            } else {
+                policy
+            };
+            let info = self.divine_process_list(policy)?;
+            return foreground_group_member(&info.root, leader.pid)
+                .map(|process| process.executable.to_string_lossy().into_owned());
         }
 
         #[allow(unreachable_code)]
@@ -644,11 +687,16 @@ impl Pane for LocalPane {
         // stateful process at an otherwise idle prompt.
         let fg_pgid = self.pty.lock().process_group_leader().map(|p| p as u32);
 
-        if let Some(info) = self.divine_process_list(CachePolicy::FetchImmediate) {
+        // Lua hooks can query this pane again, including its process name.
+        // Release the process cache lock before invoking user code.
+        let process_tree = self
+            .divine_process_list(CachePolicy::FetchImmediate)
+            .map(|info| info.root.clone());
+        if let Some(root) = process_tree {
             log::trace!(
                 "can_close_without_prompting? fg_pgid={:?} procs in pane {:#?}",
                 fg_pgid,
-                info.root
+                root
             );
 
             let hook_result = config::run_immediate_with_lua_config(|lua| {
@@ -658,7 +706,7 @@ impl Pane for LocalPane {
                 };
                 let v = config::lua::emit_sync_callback(
                     &*lua,
-                    ("mux-is-process-stateful".to_string(), (info.root.clone())),
+                    ("mux-is-process-stateful".to_string(), (root.clone())),
                 )?;
                 match v {
                     mlua::Value::Nil => Ok(None),
@@ -668,43 +716,11 @@ impl Pane for LocalPane {
             });
 
             fn default_stateful_check(proc_list: &LocalProcessInfo, fg_pgid: Option<u32>) -> bool {
-                // Restrict to the foreground process group when we know it, so
-                // background jobs in the same process tree are ignored. When the
-                // foreground group is unknown (no tty, e.g. ssh/serial), fall
-                // back to the whole tree.
-                let exe_names = match fg_pgid {
-                    Some(pgid) => proc_list.flatten_to_exe_names_in_group(pgid),
-                    None => proc_list.flatten_to_exe_names(),
-                };
-
-                // Fig uses `figterm` a pseudo terminal for a lot of functionality, it runs between
-                // the shell and terminal. Unfortunately it is typically named `<shell> (figterm)`,
-                // which prevents the statuful check from passing. This strips the suffix from the
-                // process name to allow the check to pass.
-                let names = exe_names
-                    .into_iter()
-                    .map(|s| match s.strip_suffix(" (figterm)") {
-                        Some(s) => s.into(),
-                        None => s,
-                    })
-                    .collect::<HashSet<_>>();
-
-                let skip = configuration()
-                    .skip_close_confirmation_for_processes_named
-                    .iter()
-                    .cloned()
-                    .collect::<HashSet<_>>();
-
-                if !names.is_subset(&skip) {
-                    // There are other processes running than are listed,
-                    // so we consider this to be stateful
-                    return true;
-                }
-                false
+                !stateful_process_names(proc_list, fg_pgid).is_empty()
             }
 
             let is_stateful = match hook_result {
-                Ok(None) => default_stateful_check(&info.root, fg_pgid),
+                Ok(None) => default_stateful_check(&root, fg_pgid),
                 Ok(Some(s)) => s,
                 Err(err) => {
                     log::error!(
@@ -712,7 +728,7 @@ impl Pane for LocalPane {
                          hook: {:#}, falling back to default behavior",
                         err
                     );
-                    default_stateful_check(&info.root, fg_pgid)
+                    default_stateful_check(&root, fg_pgid)
                 }
             };
 
@@ -732,9 +748,28 @@ impl Pane for LocalPane {
         }
     }
 
+    fn running_stateful_process_names(&self) -> Vec<String> {
+        let fg_pgid = self.pty.lock().process_group_leader().map(|p| p as u32);
+        // Every caller has just asked `can_close_without_prompting`, which
+        // read the process table fresh; a second full read per pane only
+        // delays the dialog.
+        let Some(root) = self
+            .divine_process_list(CachePolicy::AllowStale)
+            .map(|info| info.root.clone())
+        else {
+            return Vec::new();
+        };
+        stateful_process_names(&root, fg_pgid)
+    }
+
     fn get_semantic_zones(&self) -> anyhow::Result<Vec<SemanticZone>> {
         let mut term = self.terminal.lock();
         term.get_semantic_zones()
+    }
+
+    fn get_last_command_output_zone(&self) -> anyhow::Result<Option<Option<SemanticZone>>> {
+        let mut term = self.terminal.lock();
+        term.last_command_output_zone()
     }
 
     fn get_last_command_status(&self) -> Option<i32> {
@@ -745,6 +780,11 @@ impl Pane for LocalPane {
     fn get_last_command_output_start(&self) -> Option<StableRowIndex> {
         let term = self.terminal.lock();
         term.get_last_command_output_start()
+    }
+
+    fn get_last_prompt_start(&self) -> Option<(StableRowIndex, usize)> {
+        let term = self.terminal.lock();
+        term.get_last_prompt_start()
     }
 
     async fn search(
@@ -767,6 +807,14 @@ impl Pane for LocalPane {
             Pattern::CaseInSensitiveString(s) => {
                 // normalize the case so we match everything lowercase
                 CompiledPattern::CaseInSensitiveString(s.to_lowercase())
+            }
+            Pattern::CaseSmartString(s) => {
+                if s.chars().any(|c| c.is_uppercase()) {
+                    CompiledPattern::CaseSensitiveString(s)
+                } else {
+                    // normalize the case so we match everything lowercase
+                    CompiledPattern::CaseInSensitiveString(s.to_lowercase())
+                }
             }
             Pattern::Regex(r) => CompiledPattern::Regex(Regex::new(&r)?),
         };
@@ -825,23 +873,33 @@ impl Pane for LocalPane {
                 CompiledPattern::Regex(re) => {
                     // Allow for the regex to contain captures
                     for capture_res in re.captures_iter(&haystack) {
-                        if let Ok(c) = capture_res {
-                            // Look for the captures in reverse order, as index==0 is
-                            // the whole matched string.  We can't just call
-                            // `c.iter().rev()` as the capture iterator isn't double-ended.
-                            for idx in (0..c.len()).rev() {
-                                if let Some(m) = c.get(idx) {
-                                    found_match(
-                                        m.as_str(),
-                                        m.start(),
-                                        lines,
-                                        stable_idx,
-                                        &mut uniq_matches,
-                                        &mut coords,
-                                        &mut results,
-                                    );
-                                    break;
+                        match capture_res {
+                            Ok(c) => {
+                                // Look for the captures in reverse order, as index==0 is
+                                // the whole matched string.  We can't just call
+                                // `c.iter().rev()` as the capture iterator isn't double-ended.
+                                for idx in (0..c.len()).rev() {
+                                    if let Some(m) = c.get(idx) {
+                                        found_match(
+                                            m.as_str(),
+                                            m.start(),
+                                            lines,
+                                            stable_idx,
+                                            &mut uniq_matches,
+                                            &mut coords,
+                                            &mut results,
+                                        );
+                                        break;
+                                    }
                                 }
+                            }
+                            Err(err) => {
+                                // On errors like max backtracking limit reached, fancy_regex does
+                                // NOT advance the iterator position, so silently ignoring Err
+                                // would loop forever.
+                                log::warn!("line {stable_idx} search error: {err}");
+                                log::warn!("stopping collecting matches on line {stable_idx}");
+                                break;
                             }
                         }
                     }
@@ -1091,7 +1149,7 @@ fn split_child(
 impl LocalPane {
     pub fn new(
         pane_id: PaneId,
-        mut terminal: Terminal,
+        terminal: Terminal,
         process: Box<dyn Child + Send>,
         pty: Box<dyn MasterPty>,
         writer: Box<dyn Write + Send>,
@@ -1099,7 +1157,35 @@ impl LocalPane {
         encoding: Arc<AtomicU8>,
         command_description: String,
     ) -> Self {
+        Self::new_with_resume_token(
+            pane_id,
+            terminal,
+            process,
+            pty,
+            writer,
+            domain_id,
+            encoding,
+            command_description,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_resume_token(
+        pane_id: PaneId,
+        mut terminal: Terminal,
+        process: Box<dyn Child + Send>,
+        pty: Box<dyn MasterPty>,
+        writer: Box<dyn Write + Send>,
+        domain_id: DomainId,
+        encoding: Arc<AtomicU8>,
+        command_description: String,
+        resume_token: Option<crate::program_resume::ProgramResumeToken>,
+    ) -> Self {
         let (process, signaller, pid) = split_child(process);
+        let tty_dev = crate::program_resume::tty_device_number(pty.tty_name().as_deref());
+        let program_resume =
+            crate::program_resume::ProgramResumeState::new(resume_token, pid, tty_dev);
 
         terminal.set_device_control_handler(Box::new(LocalPaneDCSHandler {
             pane_id,
@@ -1127,7 +1213,77 @@ impl LocalPane {
             foreground_proc: Mutex::new(None),
             encoding,
             command_description,
+            program_resume: Arc::new(Mutex::new(program_resume)),
+            program_resume_watcher_active: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    fn handle_program_resume_actions(&self, actions: &[Action]) {
+        let mut any_changed = false;
+        let mut has_records = false;
+        for action in actions {
+            if let Action::OperatingSystemCommand(osc) = action {
+                if let OperatingSystemCommand::ProgramResume(ProgramResume::Packet(packet)) =
+                    osc.as_ref()
+                {
+                    let mut state = self.program_resume.lock();
+                    if state.handle_packet_os(packet).state_changed() {
+                        any_changed = true;
+                    }
+                    has_records = state.has_records();
+                }
+            }
+        }
+        if any_changed && Mux::try_get().is_some() {
+            Mux::notify_from_any_thread(MuxNotification::PaneProgramResumeChanged(self.pane_id));
+        }
+        if has_records {
+            self.ensure_program_resume_watcher();
+        }
+    }
+
+    fn ensure_program_resume_watcher(&self) {
+        if self
+            .program_resume_watcher_active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let state_weak = Arc::downgrade(&self.program_resume);
+        let active = Arc::clone(&self.program_resume_watcher_active);
+        let pane_id = self.pane_id;
+        smol::spawn(async move {
+            loop {
+                smol::Timer::after(Duration::from_secs(1)).await;
+                let Some(state) = state_weak.upgrade() else {
+                    active.store(false, Ordering::Release);
+                    break;
+                };
+                let (pruned, has_records) = {
+                    let mut guard = state.lock();
+                    let pruned = guard.prune_exited_os();
+                    (pruned, guard.has_records())
+                };
+                if pruned && Mux::try_get().is_some() {
+                    Mux::notify_from_any_thread(MuxNotification::PaneProgramResumeChanged(pane_id));
+                }
+                if !has_records {
+                    active.store(false, Ordering::Release);
+                    // Re-check once after releasing the flag so a concurrent
+                    // report cannot be left unwatched.
+                    if state.lock().has_records()
+                        && active
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                    {
+                        continue;
+                    }
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     #[cfg(unix)]
@@ -1137,9 +1293,13 @@ impl LocalPane {
         if policy == CachePolicy::FetchImmediate {
             leader.replace(CachedLeaderInfo::new(self.pty.lock().as_raw_fd()));
         } else if let Some(info) = leader.as_mut() {
-            // If stale, queue up some work in another thread to update.
-            // Right now, we'll return the stale data.
-            if info.expired() && info.can_update() {
+            let pid = unsafe { libc::tcgetpgrp(info.fd) } as u32;
+            let path = LocalProcessInfo::executable_path(pid);
+            if pid != info.pid || path != info.path {
+                info.update();
+            } else if info.expired() && info.can_update() {
+                // The same program may still change cwd. Refresh it
+                // asynchronously as before.
                 info.updating = true;
                 let leader_ref = Arc::clone(&self.leader);
                 std::thread::spawn(move || {
@@ -1164,11 +1324,6 @@ impl LocalPane {
                 return Url::from_directory_path(path).ok();
             }
             return None;
-        }
-
-        #[cfg(windows)]
-        if let Some(fg) = self.divine_foreground_process(policy) {
-            return Url::from_directory_path(fg.cwd).ok();
         }
 
         #[allow(unreachable_code)]
@@ -1207,10 +1362,6 @@ impl LocalPane {
                     }
 
                     for child in proc.children.values() {
-                        #[cfg(windows)]
-                        if child.console == 0 {
-                            continue;
-                        }
                         find_youngest(child, youngest);
                     }
                 }
@@ -1238,6 +1389,21 @@ impl LocalPane {
     }
 }
 
+fn foreground_group_member(root: &LocalProcessInfo, pgid: u32) -> Option<&LocalProcessInfo> {
+    let member = (root.pgid == pgid
+        && !root.executable.as_os_str().is_empty()
+        && !matches!(
+            root.status,
+            procinfo::LocalProcessStatus::Zombie | procinfo::LocalProcessStatus::Dead
+        ))
+    .then_some(root);
+    root.children
+        .values()
+        .filter_map(|child| foreground_group_member(child, pgid))
+        .chain(member)
+        .max_by_key(|process| (process.start_time, process.pid))
+}
+
 impl Drop for LocalPane {
     fn drop(&mut self) {
         // Avoid lingering zombies if we can, but don't block forever.
@@ -1245,5 +1411,399 @@ impl Drop for LocalPane {
         if let ProcessState::Running { signaller, .. } = &mut *self.process.lock() {
             let _ = signaller.kill();
         }
+    }
+}
+
+/// Collects sorted, deduplicated executable names of stateful (non-skipped)
+/// foreground processes from `proc_list`.
+fn stateful_process_names(proc_list: &LocalProcessInfo, fg_pgid: Option<u32>) -> Vec<String> {
+    // Restrict to the foreground process group when we know it, so
+    // background jobs in the same process tree are ignored. When the
+    // foreground group is unknown (no tty, e.g. ssh/serial), fall
+    // back to the whole tree.
+    let exe_names = match fg_pgid {
+        Some(pgid) => proc_list.flatten_to_exe_names_in_group(pgid),
+        None => proc_list.flatten_to_exe_names(),
+    };
+
+    let skip = configuration()
+        .skip_close_confirmation_for_processes_named
+        .iter()
+        .cloned()
+        .collect::<HashSet<_>>();
+
+    // Fig uses `figterm` as a pseudo terminal between the shell and terminal,
+    // naming it `<shell> (figterm)`. Strip that suffix so shells still match `skip`.
+    let mut names = std::collections::BTreeSet::new();
+    for name in exe_names {
+        let normalized = match name.strip_suffix(" (figterm)") {
+            Some(s) => s.to_string(),
+            None => name,
+        };
+        if !normalized.is_empty() && !skip.contains(&normalized) {
+            names.insert(normalized);
+        }
+    }
+    names.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use procinfo::LocalProcessStatus;
+
+    /// The exit notice, the password mask and the default confirmation are
+    /// interface text: no emoji in them (the WezTerm-era 👍, ⚠️, 🔑 and 🛑).
+    #[test]
+    fn interface_text_carries_no_emoji() {
+        let sources = [
+            include_str!("localpane.rs"),
+            include_str!("connui.rs"),
+            include_str!("ssh.rs"),
+            include_str!("../../config/src/keyassignment.rs"),
+        ];
+        let is_emoji = |c: char| matches!(c as u32, 0x1F300..=0x1FAFF | 0x2600..=0x27BF | 0xFE0F);
+        for source in sources {
+            for line in source.lines() {
+                let ui = line.contains("brief = format!(")
+                    || line.contains("let placeholder =")
+                    || line.contains("Really continue");
+                if ui {
+                    assert!(
+                        !line.chars().any(is_emoji),
+                        "emoji in interface text: {}",
+                        line
+                    );
+                }
+            }
+        }
+    }
+
+    fn process(pid: u32, pgid: u32, executable: &str) -> LocalProcessInfo {
+        LocalProcessInfo {
+            pid,
+            ppid: 1,
+            pgid,
+            name: String::new(),
+            executable: executable.into(),
+            argv: vec![],
+            cwd: std::path::PathBuf::new(),
+            status: LocalProcessStatus::Run,
+            start_time: pid as u64,
+            children: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn foreground_name_survives_an_exited_pipeline_leader() {
+        let mut shell = process(100, 100, "/bin/zsh");
+        // The producer at pid 200 has already exited. Its group still owns
+        // the terminal, and a newer background task must not replace less.
+        shell.children.insert(201, process(201, 200, "/bin/cat"));
+        shell
+            .children
+            .insert(202, process(202, 200, "/usr/bin/less"));
+        shell
+            .children
+            .insert(300, process(300, 300, "/usr/bin/sleep"));
+        let found = foreground_group_member(&shell, 200).expect("the pager is still running");
+        assert_eq!(found.executable, std::path::Path::new("/usr/bin/less"));
+        assert_eq!(foreground_group_member(&shell, 100).unwrap().pid, 100);
+        assert!(foreground_group_member(&shell, 400).is_none());
+    }
+
+    #[test]
+    fn foreground_name_ignores_empty_paths_and_exited_members() {
+        let mut shell = process(100, 100, "/bin/zsh");
+        shell.children.insert(201, process(201, 200, ""));
+        let mut exited = process(202, 200, "/usr/bin/seq");
+        exited.status = LocalProcessStatus::Zombie;
+        shell.children.insert(202, exited);
+        assert!(foreground_group_member(&shell, 200).is_none());
+    }
+
+    fn test_pane(
+        command: portable_pty::CommandBuilder,
+    ) -> (LocalPane, Box<dyn Child + Send + Sync>) {
+        let pair = portable_pty::native_pty_system()
+            .openpty(PtySize::default())
+            .unwrap();
+        let child = pair.slave.spawn_command(command).unwrap();
+        let pid = child.process_id().unwrap();
+        let terminal = Terminal::new(
+            TerminalSize::default(),
+            Arc::new(config::TermConfig::new()),
+            "test",
+            "test",
+            Box::new(std::io::sink()),
+        );
+        // Keep the child owned by the test rather than starting a mux waiter.
+        let pane = LocalPane {
+            pane_id: PaneId::new(0),
+            terminal: Mutex::new(terminal),
+            process: Mutex::new(ProcessState::Running {
+                child_waiter: bounded(1).1,
+                pid: Some(pid),
+                signaller: child.clone_killer(),
+                killed: false,
+            }),
+            pty: Mutex::new(pair.master),
+            writer: Mutex::new(Box::new(std::io::sink())),
+            domain_id: DomainId::new(0),
+            tmux_domain: Mutex::new(None),
+            proc_list: Mutex::new(None),
+            leader: Arc::new(Mutex::new(None)),
+            foreground_proc: Mutex::new(None),
+            encoding: Arc::new(AtomicU8::new(PaneEncoding::Utf8.to_u8())),
+            command_description: String::new(),
+            program_resume: Arc::new(Mutex::new(
+                crate::program_resume::ProgramResumeState::disabled(),
+            )),
+            program_resume_watcher_active: Arc::new(AtomicBool::new(false)),
+        };
+        (pane, child)
+    }
+
+    #[test]
+    fn foreground_name_invalidates_changed_identity_but_reuses_same_program() {
+        let (pane, mut child) = test_pane(portable_pty::CommandBuilder::new("/bin/cat"));
+        let pid = child.process_id().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let actual_path = std::path::PathBuf::from("/bin/cat");
+        while LocalProcessInfo::executable_path(pid).as_ref() != Some(&actual_path)
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut leader = CachedLeaderInfo::new(pane.pty.lock().as_raw_fd());
+        leader.pid = pid + 1;
+        leader.path = Some("/stale/shell".into());
+        pane.leader.lock().replace(leader);
+        let switched = pane.get_foreground_process_name(CachePolicy::AllowStale);
+
+        pane.leader.lock().as_mut().unwrap().path = Some("/stale/before-exec".into());
+        let same_group_changed = pane.get_foreground_process_name(CachePolicy::AllowStale);
+        let updated = {
+            let mut cache = pane.leader.lock();
+            let leader = cache.as_mut().unwrap();
+            leader.pid = pid;
+            leader.path = Some(actual_path.clone());
+            leader.updated
+        };
+        let reused = pane.get_foreground_process_name(CachePolicy::AllowStale);
+        let same_updated = pane.leader.lock().as_ref().unwrap().updated;
+        let fast_path_skipped_tree = pane.proc_list.lock().is_none();
+
+        *pane.process.lock() = ProcessState::Dead;
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        let expected = Some(actual_path.to_string_lossy().into_owned());
+        assert_eq!(switched, expected);
+        assert_eq!(same_group_changed, expected);
+        assert_eq!(reused, expected);
+        assert_eq!(same_updated, updated);
+        assert!(fast_path_skipped_tree);
+    }
+
+    #[test]
+    fn foreground_name_drops_an_exited_leader_before_the_cache_ttl() {
+        let mut command = portable_pty::CommandBuilder::new("/bin/zsh");
+        command.args(["-f", "-i", "-c", "seq 1 3000 | less -X -M"]);
+        command.env("TERM", "xterm-256color");
+        let (pane, mut child) = test_pane(command);
+        let pid = child.process_id().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut pager_group = None;
+        while Instant::now() < deadline {
+            if let Some(group) = pane.pty.lock().process_group_leader() {
+                let group = group as u32;
+                if group != pid && LocalProcessInfo::executable_path(group).is_none() {
+                    if let Some(tree) = LocalProcessInfo::with_root_pid(pid) {
+                        if foreground_group_member(&tree, group)
+                            .and_then(|process| process.executable.file_name())
+                            == Some(std::ffi::OsStr::new("less"))
+                        {
+                            pager_group = Some(group);
+                            break;
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut leader = CachedLeaderInfo::new(pane.pty.lock().as_raw_fd());
+        // This is the real observed race: the same foreground group still
+        // owns the tty, but its briefly cached producer has already exited.
+        leader.path = Some("/usr/bin/seq".into());
+        let updated = leader.updated;
+        pane.leader.lock().replace(leader);
+
+        // The shell tree was sampled before the foreground group changed,
+        // even though its normal TTL has not expired yet.
+        pane.proc_list.lock().replace(CachedProcInfo {
+            root: process(pid + 1, pid + 1, "/stale/shell"),
+            foreground: process(pid + 1, pid + 1, "/stale/shell"),
+            updated: updated - Duration::from_millis(1),
+        });
+        let refreshed_tree = pane.get_foreground_process_name(CachePolicy::AllowStale);
+        let tree_updated = pane.proc_list.lock().as_ref().unwrap().updated;
+        let reused_tree = pane.get_foreground_process_name(CachePolicy::AllowStale);
+        let same_tree_updated = pane.proc_list.lock().as_ref().unwrap().updated;
+        *pane.process.lock() = ProcessState::Dead;
+        if let Some(group) = pager_group {
+            // Only the proven descendant pipeline belongs to this test.
+            unsafe { libc::kill(-(group as i32), libc::SIGTERM) };
+        }
+        child.kill().ok();
+        child.wait().unwrap();
+
+        assert!(
+            pager_group.is_some(),
+            "the producer exited and less owns the tty"
+        );
+        assert_eq!(refreshed_tree.as_deref(), Some("/usr/bin/less"));
+        assert_eq!(reused_tree, refreshed_tree);
+        assert_eq!(same_tree_updated, tree_updated);
+    }
+
+    #[test]
+    fn local_domain_injects_unique_osc7577_token_and_clears_after_exit() {
+        use crate::domain::{Domain, LocalDomain};
+        use crate::Mux;
+
+        config::designate_this_as_the_main_thread();
+        promise::spawn::set_schedulers(Box::new(|_| {}), Box::new(|_| {}));
+        config::use_this_configuration(config::Config::default_config());
+        let domain: Arc<dyn Domain> = Arc::new(LocalDomain::new("local").unwrap());
+        let mux = Arc::new(Mux::new(Some(Arc::clone(&domain))));
+
+        let dir = std::env::temp_dir().join(format!(
+            "kaku-osc7577-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tok_a = dir.join("tok_a");
+        let tok_b = dir.join("tok_b");
+
+        let mut cmd_a = portable_pty::CommandBuilder::new("/bin/sh");
+        cmd_a.args([
+            "-c",
+            &format!("printf '%s' \"$OSC7577_TOKEN\" > {}", tok_a.display()),
+        ]);
+        let mut cmd_b = portable_pty::CommandBuilder::new("/bin/sh");
+        cmd_b.args([
+            "-c",
+            &format!("printf '%s' \"$OSC7577_TOKEN\" > {}", tok_b.display()),
+        ]);
+
+        let pane_a = smol::block_on(domain.spawn_pane(
+            &mux,
+            TerminalSize::default(),
+            Some(cmd_a),
+            None,
+            PaneEncoding::Utf8,
+        ))
+        .unwrap();
+        let pane_b = smol::block_on(domain.spawn_pane(
+            &mux,
+            TerminalSize::default(),
+            Some(cmd_b),
+            None,
+            PaneEncoding::Utf8,
+        ))
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (!tok_a.exists() || !tok_b.exists()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let a = std::fs::read_to_string(&tok_a).unwrap();
+        let b = std::fs::read_to_string(&tok_b).unwrap();
+        assert!((22..=64).contains(&a.len()), "token a len {}", a.len());
+        assert!((22..=64).contains(&b.len()), "token b len {}", b.len());
+        assert_ne!(a, b, "two panes must never share an OSC7577_TOKEN");
+        assert!(
+            !pane_a
+                .downcast_ref::<LocalPane>()
+                .unwrap()
+                .command_description
+                .contains(&a),
+            "command_description must never contain the token"
+        );
+        pane_a.kill();
+        pane_b.kill();
+
+        // Spawn a live child that reports a signed OSC 7577 record, verify
+        // acceptance, verify forged clear does not erase it, then exit the
+        // child and confirm the record is pruned after the grace period.
+        let tok_c = dir.join("tok_c");
+        let report_file = dir.join("report");
+        let mut cmd_c = portable_pty::CommandBuilder::new("/bin/sh");
+        cmd_c.args([
+            "-c",
+            &format!(
+                "printf '%s' \"$OSC7577_TOKEN\" > {} && \
+                 body=\"pid=$$:time=$(date +%s):argv=bnZpbQ==\" && \
+                 mac=$(printf '%s:%s' \"$body\" \"$OSC7577_TOKEN\" | shasum -a 256 | cut -c1-64) && \
+                 printf '\\033]7577;%s:mac=%s\\033\\\\' \"$body\" \"$mac\" > {} && \
+                 sleep 30",
+                tok_c.display(),
+                report_file.display()
+            ),
+        ]);
+        let pane_c = smol::block_on(domain.spawn_pane(
+            &mux,
+            TerminalSize::default(),
+            Some(cmd_c),
+            None,
+            PaneEncoding::Utf8,
+        ))
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (!report_file.exists()
+            || std::fs::metadata(&report_file)
+                .map(|m| m.len())
+                .unwrap_or(0)
+                == 0)
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let seq = std::fs::read(&report_file).unwrap();
+        let mut parser = termwiz::escape::parser::Parser::new();
+        pane_c.perform_actions(parser.parse_as_vec(&seq));
+
+        let snap = pane_c
+            .get_program_resume(false)
+            .expect("signed OSC 7577 from live child must be accepted");
+        assert_eq!(snap.argv, vec!["nvim"]);
+        assert!(snap.is_first_process);
+
+        // Forged clear cannot erase the live record.
+        let forged = format!(
+            "\x1b]7577;pid=1:time=1795543200:clear=1:mac={}\x1b\\",
+            "0".repeat(64)
+        );
+        pane_c.perform_actions(parser.parse_as_vec(forged.as_bytes()));
+        assert!(pane_c.get_program_resume(false).is_some());
+
+        // Kill child so the owning process exits; live check immediately drops
+        // it and pruning past the grace window removes it permanently.
+        pane_c.kill();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pane_c.get_program_resume(false).is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            pane_c.get_program_resume(false).is_none(),
+            "exited child must not remain live"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

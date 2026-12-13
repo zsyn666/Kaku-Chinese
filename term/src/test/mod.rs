@@ -7,6 +7,7 @@ use bitflags::bitflags;
 mod c1;
 mod core_emulation;
 mod csi;
+mod image;
 // mod selection; FIXME: port to render layer
 use crate::color::ColorPalette;
 use k9::assert_equal as assert_eq;
@@ -56,6 +57,10 @@ impl TerminalConfiguration for TestTermConfig {
 
     fn color_palette(&self) -> ColorPalette {
         ColorPalette::default()
+    }
+
+    fn enable_kitty_graphics(&self) -> bool {
+        true
     }
 }
 
@@ -234,6 +239,56 @@ fn wait_for_writer_output(writer: &SharedWriter, expected: &[u8]) {
         }
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+#[test]
+fn raw_text_keeps_bytes_and_key_order_with_a_stalled_writer() {
+    use crate::input::{KeyCode, KeyModifiers};
+    use std::sync::mpsc;
+
+    struct StalledWriter {
+        output: SharedWriter,
+        entered: mpsc::Sender<()>,
+        release: Option<mpsc::Receiver<()>>,
+    }
+    impl Write for StalledWriter {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            if let Some(release) = self.release.take() {
+                self.entered.send(()).unwrap();
+                release.recv().unwrap();
+            }
+            self.output.write(data)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let output = SharedWriter::default();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let writer = StalledWriter {
+        output: output.clone(),
+        entered: entered_tx,
+        release: Some(release_rx),
+    };
+    let handle = std::thread::spawn(move || {
+        let mut term = TestTerm::new_with_writer(5, 20, 0, Box::new(writer));
+        term.advance_bytes(b"\x1b[?2004h");
+        term.send_text("raw\r\n\x1b[200~\x1b[201~").unwrap();
+        term.key_down(KeyCode::Char('K'), KeyModifiers::NONE)
+            .unwrap();
+        term.send_text("last").unwrap();
+        done_tx.send(()).unwrap();
+    });
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let returned_while_stalled = done_rx.recv_timeout(Duration::from_millis(200)).is_ok();
+    // Release before asserting, so a regression never leaves a blocked thread.
+    release_tx.send(()).unwrap();
+    handle.join().unwrap();
+    assert!(returned_while_stalled);
+    wait_for_writer_output(&output, b"raw\r\n\x1b[200~\x1b[201~Klast");
 }
 
 impl Deref for TestTerm {
@@ -444,7 +499,8 @@ fn test_semantic() {
         OperatingSystemCommand::FinalTermSemanticPrompt(
             FinalTermSemanticPrompt::FreshLineAndStartPrompt {
                 aid: None,
-                cl: None
+                cl: None,
+                redraw: true,
             }
         )
     ));
@@ -1735,21 +1791,91 @@ fn test_cursor_visible_restored_after_alt_screen() {
 }
 
 #[test]
-fn test_cursor_hidden_before_alt_screen_stays_hidden() {
+fn cursor_shown_before_leaving_alt_screen_stays_visible() {
+    // sshs (crossterm) hides the cursor, enters the alt screen, then shows
+    // it and leaves: ?25l ?1049h .. ?25h ?1049l. xterm keeps it visible, so
+    // the ssh session it then starts has a cursor (#631).
     let mut term = TestTerm::new(5, 10, 100);
 
-    // Hide cursor on primary screen first
     term.set_mode("?25", false);
-    assert_eq!(term.cursor_pos().visibility, CursorVisibility::Hidden);
-
-    // Enter alt screen, show cursor there
     term.set_mode("?1049", true);
     term.set_mode("?25", true);
+    term.set_mode("?1049", false);
     assert_eq!(term.cursor_pos().visibility, CursorVisibility::Visible);
+}
 
-    // Exit alt screen -- cursor must restore to hidden (as it was before entering)
+#[test]
+fn cursor_hidden_on_primary_and_untouched_in_alt_screen_stays_hidden() {
+    let mut term = TestTerm::new(5, 10, 100);
+
+    term.set_mode("?25", false);
+    term.set_mode("?1049", true);
     term.set_mode("?1049", false);
     assert_eq!(term.cursor_pos().visibility, CursorVisibility::Hidden);
+}
+
+#[test]
+fn full_reset_turns_off_modify_other_keys() {
+    use crate::input::{KeyCode, KeyModifiers};
+
+    let writer = SharedWriter::default();
+    let mut term = TestTerm::new_with_writer(5, 10, 100, Box::new(writer.clone()));
+    // A TUI turns on modifyOtherKeys and exits without turning it off.
+    term.print("\x1b[>4;2m");
+    term.key_down(KeyCode::Char('i'), KeyModifiers::CTRL)
+        .unwrap();
+    wait_for_writer_output(&writer, b"\x1b[27;5;105~");
+    writer.clear();
+    // `reset` sends RIS; Ctrl+I is a plain Tab again.
+    term.print("\x1bc");
+    term.key_down(KeyCode::Char('i'), KeyModifiers::CTRL)
+        .unwrap();
+    wait_for_writer_output(&writer, b"\t");
+}
+
+#[test]
+fn rectangle_checksum_requests_get_no_reply() {
+    let writer = SharedWriter::default();
+    let mut term = TestTerm::new_with_writer(5, 10, 100, Box::new(writer.clone()));
+    term.print("secret");
+    // DECRQCRA over the whole screen, then a DA1 query that is always
+    // answered: only the DA1 reply may come back.
+    term.print("\x1b[1;1;1;5;10*y\x1b[c");
+    wait_for_writer_output(&writer, b"\x1b[?65;4;6;18;22;52c");
+}
+
+#[test]
+fn shell_prompt_reset_stops_abandoned_mouse_reports() {
+    use crate::input::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+    let writer = SharedWriter::default();
+    let mut term = TestTerm::new_with_writer(5, 10, 100, Box::new(writer.clone()));
+    let movement = MouseEvent {
+        kind: MouseEventKind::Move,
+        x: 2,
+        y: 1,
+        x_pixel_offset: 0,
+        y_pixel_offset: 0,
+        button: MouseButton::None,
+        modifiers: KeyModifiers::NONE,
+    };
+    // A TUI that exits without DECRST leaves motion reporting active.
+    term.print("\x1b[?1003;1006h");
+    term.mouse_event(movement).unwrap();
+    wait_for_writer_output(&writer, b"\x1b[<35;3;2M");
+    assert!(term.is_mouse_grabbed());
+
+    // This is the recovery sequence emitted by both managed prompt hooks.
+    term.print("\x1b[?1000;1002;1003;1004;1005;1006;1007;1016l");
+    writer.clear();
+    term.mouse_event(MouseEvent { x: 3, ..movement }).unwrap();
+    assert!(!term.is_mouse_grabbed());
+    assert!(writer.snapshot().is_empty());
+
+    // Starting another TUI can immediately request mouse input again.
+    term.print("\x1b[?1003;1006h");
+    term.mouse_event(movement).unwrap();
+    wait_for_writer_output(&writer, b"\x1b[<35;3;2M");
 }
 
 #[test]
@@ -1795,7 +1921,7 @@ fn refresh_focus_pulses_focus_in_and_restores_unfocused_state() {
 
     term.set_mode("?1004", true);
     term.focus_changed(false);
-    wait_for_writer_output(&writer, b"\x1b[O");
+    wait_for_writer_output(&writer, b"\x1b[I\x1b[O");
 
     writer.clear();
     term.refresh_focus(false);
@@ -1809,7 +1935,778 @@ fn refresh_focus_sends_only_focus_in_when_already_focused() {
     let mut term = TestTerm::new_with_writer(5, 10, 100, Box::new(writer.clone()));
 
     term.set_mode("?1004", true);
+    wait_for_writer_output(&writer, b"\x1b[I");
+
+    writer.clear();
     term.refresh_focus(true);
 
     wait_for_writer_output(&writer, b"\x1b[I");
+}
+
+#[test]
+fn enabling_focus_tracking_reports_current_focus() {
+    let writer = SharedWriter::default();
+    let mut term = TestTerm::new_with_writer(5, 10, 100, Box::new(writer.clone()));
+
+    term.focus_changed(false);
+    term.set_mode("?1004", true);
+    wait_for_writer_output(&writer, b"\x1b[O");
+
+    term.set_mode("?1004", false);
+    term.focus_changed(true);
+    writer.clear();
+    term.set_mode("?1004", true);
+    wait_for_writer_output(&writer, b"\x1b[I");
+}
+
+#[test]
+fn osc_zero_and_two_set_window_title_with_both_terminators() {
+    for osc in [0, 2] {
+        for terminator in ["\x07", "\x1b\\"] {
+            let mut term = TestTerm::new(5, 20, 0);
+            let bytes = format!("\x1b]{osc};test-title{terminator}");
+            term.advance_bytes(bytes.as_bytes());
+            assert_eq!(term.get_title(), "test-title");
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct RecordingAlerts(Arc<Mutex<Vec<Alert>>>);
+
+impl AlertHandler for RecordingAlerts {
+    fn alert(&mut self, alert: Alert) {
+        self.0.lock().unwrap().push(alert);
+    }
+}
+
+#[test]
+fn notification_bodies_keep_semicolons() {
+    // Agents put `;` in messages; OSC 9 used to drop the whole notification
+    // and OSC 777 cut the body at the first one.
+    let mut term = TestTerm::new(3, 20, 0);
+    let alerts = RecordingAlerts::default();
+    term.set_notification_handler(Box::new(alerts.clone()));
+
+    term.print("\x1b]9;Build done; 3 warnings\x07");
+    term.print("\x1b]777;notify;Claude Code;Done; 2 files changed\x07");
+
+    let toasts: Vec<Alert> = alerts
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|alert| matches!(alert, Alert::ToastNotification { .. }))
+        .cloned()
+        .collect();
+    assert_eq!(
+        toasts,
+        vec![
+            Alert::ToastNotification {
+                title: None,
+                body: "Build done; 3 warnings".to_string(),
+                focus: true,
+            },
+            Alert::ToastNotification {
+                title: Some("Claude Code".to_string()),
+                body: "Done; 2 files changed".to_string(),
+                focus: true,
+            },
+        ]
+    );
+}
+
+#[test]
+fn program_status_query_is_answered_before_da1() {
+    // Claude Code sends `OSC 7501 ; ?` and then DA1; it only reports its
+    // state when the 7501 reply arrives first.
+    let writer = SharedWriter::default();
+    let mut term = TestTerm::new_with_writer(5, 10, 100, Box::new(writer.clone()));
+    term.print("\x1b]7501;?\x07\x1b[c");
+    wait_for_writer_output(&writer, b"\x1b]7501;?\x1b\\\x1b[?65;4;6;18;22;52c");
+}
+
+#[test]
+fn program_resume_query_is_ignored_without_reply() {
+    // OSC 7577 has no capability query/reply (`OSC7577_TOKEN` is the feature
+    // detector) and reserves `?` as a silent no-op.
+    let writer = SharedWriter::default();
+    let mut term = TestTerm::new_with_writer(5, 10, 100, Box::new(writer.clone()));
+    term.print("\x1b]7577;?\x07\x1b[c");
+    wait_for_writer_output(&writer, b"\x1b[?65;4;6;18;22;52c");
+}
+
+#[test]
+fn last_command_output_zone_and_status_follow_osc_133() {
+    let mut term = TestTerm::new(10, 40, 100);
+
+    // Plain output without OSC 133 markers -> None.
+    term.print("plain text\r\n");
+    let zones = term.get_semantic_zones().unwrap();
+    assert_eq!(crate::last_command_output_zone(&zones), None);
+
+    // Command 1 produces two lines and exits 0; next prompt follows.
+    term.print("\x1b]133;A\x07$ \x1b]133;B\x07echo hi\r\n\x1b]133;C;\x07line1\r\nline2\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+    assert_eq!(term.get_last_command_status(), Some(0));
+    let zones = term.get_semantic_zones().unwrap();
+    let zone = crate::last_command_output_zone(&zones)
+        .expect("osc 133 present")
+        .expect("output zone present");
+    let lines: Vec<String> = (zone.start_y..=zone.end_y)
+        .map(|row| {
+            let phys = term.screen().stable_row_to_phys(row).unwrap();
+            term.screen().lines_in_phys_range(phys..phys + 1)[0]
+                .as_str()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(lines, vec!["line1", "line2"]);
+
+    // Command 2 produces NO output and exits 7: must NOT return Command 1's output!
+    term.print("false\r\n\x1b]133;C;\x07\x1b]133;D;7\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+    assert_eq!(term.get_last_command_status(), Some(7));
+    let zones = term.get_semantic_zones().unwrap();
+    assert_eq!(crate::last_command_output_zone(&zones), Some(None));
+
+    // Command 3 starts running (OSC 133;C clears previous exit status) and writes output.
+    term.print("build\r\n\x1b]133;C;\x07compiling...\r\n");
+    assert_eq!(term.get_last_command_status(), None);
+    let zones = term.get_semantic_zones().unwrap();
+    let zone = crate::last_command_output_zone(&zones)
+        .expect("osc 133 present")
+        .expect("live output present");
+    let phys = term.screen().stable_row_to_phys(zone.start_y).unwrap();
+    assert_eq!(
+        term.screen().lines_in_phys_range(phys..phys + 1)[0].as_str(),
+        "compiling..."
+    );
+}
+
+#[test]
+fn program_status_reports_notify_once_per_state() {
+    let mut term = TestTerm::new(3, 20, 0);
+    let alerts = RecordingAlerts::default();
+    term.set_notification_handler(Box::new(alerts.clone()));
+
+    term.print("\x1b]7501;state=working:app=claude-code\x07");
+    // "Fix the build" in base64, without padding.
+    term.print(
+        "\x1b]7501;state=blocked:app=claude-code:kind=permission:msg=Rml4IHRoZSBidWlsZA\x07",
+    );
+    // Repeating a state does not notify again.
+    term.print("\x1b]7501;state=blocked:app=claude-code:kind=permission\x07");
+    // Child records (sub-agents) are not surfaced.
+    term.print("\x1b]7501;state=done:id=agent-1:app=claude-code\x07");
+    term.print("\x1b]7501;state=working:app=claude-code\x07");
+    term.print("\x1b]7501;state=done:app=claude-code\x07");
+    term.print("\x1b]7501;state=clear\x07");
+    term.print("\x1b]7501;state=error:app=codex\x07");
+    // A new shell prompt does not forget done or error, so a stray repeat
+    // is still deduplicated.
+    term.print("\x1b]133;A\x07");
+    term.print("\x1b]7501;state=error:app=codex\x07");
+
+    let toasts: Vec<Alert> = alerts
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|alert| matches!(alert, Alert::ToastNotification { .. }))
+        .cloned()
+        .collect();
+    let toast = |title: &str, body: &str| Alert::ToastNotification {
+        title: Some(title.to_string()),
+        body: body.to_string(),
+        focus: true,
+    };
+    assert_eq!(
+        toasts,
+        vec![
+            toast("Claude Code", "Fix the build"),
+            toast("Claude Code", "Done"),
+            toast("Codex", "Stopped with an error"),
+        ]
+    );
+}
+
+#[test]
+fn program_status_blocked_notifies_again_after_a_new_prompt() {
+    // A program that died while blocked leaves no clear behind; the next
+    // run asking again must still reach the user.
+    let mut term = TestTerm::new(3, 20, 0);
+    let alerts = RecordingAlerts::default();
+    term.set_notification_handler(Box::new(alerts.clone()));
+
+    term.print("\x1b]7501;state=blocked:app=claude-code:kind=question\x07");
+    term.print("\x1b]133;A\x07");
+    term.print("\x1b]7501;state=blocked:app=claude-code:kind=question\x07");
+
+    let count = alerts
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|alert| matches!(alert, Alert::ToastNotification { .. }))
+        .count();
+    assert_eq!(count, 2);
+}
+
+/// Titles, user vars, the working directory and progress draw nothing in
+/// the pane, so they must leave the visible seqno alone; anything that can
+/// change what is drawn, cursor movement and palette changes included,
+/// must move it (#585).
+#[test]
+fn visible_seqno_ignores_metadata_only_output() {
+    let mut term = TestTerm::new(3, 10, 0);
+    term.print("hello");
+
+    let metadata_only = [
+        "\x1b]0;both\x07",
+        "\x1b]1;icon\x07",
+        "\x1b]2;1 working\x07",
+        "\x1b]2;1 working\x07",
+        "\x1b]1337;SetUserVar=foo=YmFy\x07",
+        "\x1b]7;file://host/tmp\x07",
+        "\x1b]9;4;1;50\x07",
+        "\x1b]2;a\x07\x1b]2;b\x07",
+    ];
+    for seq in metadata_only {
+        let before = term.visible_seqno();
+        term.print(seq);
+        assert!(
+            term.current_seqno() > before,
+            "{:?} still advances seqno",
+            seq
+        );
+        assert_eq!(
+            term.visible_seqno(),
+            before,
+            "{:?} must not count as visible",
+            seq
+        );
+    }
+
+    let visible = [
+        "x",
+        "\x1b[1;1H",
+        "\x1b[?25l",
+        "\x1b]4;1;rgb:ff/00/00\x07",
+        "\x1b]11;rgb:00/00/00\x07",
+        "\x1b]8;;https://example.com\x07",
+        "\x07",
+        "\x1b]2;title\x07y",
+        "y\x1b]2;title\x07",
+    ];
+    for seq in visible {
+        let before = term.visible_seqno();
+        term.print(seq);
+        assert!(
+            term.visible_seqno() > before,
+            "{:?} must count as visible",
+            seq
+        );
+        assert_eq!(term.visible_seqno(), term.current_seqno(), "{:?}", seq);
+    }
+}
+
+fn restored(texts: &[&str]) -> Vec<wezterm_surface::Line> {
+    texts.iter().map(|s| (*s).into()).collect()
+}
+
+#[test]
+fn prompt_marks_record_where_the_prompt_starts() {
+    // Kaku's zsh integration sends OSC 133;P before the prompt and 133;C
+    // before a command's output. Session restore cuts the history at the
+    // recorded prompt start, so both rows of a two-line prompt go.
+    let mut term = TestTerm::new(5, 20, 100);
+    term.print("out\r\n\x1b]133;P;k=i\x07~/proj main\r\n> ");
+    assert_eq!(term.get_last_prompt_start(), Some((1, 0)));
+    assert_eq!(term.cursor_pos().x, 2, "P adds no fresh line");
+    assert_eq!(term.get_last_command_output_start(), None);
+
+    // A command without output, then the next prompt: the mark moves to
+    // it, so the earlier command line stays in the history.
+    term.print("cd src\r\n\x1b]133;C\x07\x1b]133;P;k=i\x07~/proj/src\r\n> ");
+    assert_eq!(term.get_last_prompt_start(), Some((3, 0)));
+    assert_eq!(term.get_last_command_output_start(), None);
+
+    // Running a command records where its output starts.
+    term.print("ls\r\n\x1b]133;C\x07a.txt");
+    assert_eq!(term.get_last_command_output_start(), Some(5));
+
+    // P sent right after output without a final newline lands mid-row.
+    let mut sp = TestTerm::new(5, 20, 100);
+    sp.print("abc\x1b]133;P;k=i\x07> ");
+    assert_eq!(sp.get_last_prompt_start(), Some((0, 3)));
+
+    // OSC 133;A starts on a fresh line itself.
+    let mut fish = TestTerm::new(5, 20, 100);
+    fish.print("abc\x1b]133;A\x07> ");
+    assert_eq!(fish.get_last_prompt_start(), Some((1, 0)));
+}
+
+#[test]
+fn prompt_marks_follow_their_text_when_lines_rewrap() {
+    // Widening, narrowing, Cmd+= and closing a split rewrap the history
+    // above the prompt; the recorded marks must still name the prompt's
+    // first row and the output start, or session restore cuts in the
+    // wrong place.
+    let size = |cols| TerminalSize {
+        rows: 6,
+        cols,
+        pixel_width: 0,
+        pixel_height: 0,
+        dpi: 0,
+    };
+    let mut term = TestTerm::new(6, 10, 100);
+    term.print("$ ls\r\n\x1b]133;C\x07aaaaaaaaaaaaaaa\r\nbbbbbbbbbbbbbbb\r\n");
+    term.print("\x1b]133;P;k=i\x07~/p\r\n> ");
+    let prompt_row = |term: &TestTerm| {
+        let (row, x) = term.get_last_prompt_start().unwrap();
+        assert_eq!(x, 0);
+        let screen = term.screen();
+        let phys = screen.stable_row_to_phys(row).unwrap();
+        screen.lines_in_phys_range(phys..phys + 1)[0]
+            .as_str()
+            .into_owned()
+    };
+    assert_eq!(prompt_row(&term).trim_end(), "~/p");
+
+    term.resize(size(5));
+    assert_eq!(prompt_row(&term).trim_end(), "~/p");
+    term.resize(size(30));
+    assert_eq!(prompt_row(&term).trim_end(), "~/p");
+
+    // The output start moves with its text too.
+    term.print("cat x\r\n\x1b]133;C\x07cccccccccccccccccccc\r\nddd");
+    let output_row = |term: &TestTerm| {
+        let row = term.get_last_command_output_start().unwrap();
+        let screen = term.screen();
+        let phys = screen.stable_row_to_phys(row).unwrap();
+        screen.lines_in_phys_range(phys..phys + 1)[0]
+            .as_str()
+            .into_owned()
+    };
+    assert!(output_row(&term).starts_with("cccc"));
+    term.resize(size(7));
+    assert!(output_row(&term).starts_with("cccc"));
+    term.resize(size(40));
+    assert!(output_row(&term).starts_with("cccc"));
+
+    // zsh's PROMPT_SP after `printf abc`: `%` and padding soft-wrap the
+    // output row, then precmd marks the prompt at column 0 of the next one.
+    // A later rewrap must not join the prompt onto the output row.
+    let mut sp = TestTerm::new(6, 10, 100);
+    sp.print("abc%         \r \r\x1b]133;P;k=i\x07~/p\r\n> ");
+    sp.resize(size(30));
+    assert_eq!(sp.get_last_prompt_start().map(|(_, x)| x), Some(0));
+    assert_eq!(prompt_row(&sp).trim_end(), "~/p");
+}
+
+#[test]
+fn a_two_line_prompt_redraws_once_after_a_resize() {
+    // Powerlevel10k's two-line prompt fills its first row with a dotted
+    // gap and a right-aligned clock. On SIGWINCH zsh returns to the first
+    // prompt row, counting the rows it drew at the old width, clears to the
+    // end of the screen and draws the prompt again. Reflowing the prompt
+    // first changes that count and leaves a stale copy above the new one.
+    let size = |cols| TerminalSize {
+        rows: 6,
+        cols,
+        pixel_width: 0,
+        pixel_height: 0,
+        dpi: 0,
+    };
+    let redraw = |term: &mut TestTerm, cols: usize| {
+        let gap = ".".repeat(cols - 7);
+        term.print(format!("\r\x1b[1A\x1b[J~/p{gap} at\r\n> "));
+    };
+    // Erasing to the end of the screen leaves blank cells, so compare
+    // the text without trailing blanks.
+    let rows = |term: &TestTerm| -> Vec<String> {
+        term.screen()
+            .visible_lines()
+            .iter()
+            .map(|line| line.as_str().trim_end().to_string())
+            .collect()
+    };
+    let mut term = TestTerm::new(6, 20, 100);
+    term.print("out\r\n\x1b]133;P;k=i\x07~/p............. at\r\n> ");
+    assert_eq!(rows(&term), ["out", "~/p............. at", ">", "", "", ""]);
+
+    term.resize(size(10));
+    redraw(&mut term, 10);
+    assert_eq!(rows(&term), ["out", "~/p... at", ">", "", "", ""]);
+    assert_eq!(term.cursor_pos().x, 2);
+
+    term.resize(size(30));
+    redraw(&mut term, 30);
+    assert_eq!(
+        rows(&term),
+        ["out", "~/p....................... at", ">", "", "", ""]
+    );
+
+    // Typed input that wraps stays where zsh left it, so the redraw still
+    // lands on the first prompt row.
+    term.print("echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    term.resize(size(20));
+    term.print("\r\x1b[2A\x1b[J~/p............. at\r\n> echo");
+    assert_eq!(
+        rows(&term),
+        ["out", "~/p............. at", "> echo", "", "", ""]
+    );
+}
+
+#[test]
+fn zsh_redraws_again_after_a_bash_session_in_the_same_pane() {
+    // bash says redraw=0 and its PS1 repeats a bare P; back in zsh, the
+    // hook's P says redraw=1, so the two-line prompt is kept for zsh.
+    let size = |cols| TerminalSize {
+        rows: 6,
+        cols,
+        pixel_width: 0,
+        pixel_height: 0,
+        dpi: 0,
+    };
+    let mut term = TestTerm::new(6, 20, 100);
+    term.print("\x1b]133;A;redraw=0\x07\x1b]133;P;k=i\x07$ exit\r\n\x1b]133;C\x07");
+    term.print("\x1b]133;P;k=i;redraw=1\x07~/p............. at\r\n> ");
+    term.resize(size(10));
+    term.print("\r\x1b[1A\x1b[J~/p... at\r\n> ");
+    let rows: Vec<String> = term
+        .screen()
+        .visible_lines()
+        .iter()
+        .map(|line| line.as_str().trim_end().to_string())
+        .collect();
+    assert_eq!(rows, ["$ exit", "~/p... at", ">", "", "", ""]);
+}
+
+#[test]
+fn command_output_still_rewraps_after_the_prompt() {
+    // Once a command runs (OSC 133;C) the rows below the prompt are its
+    // output, and a resize reflows them as before.
+    let size = |cols| TerminalSize {
+        rows: 6,
+        cols,
+        pixel_width: 0,
+        pixel_height: 0,
+        dpi: 0,
+    };
+    let mut term = TestTerm::new(6, 10, 100);
+    term.print("\x1b]133;P;k=i\x07> cat\r\n\x1b]133;C\x07aaaaaaaaaabbbbb");
+    term.resize(size(20));
+    assert_visible_contents(
+        &term,
+        file!(),
+        line!(),
+        &["> cat", "aaaaaaaaaabbbbb", "", "", "", ""],
+    );
+}
+
+#[test]
+fn restored_history_shows_above_the_new_prompt() {
+    // A restored pane looks like it did at quit: the history fills the
+    // screen above the shell's prompt instead of sitting off-screen in
+    // scrollback with the prompt alone on row 1 (#632).
+    let mut term = TestTerm::new(5, 10, 100);
+    term.print("$ ");
+    term.prepend_primary_scrollback(restored(&["a", "b", "c"]));
+    assert_visible_contents(&term, file!(), line!(), &["a", "b", "c", "$ ", ""]);
+    assert_eq!(term.cursor_pos().y, 3);
+    assert_eq!(term.cursor_pos().x, 2);
+}
+
+#[test]
+fn restored_history_keeps_the_prompt_mark_on_the_prompt() {
+    // The shell can mark its first prompt before the previous session's
+    // history is put back above it; the mark must still name the prompt
+    // row, or a resize would freeze restored history as prompt rows and
+    // the next save would cut the history in the wrong place.
+    let mut term = TestTerm::new(5, 10, 100);
+    term.print("\x1b]133;P;k=i\x07~/p\r\n> ");
+    term.prepend_primary_scrollback(restored(&["a", "b", "c"]));
+    let row_text = |term: &TestTerm, row| {
+        let screen = term.screen();
+        let phys = screen.stable_row_to_phys(row).unwrap();
+        screen.lines_in_phys_range(phys..phys + 1)[0]
+            .as_str()
+            .trim_end()
+            .to_string()
+    };
+    let (row, x) = term.get_last_prompt_start().unwrap();
+    assert_eq!((row_text(&term, row).as_str(), x), ("~/p", 0));
+
+    // More history than the screen holds pushes the prompt off nothing:
+    // the mark still follows it.
+    let lines: Vec<String> = (0..10).map(|i| format!("l{i}")).collect();
+    let texts: Vec<&str> = lines.iter().map(String::as_str).collect();
+    term.prepend_primary_scrollback(restored(&texts));
+    let (row, _) = term.get_last_prompt_start().unwrap();
+    assert_eq!(row_text(&term, row), "~/p");
+}
+
+#[test]
+fn a_prompt_that_says_it_is_not_redrawn_still_rewraps() {
+    // bash redraws only the last line of its prompt, so its integration
+    // sends redraw=0 and the prompt reflows as before instead of losing
+    // the text a narrower window cut off.
+    let size = |cols| TerminalSize {
+        rows: 6,
+        cols,
+        pixel_width: 0,
+        pixel_height: 0,
+        dpi: 0,
+    };
+    let mut term = TestTerm::new(6, 20, 100);
+    term.print("\x1b]133;A;redraw=0\x07~/p............. at\r\n> ");
+    term.resize(size(10));
+    term.resize(size(20));
+    assert_visible_contents(
+        &term,
+        file!(),
+        line!(),
+        &["~/p............. at", "> ", "", "", "", ""],
+    );
+}
+
+#[test]
+fn restored_history_longer_than_the_screen_keeps_its_tail_in_view() {
+    let mut term = TestTerm::new(5, 10, 100);
+    term.print("$ ");
+    let lines: Vec<String> = (0..10).map(|i| format!("l{i}")).collect();
+    let texts: Vec<&str> = lines.iter().map(String::as_str).collect();
+    term.prepend_primary_scrollback(restored(&texts));
+    assert_visible_contents(&term, file!(), line!(), &["l6", "l7", "l8", "l9", "$ "]);
+    assert_eq!(term.cursor_pos().y, 4);
+}
+
+#[test]
+fn restored_history_moves_down_only_into_blank_rows() {
+    // The shell may already have drawn output; it moves down with the
+    // cursor and is never overwritten.
+    let mut term = TestTerm::new(5, 10, 100);
+    term.print("x1\r\nx2\r\n$ ");
+    term.prepend_primary_scrollback(restored(&["a", "b", "c"]));
+    assert_visible_contents(&term, file!(), line!(), &["b", "c", "x1", "x2", "$ "]);
+    assert_eq!(term.cursor_pos().y, 4);
+}
+
+#[test]
+fn restored_history_stays_in_scrollback_while_the_alt_screen_is_active() {
+    let mut term = TestTerm::new(5, 10, 100);
+    term.set_mode("?1049", true);
+    term.print("tui");
+    term.prepend_primary_scrollback(restored(&["a", "b"]));
+    assert_eq!(term.cursor_pos().y, 0);
+    assert_visible_contents(&term, file!(), line!(), &["tui", "", "", "", ""]);
+}
+
+/// Stateful randomized property test hammering `TerminalState` with mixed VT
+/// sequences, wide CJK/emoji, alt-screen switches, OSC 133 prompt/output marks,
+/// scrollback prepends, and extreme resizes (down to 1x1), verifying structural
+/// invariants after every step.
+#[test]
+fn prop_terminal_state_invariants_under_random_vt_and_resize() {
+    let mut seed: u64 = 0x1337_5017_5770_0004;
+    let mut next = || {
+        seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    };
+
+    let payloads = [
+        "hello world\r\n",
+        "中文宽字符测试🚀\r\n",
+        "a\u{0301}b\u{0308}c\t\txyz",
+        "\x1b[2K\x1b[1A\x1b[1B",
+        "\x1b[2J\x1b[H",
+        "\x1b[3J",
+        "\x1b[1;3r\x1b[2S\x1b[2T\x1b[r",
+        "\x1b[3L\x1b[2M\x1b[4@\x1b[3P",
+        "\x1b[?1049hTUI screen\r\n",
+        "\x1b[?1049l",
+        "\x1b]133;A\x07$ \x1b]133;B\x07cmd\r\n\x1b]133;C;\x07out1\r\nout2\r\n\x1b]133;D;0\x07",
+        "\x1b]133;A\x07$ \x1b]133;B\x07false\r\n\x1b]133;C;\x07\x1b]133;D;1\x07",
+        "\x1b]7501;state=blocked:app=claude-code:kind=permission:msg=SGk=\x07",
+        "\x1b]7577;?\x07",
+        "\x1bc",
+    ];
+
+    for episode in 0..40 {
+        let init_rows = 2 + (next() as usize % 12);
+        let init_cols = 2 + (next() as usize % 30);
+        let mut term = TestTerm::new(init_rows, init_cols, 50);
+
+        for step in 0..50 {
+            match next() % 10 {
+                0..=6 => {
+                    let p = payloads[next() as usize % payloads.len()];
+                    term.print(p);
+                }
+                7 | 8 => {
+                    let rows = 1 + (next() as usize % 20);
+                    let cols = 1 + (next() as usize % 40);
+                    term.resize(TerminalSize {
+                        rows,
+                        cols,
+                        pixel_width: 0,
+                        pixel_height: 0,
+                        dpi: 0,
+                    });
+                }
+                _ => {
+                    term.prepend_primary_scrollback(restored(&["hist-a", "hist-b"]));
+                }
+            }
+
+            // Verify core TerminalState + Screen invariants after every step.
+            let screen = term.screen();
+            let phys_rows = screen.physical_rows;
+            let phys_cols = screen.physical_cols;
+            let cursor = term.cursor_pos();
+
+            assert!(
+                cursor.y >= 0 && (cursor.y as usize) < phys_rows,
+                "ep {episode} step {step}: cursor.y={} out of 0..{phys_rows}",
+                cursor.y
+            );
+            assert!(
+                cursor.x <= phys_cols,
+                "ep {episode} step {step}: cursor.x={} > phys_cols={phys_cols}",
+                cursor.x
+            );
+            assert!(
+                screen.scrollback_rows() >= phys_rows,
+                "ep {episode} step {step}: scrollback_rows={} < phys_rows={phys_rows}",
+                screen.scrollback_rows()
+            );
+
+            let top_stable = screen.phys_to_stable_row_index(0);
+            let bottom_stable = top_stable + screen.scrollback_rows() as StableRowIndex;
+            for visible_y in 0..phys_rows {
+                let phys = screen.phys_row(visible_y as VisibleRowIndex);
+                let stable = screen.phys_to_stable_row_index(phys);
+                assert_eq!(
+                    screen.stable_row_to_phys(stable),
+                    Some(phys),
+                    "ep {episode} step {step}: phys<->stable bijection broken at visible_y={visible_y}"
+                );
+            }
+
+            let zones = term.get_semantic_zones().unwrap();
+            for pair in zones.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                assert!(
+                    (a.start_y, a.start_x) <= (a.end_y, a.end_x),
+                    "ep {} step {}: inverted zone {:?}",
+                    episode,
+                    step,
+                    a
+                );
+                assert!(
+                    (a.end_y, a.end_x) <= (b.start_y, b.start_x),
+                    "ep {} step {}: overlapping/unordered zones {:?} vs {:?}",
+                    episode,
+                    step,
+                    a,
+                    b
+                );
+                assert_ne!(
+                    a.semantic_type, b.semantic_type,
+                    "ep {} step {}: unmerged adjacent zones {:?} vs {:?}",
+                    episode, step, a, b
+                );
+            }
+            for z in &zones {
+                assert!(
+                    z.start_y >= top_stable && z.end_y < bottom_stable,
+                    "ep {} step {}: zone {:?} outside [{}, {})",
+                    episode,
+                    step,
+                    z,
+                    top_stable,
+                    bottom_stable
+                );
+            }
+        }
+    }
+}
+
+/// Bytes recorded from zsh 5.9 in a 40-column pty with Kaku's hooks: `D`
+/// and `P` in precmd, `C` in preexec, and no `B`. zsh prints its PROMPT_SP
+/// line (a reverse-video `%`, 39 spaces, `\r \r`) between the command's
+/// output and the marks.
+fn zsh_prompt() -> &'static str {
+    "\x1b]133;P;k=i;redraw=1\x07\r\x1b[0m\x1b[27m\x1b[24m\x1b[J% \x1b[K\x1b[?2004h"
+}
+
+fn zsh_command(typed: &str, output: &str, status: i32) -> String {
+    let prompt_sp = format!(
+        "\x1b[1m\x1b[7m%\x1b[27m\x1b[1m\x1b[0m{}\r \r",
+        " ".repeat(39)
+    );
+    format!(
+        "{typed}\x1b[?2004l\r\r\n\x1b]133;C\x07{output}{prompt_sp}\x1b]133;D;{status}\x07{}",
+        zsh_prompt()
+    )
+}
+
+fn last_command_text(term: &mut TestTerm) -> Option<Option<Vec<String>>> {
+    let zone = term.last_command_output_zone().unwrap()?;
+    Some(zone.map(|zone| {
+        (zone.start_y..=zone.end_y)
+            .map(|row| {
+                let phys = term.screen().stable_row_to_phys(row).unwrap();
+                let line = &term.screen().lines_in_phys_range(phys..phys + 1)[0];
+                let end = if row == zone.end_y {
+                    zone.end_x + 1
+                } else {
+                    line.len()
+                };
+                line.columns_as_str(0..end).trim_end().to_string()
+            })
+            .collect()
+    }))
+}
+
+#[test]
+fn last_command_output_follows_the_marks_kaku_zsh_really_sends() {
+    let mut term = TestTerm::new(10, 40, 100);
+
+    // A login banner above the first prompt is not a command's output.
+    term.print("Last login: today\r\n");
+    term.print(zsh_prompt());
+    assert_eq!(last_command_text(&mut term), Some(None));
+
+    term.print(&zsh_command("echo hi", "hi\r\n", 0));
+    assert_eq!(
+        last_command_text(&mut term),
+        Some(Some(vec!["hi".to_string()]))
+    );
+    assert_eq!(term.get_last_command_status(), Some(0));
+
+    // Without OSC 133 B the two prompts around a silent command share one
+    // zone, and the zone before it is still `echo hi`.
+    term.print(&zsh_command("false", "", 1));
+    assert_eq!(last_command_text(&mut term), Some(None));
+    assert_eq!(term.get_last_command_status(), Some(1));
+
+    term.print(&zsh_command("echo again", "again\r\n", 0));
+    assert_eq!(
+        last_command_text(&mut term),
+        Some(Some(vec!["again".to_string()]))
+    );
+
+    // A command that is running and has printed nothing yet.
+    term.print("sleep 9\x1b[?2004l\r\r\n\x1b]133;C\x07");
+    assert_eq!(last_command_text(&mut term), Some(None));
+    assert_eq!(term.get_last_command_status(), None);
+    term.print("tick\r\n");
+    assert_eq!(
+        last_command_text(&mut term),
+        Some(Some(vec!["tick".to_string()]))
+    );
 }

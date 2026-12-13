@@ -22,15 +22,6 @@ impl ResetCommand {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-mod imp {
-    use anyhow::bail;
-
-    pub fn run(_yes: bool, _shell: Option<crate::shell::ManagedShell>) -> anyhow::Result<()> {
-        bail!("`kaku reset` is currently supported on macOS only")
-    }
-}
-
 #[cfg(target_os = "macos")]
 mod imp {
     use super::*;
@@ -394,6 +385,11 @@ mod imp {
         println!(
             "This will remove Kaku shell and tmux integration and reset Kaku-managed git defaults."
         );
+        println!(
+            "It also deletes AI memory and backups in {}:",
+            config_home().display()
+        );
+        println!("soul/, ai_chat_memory.md, ai_chat_onboarded, and backups/.");
         print!("Continue with reset? [y/N] ");
         io::stdout().flush().context("flush stdout")?;
 

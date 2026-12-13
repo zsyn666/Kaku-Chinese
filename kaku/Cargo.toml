@@ -1,19 +1,28 @@
 [package]
 name = "kaku"
-version = "0.19.0"
+version = "0.33.0"
 authors = ["Tw93 <hitw93@gmail.com>"]
 edition = "2018"
 publish = false
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
+# The CLI is a library so kaku-gui can link it in: the release bundle ships
+# one binary, and Contents/MacOS/kaku is a symlink to kaku-gui. The `kaku` bin
+# target stays for `cargo run -p kaku` and the integration tests. It was a bin
+# crate before, which never ran doc comments as tests.
+[lib]
+doctest = false
+
 [features]
+default = ["remote"]
 remote = ["dep:kaku-remote"]
 
 [dependencies]
 anyhow.workspace = true
 kaku-ai-utils.workspace = true
 kaku-remote = { workspace = true, optional = true }
+libc.workspace = true
 base64.workspace = true
 chrono.workspace = true
 clap.workspace = true
@@ -28,6 +37,7 @@ humantime.workspace = true
 log.workspace = true
 mux.workspace = true
 portable-pty.workspace = true
+regex.workspace = true
 promise.workspace = true
 ratatui.workspace = true
 rusqlite.workspace = true
@@ -51,23 +61,6 @@ wezterm-version.workspace = true
 
 [target."cfg(unix)".dependencies]
 termios.workspace = true
-
-[target."cfg(windows)".dependencies.winapi]
-features = [
-    "winbase",
-    "winerror",
-    "winnls",
-    "winuser",
-    "consoleapi",
-    "handleapi",
-    "fileapi",
-    "synchapi",
-]
-workspace = true
-
-[target."cfg(windows)".build-dependencies]
-cc.workspace = true
-embed-resource.workspace = true
 
 [lints]
 workspace = true

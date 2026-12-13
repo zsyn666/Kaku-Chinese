@@ -67,7 +67,6 @@ mod units;
 mod unix;
 mod version;
 pub mod window;
-mod wsl;
 
 pub use crate::config::*;
 pub use background::*;
@@ -86,7 +85,6 @@ pub use tls::*;
 pub use units::*;
 pub use unix::*;
 pub use version::*;
-pub use wsl::*;
 
 type ErrorCallback = fn(&str);
 
@@ -200,6 +198,78 @@ pub fn build_default_schemes() -> HashMap<String, Palette> {
         }
     }
     color_schemes
+}
+
+/// Scheme names that Kaku defines itself. Settings lists them under their fixed
+/// labels, so [`user_color_schemes`] never reports them.
+const KAKU_OWN_SCHEMES: [&str; 4] = ["Kaku Dark", "Pure Black", "Kaku Light", "Kaku Theme"];
+
+/// Names of the color schemes the user provides.
+///
+/// Discovers `<config-dir>/colors/*.toml` for every config directory, every
+/// directory listed in `color_scheme_dirs`, and the schemes the user's Lua
+/// config defines directly in `color_schemes`. Only names are collected; the
+/// palettes stay lazily loaded.
+///
+/// The scheme name is the file's `metadata.name`, falling back to the file
+/// name without the `.toml` suffix, which is how the config loader resolves a
+/// named scheme.
+pub fn user_color_schemes() -> Vec<String> {
+    let config = configuration();
+    let mut dirs = config.color_scheme_dirs.clone();
+    for dir in CONFIG_DIRS.iter() {
+        dirs.push(dir.join("colors"));
+    }
+    collect_user_color_schemes(&dirs, &config.color_schemes)
+}
+
+fn collect_user_color_schemes(dirs: &[PathBuf], defined: &HashMap<String, Palette>) -> Vec<String> {
+    let mut names = Vec::new();
+
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            // A missing colors directory is the common case.
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let Some(stem) = file_name.strip_suffix(".toml") else {
+                continue;
+            };
+            if !path.is_file() {
+                continue;
+            }
+
+            let scheme = std::fs::read_to_string(&path)
+                .context("reading color scheme")
+                .and_then(|s| ColorSchemeFile::from_toml_str(&s).context("parsing TOML"));
+            match scheme {
+                Ok(scheme) => names.push(scheme.metadata.name.unwrap_or_else(|| stem.to_string())),
+                Err(err) => {
+                    // One broken file must not hide the other themes.
+                    log::debug!(
+                        "color scheme `{}` is not usable for the theme list: {:#}",
+                        path.display(),
+                        err
+                    );
+                }
+            }
+        }
+    }
+
+    for name in defined.keys() {
+        if !KAKU_OWN_SCHEMES.contains(&name.as_str()) {
+            names.push(name.clone());
+        }
+    }
+
+    names.sort_by_cached_key(|name| (name.to_lowercase(), name.clone()));
+    names.dedup();
+    names.retain(|name| !name.trim().is_empty());
+    names
 }
 
 /// Lazy-loading color scheme registry
@@ -530,13 +600,6 @@ pub fn is_executable_file(path: &Path) -> bool {
             .map(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
             .unwrap_or(false);
     }
-
-    #[cfg(not(unix))]
-    {
-        std::fs::metadata(path)
-            .map(|meta| meta.is_file())
-            .unwrap_or(false)
-    }
 }
 
 pub fn user_config_path() -> PathBuf {
@@ -746,15 +809,15 @@ if bundled then
   if ok and type(loaded) == 'table' then
     config = loaded
   else
-    wezterm.log_error('Kaku: failed to load bundled defaults from ' .. bundled)
+    wezterm.log_error('Kaku: failed to load bundled defaults from ' .. bundled .. ': ' .. tostring(loaded))
   end
 else
   wezterm.log_error('Kaku: bundled defaults not found')
 end
 
--- Kaku follows macOS appearance by default. Uncomment one line to force a theme:
--- config.color_scheme = 'Kaku Dark'
--- config.color_scheme = 'Kaku Light'
+-- New installs start in Kaku Dark. Pick another theme in Settings, or change this line:
+-- 'Kaku Light', 'Pure Black', or 'Auto' to follow macOS appearance.
+config.color_scheme = 'Kaku Dark'
 
 -- User overrides:
 -- Kaku intentionally keeps WezTerm-compatible Lua API names
@@ -870,6 +933,78 @@ fn config_dirs() -> Vec<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn builtin_kaku_scheme_mirrors_match_complete_bundled_palettes() {
+        let source = include_str!("../../assets/macos/Kaku.app/Contents/Resources/kaku.lua");
+        let constants = source
+            .split_once("local KAKU = {")
+            .expect("Kaku constants")
+            .1
+            .split_once("\n}")
+            .expect("end of Kaku constants")
+            .0;
+        let schemes = source
+            .split_once("config.color_schemes = config.color_schemes or {}")
+            .expect("Kaku schemes")
+            .1
+            .split_once("config.color_scheme = resolve_kaku_color_scheme")
+            .expect("end of Kaku schemes")
+            .0;
+        // Evaluate only palette literals, without startup handlers or user config.
+        let lua = mlua::Lua::new();
+        let palettes: std::collections::HashMap<String, crate::Palette> = lua.load(format!(
+            "local config = {{ color_schemes = {{}} }}\nlocal KAKU = {{{constants}\n}}\n{schemes}\nreturn config.color_schemes"
+        )).eval().expect("bundled palette literals");
+        for name in ["Kaku Dark", "Pure Black", "Kaku Light", "Kaku Theme"] {
+            let expected = palettes.get(name).expect("bundled Kaku palette");
+            assert_eq!(
+                crate::ColorSchemeRegistry::new().get(name),
+                Some(expected.clone()),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn builtin_kaku_schemes_work_without_loading_bundled_defaults() {
+        for (name, background) in [
+            ("Kaku Dark", (0x15, 0x14, 0x1b)),
+            ("Pure Black", (0x00, 0x00, 0x00)),
+            ("Kaku Light", (0xff, 0xfc, 0xf0)),
+            ("Kaku Theme", (0x15, 0x14, 0x1b)),
+        ] {
+            let mut config = crate::Config::default();
+            config.color_scheme = Some(name.to_string());
+            let palette = config.resolve_color_scheme().expect("built-in Kaku scheme");
+            assert_eq!(palette.background, Some(background.into()));
+            assert_eq!(
+                config
+                    .compute_extra_defaults(None)
+                    .resolved_palette
+                    .background,
+                Some(background.into())
+            );
+            if name != "Kaku Theme" {
+                assert!(crate::ColorSchemeRegistry::available_schemes().contains(&name));
+            }
+            assert_eq!(crate::build_default_schemes().get(name), Some(&palette));
+        }
+    }
+
+    #[test]
+    fn user_kaku_scheme_definition_takes_priority_over_builtin() {
+        let mut config = crate::Config::default();
+        config.color_scheme = Some("Kaku Light".to_string());
+        let palette = crate::Palette {
+            background: Some((0x12, 0x34, 0x56).into()),
+            ..Default::default()
+        };
+        config
+            .color_schemes
+            .insert("Kaku Light".into(), palette.clone());
+        assert_eq!(config.resolve_color_scheme(), Some(palette));
+    }
+
     use super::*;
 
     #[test]
@@ -973,21 +1108,19 @@ mod tests {
     }
 
     #[test]
-    fn minimal_user_config_keeps_theme_auto_by_default() {
+    fn minimal_user_config_starts_new_installs_in_dark() {
         let content = minimal_user_config_template();
 
+        // Only a freshly generated config pins Kaku Dark. Existing installs
+        // already have a user config without this line, so they keep the
+        // bundled default that follows macOS appearance.
         assert!(
-            content.contains("Kaku follows macOS appearance by default"),
-            "generated user config should explain the default theme behavior"
+            content.contains("\nconfig.color_scheme = 'Kaku Dark'\n"),
+            "generated user config should start new installs in Kaku Dark"
         );
         assert!(
-            !content.contains("\nconfig.color_scheme = 'Kaku Dark'\n"),
-            "generated user config must not pin first-run users to dark mode"
-        );
-        assert!(
-            content.contains("-- config.color_scheme = 'Kaku Dark'")
-                && content.contains("-- config.color_scheme = 'Kaku Light'"),
-            "generated user config should still show explicit theme examples"
+            content.contains("'Kaku Light'") && content.contains("'Auto'"),
+            "generated user config should name the other theme choices"
         );
     }
 
@@ -1077,7 +1210,23 @@ mod tests {
                 .eval_async::<mlua::Value>(),
         )?;
 
-        for pane_count in [1, 4] {
+        // (pane_count, tab_index, show_index, same_dir)
+        for (pane_count, tab_index, show_index, same_dir) in [
+            (1, 0, false, false),
+            (1, 0, true, false),
+            (4, 0, true, false),
+            (4, 9, true, false),
+            // every pane in one directory: the segments merge into a single one,
+            // which is the shape a split tab takes when it loses its number
+            (3, 1, true, true),
+        ] {
+            // A split tab whose panes all sit in one directory merges into one
+            // segment, so the fixture gets a single shared cwd as well.
+            let pane_cwd = if same_dir {
+                "'file:///Users/test/apps/psygo'".to_string()
+            } else {
+                "('file:///Users/test/projects/repository-' .. i)".to_string()
+            };
             let fixture = format!(
                 r#"
 local panes = {{}}
@@ -1088,13 +1237,13 @@ for i = 1, {pane_count} do
     is_active = i == {pane_count},
     is_zoomed = false,
     title = 'pane-' .. i,
-    current_working_dir = 'file:///Users/test/projects/repository-' .. i,
+    current_working_dir = {pane_cwd},
     user_vars = {{}},
   }}
 end
 local tab = {{
   tab_id = 1,
-  tab_index = 0,
+  tab_index = {tab_index},
   is_active = false,
   active_pane = panes[{pane_count}],
   panes = panes,
@@ -1104,6 +1253,7 @@ local tab = {{
 }}
 local effective_config = {{
   bell_tab_indicator = true,
+  show_tab_index_in_tab_bar = {show_index},
   resolved_palette = {{
     tab_bar = {{
       background = '#15141b',
@@ -1119,7 +1269,8 @@ return tab, {{ tab }}, panes, effective_config
             let (tab, tabs, panes, config): (mlua::Table, mlua::Table, mlua::Table, mlua::Table) =
                 lua.load(&fixture).eval()?;
 
-            for max_width in 1..=12 {
+            // 16 columns leaves room for the merged "apps/psygo" segment.
+            for max_width in 1..=16 {
                 let value = crate::lua::emit_sync_callback(
                     &lua,
                     (
@@ -1156,6 +1307,53 @@ return tab, {{ tab }}, panes, effective_config
                     max_width,
                     text
                 );
+                // Regression: the multi-pane branch ignored
+                // show_tab_index_in_tab_bar, so split tabs lost the index the
+                // single-pane branch and the Rust fallback both draw.
+                let index = format!("{}:", tab_index + 1);
+                if !show_index {
+                    assert!(
+                        !text.contains(&index),
+                        "show_tab_index_in_tab_bar = false must not draw {:?}: {:?}",
+                        index,
+                        text
+                    );
+                } else if pane_count == 1 {
+                    // The single-pane path truncates one text run, so the first digit
+                    // of the index survives as soon as the budget fits the leading cell.
+                    if max_width >= 4 {
+                        assert!(
+                            text.starts_with(&format!(" {}", &index[..1])),
+                            "single-pane title should keep the tab index in a {}-column budget: {:?}",
+                            max_width,
+                            text
+                        );
+                    }
+                } else if max_width >= index.len() + 2 {
+                    // Leading space + index + the trailing status cell.
+                    assert!(
+                        text.starts_with(&format!(" {index}")),
+                        "multi-pane title should keep the tab index in a {}-column budget: {:?}",
+                        max_width,
+                        text
+                    );
+                    if max_width == index.len() + 2 {
+                        // The index and the status cell are all that budget affords,
+                        // so the segments are dropped whole rather than clipped.
+                        assert_eq!(text, format!(" {index} "));
+                    } else if same_dir && max_width >= index.len() + "apps/psygo".len() + 2 {
+                        // Leading cell + index + the merged segment + the status cell.
+                        assert_eq!(text, format!(" {index}apps/psygo "));
+                    }
+                } else {
+                    assert!(
+                        !text.contains(&index),
+                        "a {}-column multi-pane title cannot afford {:?}: {:?}",
+                        max_width,
+                        index,
+                        text
+                    );
+                }
                 assert_eq!(
                     last_text.as_deref(),
                     Some(" "),
@@ -1216,6 +1414,74 @@ return tab, {{ tab }}, panes, effective_config
             }
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn bundled_kaku_lua_pane_titles_are_opt_in_and_keep_manual_renames() -> anyhow::Result<()> {
+        let bundled = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../assets/macos/Kaku.app/Contents/Resources/kaku.lua");
+        let source = std::fs::read_to_string(&bundled)?;
+        let lua = crate::lua::make_lua_context(&bundled)?;
+        let wezterm: mlua::Table = lua.load("return require 'wezterm'").eval()?;
+        wezterm.set(
+            "column_width",
+            lua.create_function(|_, text: String| {
+                Ok(termwiz::cell::unicode_column_width(&text, None))
+            })?,
+        )?;
+        smol::block_on(lua.load(&source).eval_async::<mlua::Value>())?;
+        let tab_callbacks: mlua::Table =
+            lua.named_registry_value("wezterm-event-format-tab-title")?;
+        let window_callbacks: mlua::Table =
+            lua.named_registry_value("wezterm-event-format-window-title")?;
+        lua.globals().set(
+            "test_tab_callback",
+            tab_callbacks.get::<_, mlua::Function>(1)?,
+        )?;
+        lua.globals().set(
+            "test_window_callback",
+            window_callbacks.get::<_, mlua::Function>(1)?,
+        )?;
+        lua.load(r#"
+local tab_callback = test_tab_callback
+local window_callback = test_window_callback
+local p1 = { pane_id = 1, title = 'test-title', current_working_dir = 'file:///tmp/project', user_vars = {} }
+local p2 = { pane_id = 2, title = 'other-title', current_working_dir = 'file:///tmp/other', user_vars = {} }
+local tab = { tab_id = 1, tab_index = 0, tab_title = '', active_pane = p1, panes = {p1}, status = 'none' }
+local cfg = { resolved_palette = {tab_bar = {}}, tab_title_use_pane_title = true }
+local function title_text()
+  local text = ''
+  for _, item in ipairs(tab_callback(tab, {tab}, tab.panes, cfg, false, 32)) do
+    text = text .. (item.Text or '')
+  end
+  return text:match('^%s*(.-)%s*$')
+end
+assert(title_text() == 'test-title')
+assert(window_callback(tab, p1, {tab}, tab.panes, cfg) == 'test-title')
+tab.panes = {p1, p2}
+assert(title_text() == 'test-title')
+tab.tab_title = 'manual-name'
+assert(title_text() == 'manual-name')
+assert(window_callback(tab, p1, {tab}, tab.panes, cfg) == 'manual-name')
+tab.tab_title = ''
+tab.panes = {p1}
+cfg.tab_title_use_pane_title = false
+assert(title_text() ~= 'test-title')
+cfg.tab_title_use_pane_title = true
+p1.title = ''
+assert(title_text() ~= '')
+cfg.tab_title_use_pane_title = false
+local fallback = title_text()
+cfg.tab_title_use_pane_title = true
+p1.title = 'kaku'
+assert(title_text() == fallback)
+tab.panes = {p1, p2}
+cfg.tab_title_use_pane_title = false
+local split_fallback = title_text()
+cfg.tab_title_use_pane_title = true
+assert(title_text() == split_fallback)
+"#).exec()?;
         Ok(())
     }
 
@@ -1367,6 +1633,79 @@ return tab, {{ tab }}, panes, effective_config
             "Kaku Light should not flatten Claude Code's blue selected row into the cream background"
         );
     }
+
+    fn write_scheme_fixture(dir: &Path, file_name: &str, metadata_name: Option<&str>) {
+        let metadata = metadata_name
+            .map(|name| format!("\n[metadata]\nname = \"{name}\"\n"))
+            .unwrap_or_default();
+        std::fs::write(
+            dir.join(file_name),
+            format!(
+                r##"
+[colors]
+foreground = "#e6e2d8"
+background = "#101014"
+ansi = ["#3a3646", "#e1505d", "#2bae85", "#e2c027", "#619ac3", "#c08eaf", "#57c3c2", "#cfc8bb"]
+brights = ["#6b6478", "#ea586c", "#45b787", "#eed045", "#8fb2c9", "#d1c2d3", "#93d5dc", "#f4efe4"]
+{metadata}"##
+            ),
+        )
+        .expect("write color scheme fixture");
+    }
+
+    fn scratch_color_dir(label: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "kaku-{label}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("create color scheme fixture dir");
+        dir
+    }
+
+    #[test]
+    fn user_color_schemes_follow_files_and_config_without_hardcoding_names() {
+        let dir = scratch_color_dir("user-schemes");
+
+        // Named by metadata, not by the file name.
+        write_scheme_fixture(&dir, "file-name.toml", Some("Zulu"));
+        // Falls back to the file name when metadata.name is absent.
+        write_scheme_fixture(&dir, "aurora.toml", None);
+        // A broken file must not hide the others.
+        std::fs::write(
+            dir.join("broken.toml"),
+            "[colors]\nbackground = '#000000'\n",
+        )
+        .expect("write broken fixture");
+        // Non-TOML files and directories are ignored.
+        std::fs::write(dir.join("notes.txt"), "not a scheme").expect("write text fixture");
+        std::fs::create_dir(dir.join("nested.toml")).expect("create nested dir");
+
+        let mut defined = HashMap::new();
+        // Duplicate of a disk scheme: reported once.
+        defined.insert("Zulu".to_string(), Palette::default());
+        defined.insert("Inline Theme".to_string(), Palette::default());
+        // Kaku's own entries are listed under their fixed labels instead.
+        defined.insert("Kaku Dark".to_string(), Palette::default());
+        defined.insert("Kaku Light".to_string(), Palette::default());
+        defined.insert("Kaku Theme".to_string(), Palette::default());
+
+        let names = super::collect_user_color_schemes(std::slice::from_ref(&dir), &defined);
+
+        assert_eq!(names, vec!["aurora", "Inline Theme", "Zulu"]);
+
+        std::fs::remove_dir_all(&dir).expect("clean fixture dir");
+    }
+
+    #[test]
+    fn user_color_schemes_tolerate_missing_directories() {
+        let names = super::collect_user_color_schemes(
+            &[PathBuf::from("/nonexistent/kaku/colors")],
+            &HashMap::new(),
+        );
+        assert!(names.is_empty());
+    }
 }
 
 pub fn set_config_file_override(path: &Path) {
@@ -1426,6 +1765,16 @@ pub fn configuration() -> ConfigHandle {
 /// with some field overridden based on the supplied overrides object.
 pub fn overridden_config(overrides: &wezterm_dynamic::Value) -> Result<ConfigHandle, Error> {
     CONFIG.overridden(overrides)
+}
+
+/// Load the hotkey appearance layer before explicit window overrides.
+pub fn hotkey_config(overrides: &wezterm_dynamic::Value) -> Result<ConfigHandle, Error> {
+    let generation = CONFIG.inner.lock().unwrap().generation;
+    let loaded = Config::load_hotkey_with_overrides(overrides);
+    Ok(ConfigHandle {
+        config: Arc::new(loaded.config?),
+        generation,
+    })
 }
 
 pub fn reload() {

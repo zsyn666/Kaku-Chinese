@@ -15,15 +15,6 @@ impl UpdateCommand {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-mod imp {
-    use anyhow::bail;
-
-    pub fn run(_assume_yes: bool) -> anyhow::Result<()> {
-        bail!("`kaku update` is currently supported on macOS only")
-    }
-}
-
 #[cfg(target_os = "macos")]
 mod imp {
     use super::*;
@@ -32,6 +23,7 @@ mod imp {
     use std::cmp::Ordering;
     use std::fs;
     use std::io::{self, IsTerminal, Read, Write};
+    use std::os::unix::process::CommandExt;
     use std::path::{Component, Path, PathBuf};
     use std::process::{Command, Stdio};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -349,19 +341,6 @@ mod imp {
             }));
         }
 
-        // Old cask name "kaku" conflicts with another software in homebrew/cask.
-        // Warn and fall back to direct update so existing users are not blocked.
-        if is_brew_cask_installed(&brew_bin, "kaku")? {
-            println!(
-                "WARNING: Detected old Homebrew cask 'kaku' which conflicts with another software."
-            );
-            println!("Proceeding with direct update from GitHub for this run.");
-            println!("Please migrate when convenient:");
-            println!("  brew uninstall --cask kaku");
-            println!("  brew install --cask {}", BREW_CASK_NAME);
-            return Ok(None);
-        }
-
         Ok(None)
     }
 
@@ -490,33 +469,7 @@ mod imp {
             return Ok(());
         }
 
-        let fallback_name = if info.cask_name == BREW_CASK_NAME {
-            "kaku"
-        } else {
-            BREW_CASK_NAME
-        };
-
-        let fallback = Command::new(&info.brew_bin)
-            .arg("upgrade")
-            .arg("--cask")
-            .arg(fallback_name)
-            .status()
-            .with_context(|| {
-                format!("failed to run brew upgrade fallback for {}", fallback_name)
-            })?;
-        if fallback.success() {
-            println!("Upgrade completed. Relaunching Kaku...");
-            if !relaunch_after_upgrade() {
-                println!("Upgrade completed. Please launch Kaku manually.");
-            }
-            return Ok(());
-        }
-
-        bail!(
-            "brew update failed (tried `brew upgrade --cask {}` and `brew upgrade --cask {}`)",
-            info.cask_name,
-            fallback_name
-        )
+        bail!("brew upgrade --cask {} failed", info.cask_name)
     }
 
     fn resolve_latest_tag_from_redirect(
@@ -917,6 +870,10 @@ mod imp {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
+            // Own process group, so the helper survives Kaku exiting even when
+            // its caller belongs to a launchd job's group (#591), until it
+            // hands itself to its own launchd job (scripts/update_helper.sh).
+            .process_group(0)
             .spawn()
             .context("launch detached updater helper")?;
         Ok(())
@@ -1008,7 +965,36 @@ mod imp {
 
     #[cfg(test)]
     mod tests {
-        use super::{is_newer_version, strip_html_tags};
+        use super::{
+            is_newer_version, latest_sha_url, latest_zip_url, spawn_update_helper, strip_html_tags,
+            BREW_CASK_NAME,
+        };
+        use std::time::{Duration, Instant};
+
+        // The helper outlives the process that spawns it; when that process is
+        // a launchd job, launchd kills its process group on exit (#591).
+        #[test]
+        fn update_helper_leads_its_own_process_group() {
+            let tmp = tempfile::tempdir().expect("create tempdir");
+            let script = tmp.path().join("probe.sh");
+            let out = tmp.path().join("pgid");
+            std::fs::write(
+                &script,
+                "printf '%s %s\\n' \"$$\" \"$(ps -o pgid= -p $$ | tr -d ' ')\" > \"$3/pgid.tmp\"\nmv \"$3/pgid.tmp\" \"$3/pgid\"\n",
+            )
+            .unwrap();
+            let app = tmp.path().join("Kaku.app");
+            spawn_update_helper(&script, &app, &app, tmp.path()).expect("spawn helper");
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !out.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let text = std::fs::read_to_string(&out).expect("helper wrote its pid and pgid");
+            let ids: Vec<&str> = text.split_whitespace().collect();
+            assert_eq!(ids.len(), 2, "unexpected probe output: {text:?}");
+            assert_eq!(ids[0], ids[1], "helper must lead its own process group");
+        }
 
         #[test]
         fn semver_numeric_comparison() {
@@ -1034,6 +1020,14 @@ mod imp {
                 strip_html_tags("1. **System Proxy**: works"),
                 "1. **System Proxy**: works"
             );
+        }
+
+        #[test]
+        fn updates_stay_on_the_chinese_fork() {
+            assert_eq!(BREW_CASK_NAME, "zsyn666/tap/kaku-chinese");
+            for url in [latest_zip_url(), latest_sha_url()] {
+                assert!(url.starts_with("https://github.com/zsyn666/Kaku-Chinese/releases/"));
+            }
         }
 
         /// Guard the multi-entry update matrix: every provider that replaces

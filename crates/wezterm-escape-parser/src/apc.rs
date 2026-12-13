@@ -317,122 +317,6 @@ fn read_shared_memory_data(
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
-#[cfg(all(feature = "kitty-shm", windows))]
-mod win {
-    use winapi::um::handleapi::CloseHandle;
-    use winapi::um::memoryapi::{
-        FILE_MAP_ALL_ACCESS, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, VirtualQuery,
-    };
-    use winapi::um::winnt::{HANDLE, MEMORY_BASIC_INFORMATION};
-
-    struct HandleWrapper {
-        handle: HANDLE,
-    }
-
-    struct SharedMemObject {
-        _handle: HandleWrapper,
-        buf: *mut u8,
-    }
-
-    impl Drop for HandleWrapper {
-        fn drop(&mut self) {
-            unsafe {
-                CloseHandle(self.handle);
-            }
-        }
-    }
-
-    impl Drop for SharedMemObject {
-        fn drop(&mut self) {
-            unsafe {
-                UnmapViewOfFile(self.buf as _);
-            }
-        }
-    }
-
-    /// Convert a rust string to a windows wide string
-    fn wide_string(s: &str) -> Vec<u16> {
-        use std::os::windows::ffi::OsStrExt;
-        std::ffi::OsStr::new(s)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    }
-
-    pub fn read_shared_memory_data(
-        name: &str,
-        data_offset: Option<u32>,
-        data_size: Option<u32>,
-    ) -> std::result::Result<std::vec::Vec<u8>, std::io::Error> {
-        let wide_name = wide_string(&name);
-
-        let handle = unsafe { OpenFileMappingW(FILE_MAP_ALL_ACCESS, 0, wide_name.as_ptr()) };
-        if handle.is_null() {
-            let err = std::io::Error::last_os_error();
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                format!("OpenFileMappingW {} failed: {:#}", name, err),
-            ));
-        }
-
-        let handle_wrapper = HandleWrapper { handle };
-        let buf = unsafe { MapViewOfFile(handle_wrapper.handle, FILE_MAP_ALL_ACCESS, 0, 0, 0) };
-        if buf.is_null() {
-            let err = std::io::Error::last_os_error();
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                format!("MapViewOfFile failed: {:#}", err),
-            ));
-        }
-
-        let shm = SharedMemObject {
-            _handle: handle_wrapper,
-            buf: buf as *mut u8,
-        };
-
-        let mut memory_info = MEMORY_BASIC_INFORMATION::default();
-        let res = unsafe {
-            VirtualQuery(
-                shm.buf as _,
-                &mut memory_info as *mut MEMORY_BASIC_INFORMATION,
-                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
-            )
-        };
-        if res == 0 {
-            let err = std::io::Error::last_os_error();
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                format!(
-                    "Can't get the size of Shared Memory, VirtualQuery failed: {:#}",
-                    err
-                ),
-            ));
-        }
-        let mut size = memory_info.RegionSize;
-        let offset = data_offset.unwrap_or(0) as usize;
-        if offset >= size {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                format!(
-                    "offset {} bigger than or equal to shm region size {}",
-                    offset, size
-                ),
-            ));
-        }
-        size = size.saturating_sub(offset);
-        if let Some(val) = data_size {
-            size = size.min(val as usize);
-        }
-        let buf_slice = unsafe { std::slice::from_raw_parts(shm.buf.add(offset), size) };
-        let data = buf_slice.to_vec();
-
-        Ok(data)
-    }
-}
-
-#[cfg(all(feature = "kitty-shm", windows))]
-use win::read_shared_memory_data;
-
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum KittyImageVerbosity {
     Verbose,
@@ -580,6 +464,8 @@ impl KittyImageTransmit {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KittyImagePlacement {
+    /// U=1: define a prototype for Unicode placeholder cells.
+    pub virtual_placement: bool,
     /// source rectangle bounds.
     /// Default is whole image.
     /// x=...
@@ -614,6 +500,11 @@ pub struct KittyImagePlacement {
 impl KittyImagePlacement {
     fn from_keys(keys: &BTreeMap<&str, &str>) -> Option<Self> {
         Some(Self {
+            virtual_placement: match get(keys, "U") {
+                None | Some("0") => false,
+                Some("1") => true,
+                _ => return None,
+            },
             x: geti(keys, "x"),
             y: geti(keys, "y"),
             w: geti(keys, "w"),
@@ -633,6 +524,9 @@ impl KittyImagePlacement {
     }
 
     fn to_keys(&self, keys: &mut BTreeMap<&'static str, String>) {
+        if self.virtual_placement {
+            keys.insert("U", "1".to_string());
+        }
         set(keys, "x", &self.x);
         set(keys, "y", &self.y);
         set(keys, "w", &self.w);
@@ -1209,6 +1103,31 @@ impl Display for KittyImage {
 mod test {
     use super::*;
     use k9::assert_equal as assert_eq;
+
+    #[test]
+    fn kitty_virtual_placement_round_trip() {
+        for action in ["p", "T"] {
+            let image =
+                KittyImage::parse_apc(format!("Ga={action},U=1,i=42,c=3,r=2").as_bytes()).unwrap();
+            let mut keys = BTreeMap::new();
+            match image {
+                KittyImage::Display { placement, .. }
+                | KittyImage::TransmitDataAndDisplay { placement, .. } => {
+                    assert!(placement.virtual_placement);
+                    placement.to_keys(&mut keys);
+                    assert_eq!(keys.get("U").map(String::as_str), Some("1"));
+                    assert_eq!(
+                        KittyImagePlacement::from_keys(
+                            &keys.iter().map(|(k, v)| (*k, v.as_str())).collect()
+                        ),
+                        Some(placement)
+                    );
+                }
+                _ => panic!("expected placement"),
+            }
+        }
+        assert!(KittyImage::parse_apc(b"Ga=p,U=2,i=42").is_none());
+    }
 
     #[test]
     fn kitty_payload() {

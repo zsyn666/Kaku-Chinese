@@ -344,6 +344,7 @@ fn pane_tree(
                 left_col,
                 top_row,
                 tty_name: pane.tty_name(),
+                program_status: pane.get_program_status(),
             })
         }
     }
@@ -868,6 +869,10 @@ impl Tab {
         self.inner.lock().can_close_without_prompting(reason)
     }
 
+    pub fn running_stateful_process_names(&self) -> Vec<String> {
+        self.inner.lock().running_stateful_process_names()
+    }
+
     pub fn is_dead(&self) -> bool {
         self.inner.lock().is_dead()
     }
@@ -883,6 +888,14 @@ impl Tab {
 
     pub fn set_active_pane(&self, pane: &Arc<dyn Pane>) {
         let focused_pane_id = self.inner.lock().set_active_pane(pane);
+        Self::notify_focused_pane(focused_pane_id);
+    }
+
+    /// Focuses `pane` even in a zoomed tab: unlike `set_active_pane`, which
+    /// leaves a zoomed tab alone when `unzoom_on_switch_pane` is off, this is
+    /// for an explicit request to reach that one pane (Cmd+J).
+    pub fn focus_pane_unzooming(&self, pane: &Arc<dyn Pane>) {
+        let focused_pane_id = self.inner.lock().focus_pane_unzooming(pane);
         Self::notify_focused_pane(focused_pane_id);
     }
 
@@ -2183,6 +2196,16 @@ impl TabInner {
         true
     }
 
+    fn running_stateful_process_names(&mut self) -> Vec<String> {
+        let mut names = std::collections::BTreeSet::new();
+        for pos in self.iter_panes_ignoring_zoom() {
+            for name in pos.pane.running_stateful_process_names() {
+                names.insert(name);
+            }
+        }
+        names.into_iter().collect()
+    }
+
     fn is_dead(&mut self) -> bool {
         // Make sure we account for all panes, so that we don't
         // kill the whole tab if the zoomed pane is dead!
@@ -2209,6 +2232,16 @@ impl TabInner {
 
     fn get_active_idx(&self) -> usize {
         self.active
+    }
+
+    fn focus_pane_unzooming(&mut self, pane: &Arc<dyn Pane>) -> Option<PaneId> {
+        if self
+            .get_zoomed_pane()
+            .is_some_and(|zoomed| zoomed.pane_id() != pane.pane_id())
+        {
+            self.set_zoomed(false);
+        }
+        self.set_active_pane(pane)
     }
 
     fn set_active_pane(&mut self, pane: &Arc<dyn Pane>) -> Option<PaneId> {
@@ -2628,6 +2661,9 @@ pub struct PaneEntry {
     pub top_row: usize,
     pub left_col: usize,
     pub tty_name: Option<String>,
+    /// The program's own OSC 7501 state, see `Pane::get_program_status`.
+    #[serde(default)]
+    pub program_status: Option<String>,
 }
 
 #[derive(Deserialize, Clone, Serialize, PartialEq, Debug)]
@@ -2850,6 +2886,44 @@ mod test {
             observed_layout.lock().as_slice(),
             &[vec![(0, 11), (12, 12)]],
         );
+    }
+
+    #[test]
+    fn focus_pane_unzooming_reaches_a_pane_hidden_by_zoom() {
+        let size = TerminalSize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 800,
+            pixel_height: 600,
+            dpi: 96,
+        };
+        // The case Cmd+J has to handle: switching panes keeps the zoom. Other
+        // tests reset the global config concurrently under `cargo test`, which
+        // can only make this setting true; nextest runs each test alone.
+        config::use_this_configuration(config::Config {
+            unzoom_on_switch_pane: false,
+            ..config::Config::default_config()
+        });
+        let tab = Tab::new(&size);
+        let first = FakePane::new_arc(PaneId::new(1), size);
+        tab.assign_pane(&first);
+        let split_size = tab.compute_split_size(0, SplitRequest::default()).unwrap();
+        let second = FakePane::new_arc(PaneId::new(2), split_size.second);
+        tab.split_and_insert(0, SplitRequest::default(), Arc::clone(&second))
+            .unwrap();
+        tab.inner.lock().set_active_pane(&first);
+        tab.inner.lock().set_zoomed(true);
+        assert_eq!(tab.get_zoomed_pane().unwrap().pane_id(), PaneId::new(1));
+
+        tab.inner.lock().focus_pane_unzooming(&second);
+        assert!(tab.get_zoomed_pane().is_none());
+        assert_eq!(tab.get_active_pane().unwrap().pane_id(), PaneId::new(2));
+
+        // Already the zoomed pane: it stays zoomed. The focus changes above
+        // go through TabInner so no Mux is needed for their notifications.
+        tab.inner.lock().set_zoomed(true);
+        tab.inner.lock().focus_pane_unzooming(&second);
+        assert_eq!(tab.get_zoomed_pane().unwrap().pane_id(), PaneId::new(2));
     }
 
     #[test]

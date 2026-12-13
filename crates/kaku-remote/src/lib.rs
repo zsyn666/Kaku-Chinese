@@ -1,23 +1,37 @@
 use anyhow::Context;
-use axum::extract::{ws, Path, Query, State};
 use axum::http::StatusCode;
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use axum::serve::ListenerExt as _;
 use axum::Router;
 use config::{configuration, RgbaColor};
-use futures_util::{SinkExt, StreamExt};
-use mux::pane::CachePolicy;
 use mux::{Mux, MuxNotification};
 use parking_lot::Mutex;
-use qrcode::render::svg;
-use qrcode::QrCode;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, mpsc};
+use std::sync::Arc;
+
+mod awake;
+mod fonts;
+mod p2p;
+mod pairing;
+mod queue;
+mod share;
+mod web;
+
+pub use pairing::{
+    answer_request, is_paired, list_devices, pending_request, revoke_device, Device, PairRequest,
+    OFFER_LIFETIME,
+};
+pub use share::{
+    access_fingerprint, load_or_create_identity, reset_identity, save_access_code, ShareIdentity,
+};
+pub use web::{
+    claim_tab_size_on_gui_thread, publish_agent_title, publish_tab_title, release_web_size,
+    set_ai_chat_open, set_tab_action_handler, tab_is_web_sized, window_relayout_resizes_tab,
+    TabAction, TabActionHandler,
+};
 
 // ── Token ─────────────────────────────────────────────────────────────────────
 
@@ -31,299 +45,58 @@ fn get_or_init_token() -> &'static str {
     })
 }
 
-// ── Shared state ──────────────────────────────────────────────────────────────
-
-type PaneSenders = Arc<Mutex<HashMap<usize, broadcast::Sender<ScreenUpdate>>>>;
-type PaneThrottle = Arc<Mutex<HashMap<usize, Instant>>>;
-
-const CAPTURE_INTERVAL: Duration = Duration::from_millis(16);
-
-#[derive(Clone)]
-struct AppState {
-    pane_senders: PaneSenders,
-}
-
-/// Maximum bytes accepted in a single client input message.
-const MAX_INPUT_LEN: usize = 65_536;
-
-/// Maximum concurrent AI chats per WebSocket session. Prevents an authenticated
-/// client from spawning an unbounded number of handler threads.
-const MAX_INFLIGHT_AI: usize = 4;
-
-// ── AI handler registration ───────────────────────────────────────────────────
-
-/// Request delivered to a registered AI handler when a mobile client sends
-/// `ai_chat`. The handler streams responses back through `tx` and should abort
-/// when `cancel` flips to `true`. `in_flight` is an session-shared counter;
-/// the handler must decrement it exactly once when it finishes.
-#[derive(Debug)]
-pub struct AiRequest {
-    pub conversation_id: String,
-    pub content: String,
-    pub attach_pane: Option<usize>,
-    pub tx: mpsc::UnboundedSender<AiEvent>,
-    pub cancel: Arc<AtomicBool>,
-    pub in_flight: Arc<AtomicUsize>,
-}
-
-/// Events emitted by an AI handler back to the mobile client. Maps 1:1 to the
-/// tagged `ServerMsg` AI variants.
-#[derive(Debug, Clone, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum AiEvent {
-    AiToken {
-        conversation_id: String,
-        delta: String,
-    },
-    AiToolCall {
-        conversation_id: String,
-        id: String,
-        tool: String,
-        summary: String,
-    },
-    AiToolResult {
-        conversation_id: String,
-        id: String,
-        ok: bool,
-        summary: String,
-    },
-    AiDone {
-        conversation_id: String,
-    },
-    AiError {
-        conversation_id: String,
-        message: String,
-    },
-}
-
-/// Callable AI handler. Implementations (provided by kaku-gui) should spawn
-/// their own task and stream events through `req.tx`.
-pub type AiHandler = Arc<dyn Fn(AiRequest) + Send + Sync + 'static>;
-
-static AI_HANDLER: OnceLock<AiHandler> = OnceLock::new();
-
-/// Register a global AI handler. Must be called before `start()`. Subsequent
-/// registrations are ignored (first-writer-wins).
-pub fn set_ai_handler(handler: AiHandler) {
-    let _ = AI_HANDLER.set(handler);
-}
-
-fn ai_enabled() -> bool {
-    AI_HANDLER.get().is_some()
-}
-
-fn dispatch_ai(req: AiRequest) {
-    if let Some(handler) = AI_HANDLER.get() {
-        handler(req);
-    } else {
-        // No handler: release the in-flight slot and return an error.
-        req.in_flight.fetch_sub(1, Ordering::AcqRel);
-        let _ = req.tx.send(AiEvent::AiError {
-            conversation_id: req.conversation_id,
-            message: "ai_unavailable".to_string(),
-        });
-    }
-}
-
-/// Session-shared state used by both the local WebSocket handler and the
-/// outbound relay tunnel to route AI messages without duplicating logic.
-type CancelMap = Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>;
-
-/// Start an AI chat for this session. Enforces MAX_INFLIGHT_AI per session.
-/// Registers the cancel flag in `cancel_handles` so a later AiCancel can abort.
-fn dispatch_ai_chat(
-    conversation_id: String,
-    content: String,
-    attach_pane: Option<usize>,
-    ai_tx: &mpsc::UnboundedSender<AiEvent>,
-    cancel_handles: &CancelMap,
-    in_flight: &Arc<AtomicUsize>,
-) {
-    let current = in_flight.fetch_add(1, Ordering::AcqRel);
-    if current >= MAX_INFLIGHT_AI {
-        in_flight.fetch_sub(1, Ordering::AcqRel);
-        let _ = ai_tx.send(AiEvent::AiError {
-            conversation_id,
-            message: "too_many_in_flight".to_string(),
-        });
-        return;
-    }
-    let cancel = Arc::new(AtomicBool::new(false));
-    cancel_handles
-        .lock()
-        .insert(conversation_id.clone(), cancel.clone());
-    dispatch_ai(AiRequest {
-        conversation_id,
-        content,
-        attach_pane,
-        tx: ai_tx.clone(),
-        cancel,
-        in_flight: in_flight.clone(),
-    });
-}
-
-/// Flip the cancel flag for a conversation and remove the handle.
-fn cancel_ai_conversation(conversation_id: &str, cancel_handles: &CancelMap) {
-    if let Some(flag) = cancel_handles.lock().remove(conversation_id) {
-        flag.store(true, Ordering::Relaxed);
-    }
-}
-
-/// Remove the cancel handle for a conversation that has ended on its own.
-/// Idempotent: no-op when the entry has already been removed by AiCancel.
-fn finish_ai_conversation(conversation_id: &str, cancel_handles: &CancelMap) {
-    cancel_handles.lock().remove(conversation_id);
-}
-
-// ── Wire protocol ─────────────────────────────────────────────────────────────
+// ── Page config ───────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize)]
-pub struct ScreenUpdate {
-    pub pane_id: usize,
-    pub cursor_x: usize,
-    pub cursor_y: isize,
-    pub cols: usize,
-    pub viewport_rows: usize,
-    pub lines: Vec<ScreenLine>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ScreenLine {
-    pub row: isize,
-    pub text: String,
-}
-
-#[derive(Debug, Serialize)]
-struct PaneInfo {
-    id: usize,
-    title: String,
-    cwd: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
 struct ConfigInfo {
     background: Option<String>,
     foreground: Option<String>,
     cursor_fg: Option<String>,
+    /// Kaku's selection colors. Without them the page fell back to
+    /// xterm.js's translucent white, under which white text vanished.
+    selection_bg: Option<String>,
+    selection_fg: Option<String>,
     cursor_bg: Option<String>,
     ansi: Vec<String>,
     brights: Vec<String>,
     font_family: String,
+    /// Every family of Kaku's font config, in order, for the page's stack.
+    font_families: Vec<String>,
+    /// Files of those families the user installed, for the page to fetch.
+    font_files: Vec<fonts::FontFile>,
+    /// This Kaku answers the page's offer of a direct path beside the
+    /// relay; a page talking to an older one offers nothing.
+    direct: bool,
+    /// The page may check its screen with `Verify::digest` and send rows
+    /// only when asked (`verify_rows`); an older Kaku needs the rows.
+    verify_digest: bool,
     font_size: f64,
-    /// Capability flags for the iOS client. Currently emits "ai_chat" when an
-    /// AI handler is registered at boot.
-    features: Vec<String>,
+    line_height: f64,
+    copy_on_select: bool,
+    /// Which Option key types composed characters (é, @ on some layouts)
+    /// rather than acting as Alt, as Kaku does on the Mac.
+    compose_left_option: bool,
+    compose_right_option: bool,
+    /// Where Kaku draws its tab bar, so the page puts its tabs there too.
+    tab_bar_at_bottom: bool,
+    /// Kaku's tab bar colors, so the page's tabs look like the window's.
+    tab_bar: Option<TabBarInfo>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct TabBarInfo {
+    background: Option<String>,
+    active_bg: Option<String>,
+    active_fg: Option<String>,
+    inactive_fg: Option<String>,
+    hover_bg: Option<String>,
+    hover_fg: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct WsQuery {
     token: Option<String>,
 }
-
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum ClientMsg {
-    Input {
-        #[serde(default)]
-        pane_id: Option<usize>,
-        text: String,
-    },
-    /// Reserved for future client-driven scroll; server currently ignores.
-    #[allow(dead_code)]
-    Scroll {
-        #[serde(default)]
-        pane_id: Option<usize>,
-        delta: i32,
-    },
-    AiChat {
-        conversation_id: String,
-        content: String,
-        #[serde(default)]
-        attach_pane: Option<usize>,
-    },
-    AiCancel {
-        conversation_id: String,
-    },
-}
-
-/// Server-to-client WebSocket message. Screen updates are wrapped in the
-/// `screen` variant so v2 clients can dispatch on `type`. iOS v1 clients that
-/// predate this change ignore unknown JSON keys, so the added `type` field is
-/// backwards-compatible.
-#[derive(Debug, Clone, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum ServerMsg {
-    Screen(ScreenUpdate),
-    AiToken {
-        conversation_id: String,
-        delta: String,
-    },
-    AiToolCall {
-        conversation_id: String,
-        id: String,
-        tool: String,
-        summary: String,
-    },
-    AiToolResult {
-        conversation_id: String,
-        id: String,
-        ok: bool,
-        summary: String,
-    },
-    AiDone {
-        conversation_id: String,
-    },
-    AiError {
-        conversation_id: String,
-        message: String,
-    },
-}
-
-impl From<AiEvent> for ServerMsg {
-    fn from(evt: AiEvent) -> Self {
-        match evt {
-            AiEvent::AiToken {
-                conversation_id,
-                delta,
-            } => ServerMsg::AiToken {
-                conversation_id,
-                delta,
-            },
-            AiEvent::AiToolCall {
-                conversation_id,
-                id,
-                tool,
-                summary,
-            } => ServerMsg::AiToolCall {
-                conversation_id,
-                id,
-                tool,
-                summary,
-            },
-            AiEvent::AiToolResult {
-                conversation_id,
-                id,
-                ok,
-                summary,
-            } => ServerMsg::AiToolResult {
-                conversation_id,
-                id,
-                ok,
-                summary,
-            },
-            AiEvent::AiDone { conversation_id } => ServerMsg::AiDone { conversation_id },
-            AiEvent::AiError {
-                conversation_id,
-                message,
-            } => ServerMsg::AiError {
-                conversation_id,
-                message,
-            },
-        }
-    }
-}
-
-// ── Helpers ───────────────────────────────────────────────────────────────────
 
 fn rgba_to_hex(c: &RgbaColor) -> String {
     c.to_string()
@@ -333,44 +106,7 @@ fn opt_hex(c: Option<&RgbaColor>) -> Option<String> {
     c.map(rgba_to_hex)
 }
 
-// ── Screen capture ────────────────────────────────────────────────────────────
-
-fn capture_pane(pane_id: usize) -> Option<ScreenUpdate> {
-    let mux = Mux::try_get()?;
-    let pane = mux.get_pane(mux::pane::PaneId::from(pane_id))?;
-
-    let dims = pane.get_dimensions();
-    let cursor = pane.get_cursor_position();
-
-    let start = dims.physical_top;
-    let end = dims.physical_top + dims.viewport_rows as isize;
-    let (_first, raw_lines) = pane.get_lines(start..end);
-
-    let lines: Vec<ScreenLine> = raw_lines
-        .iter()
-        .enumerate()
-        .map(|(i, line)| ScreenLine {
-            row: start + i as isize,
-            text: line.as_str().to_string(),
-        })
-        .collect();
-
-    Some(ScreenUpdate {
-        pane_id,
-        cursor_x: cursor.x,
-        cursor_y: cursor.y,
-        cols: dims.cols,
-        viewport_rows: dims.viewport_rows,
-        lines,
-    })
-}
-
-// ── HTTP routes ───────────────────────────────────────────────────────────────
-
-async fn route_config(Query(query): Query<WsQuery>, headers: axum::http::HeaderMap) -> Response {
-    if !check_token(&query, &headers) {
-        return (StatusCode::UNAUTHORIZED, "invalid token").into_response();
-    }
+fn config_info() -> ConfigInfo {
     let cfg = configuration();
     let palette = &cfg.resolved_palette;
 
@@ -390,348 +126,163 @@ async fn route_config(Query(query): Query<WsQuery>, headers: axum::http::HeaderM
         .first()
         .map(|f| f.family.clone())
         .unwrap_or_else(|| "JetBrains Mono".to_string());
+    let page_fonts = fonts::page_fonts(&cfg);
 
-    let mut features: Vec<String> = Vec::new();
-    if ai_enabled() {
-        features.push("ai_chat".to_string());
-    }
-
-    let info = ConfigInfo {
+    ConfigInfo {
         background: opt_hex(palette.background.as_ref()),
         foreground: opt_hex(palette.foreground.as_ref()),
         cursor_fg: opt_hex(palette.cursor_fg.as_ref()),
+        selection_bg: opt_hex(palette.selection_bg.as_ref()),
+        selection_fg: opt_hex(palette.selection_fg.as_ref()),
         cursor_bg: opt_hex(palette.cursor_bg.as_ref()),
         ansi: ansi_colors,
         brights: bright_colors,
         font_family,
+        font_families: page_fonts.families,
+        font_files: page_fonts.files,
+        direct: true,
+        verify_digest: true,
         font_size: cfg.font_size,
-        features,
-    };
-
-    match serde_json::to_value(&info) {
-        Ok(v) => axum::Json(v).into_response(),
-        Err(e) => {
-            log::error!("kaku-remote: failed to serialize config: {}", e);
-            (StatusCode::INTERNAL_SERVER_ERROR, "serialization error").into_response()
-        }
-    }
-}
-
-async fn route_panes(Query(query): Query<WsQuery>, headers: axum::http::HeaderMap) -> Response {
-    if !check_token(&query, &headers) {
-        return (StatusCode::UNAUTHORIZED, "invalid token").into_response();
-    }
-    let panes: Vec<PaneInfo> = Mux::try_get()
-        .map(|mux| {
-            mux.iter_panes()
-                .into_iter()
-                .map(|p| {
-                    let cwd = p
-                        .get_current_working_dir(CachePolicy::FetchImmediate)
-                        .map(|u| u.to_string());
-                    PaneInfo {
-                        id: p.pane_id().into(),
-                        title: p.get_title(),
-                        cwd,
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    match serde_json::to_value(&panes) {
-        Ok(v) => axum::Json(v).into_response(),
-        Err(e) => {
-            log::error!("kaku-remote: failed to serialize panes: {}", e);
-            (StatusCode::INTERNAL_SERVER_ERROR, "serialization error").into_response()
-        }
+        line_height: cfg.line_height,
+        copy_on_select: cfg.copy_on_select,
+        compose_left_option: cfg.send_composed_key_when_left_alt_is_pressed,
+        compose_right_option: cfg.send_composed_key_when_right_alt_is_pressed,
+        tab_bar_at_bottom: cfg.tab_bar_at_bottom,
+        tab_bar: palette.tab_bar.as_ref().map(|bar| TabBarInfo {
+            background: opt_hex(bar.background.as_ref()),
+            active_bg: bar.active_tab.as_ref().map(|t| rgba_to_hex(&t.bg_color)),
+            active_fg: bar.active_tab.as_ref().map(|t| rgba_to_hex(&t.fg_color)),
+            inactive_fg: bar.inactive_tab.as_ref().map(|t| rgba_to_hex(&t.fg_color)),
+            hover_bg: bar
+                .inactive_tab_hover
+                .as_ref()
+                .map(|t| rgba_to_hex(&t.bg_color)),
+            hover_fg: bar
+                .inactive_tab_hover
+                .as_ref()
+                .map(|t| rgba_to_hex(&t.fg_color)),
+        }),
     }
 }
 
 fn check_token(query: &WsQuery, headers: &axum::http::HeaderMap) -> bool {
     let expected = get_or_init_token();
-    headers
-        .get("x-kaku-token")
+    let header = headers.get("x-kaku-token").and_then(|v| v.to_str().ok());
+    header.is_some_and(|t| same_secret(t, expected))
+        || query
+            .token
+            .as_deref()
+            .is_some_and(|t| same_secret(t, expected))
+}
+
+/// Compare a presented secret without leaking, through timing, how much of
+/// it matched.
+fn same_secret(presented: &str, expected: &str) -> bool {
+    let (a, b) = (presented.as_bytes(), expected.as_bytes());
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+// ── Host guard ────────────────────────────────────────────────────────────────
+
+/// Whether `host` names this server by a loopback name. A web page on
+/// another site can rebind its own name to 127.0.0.1 and then read
+/// same-origin responses from this port; its requests still carry that name,
+/// so they stay out. `port` is the listener's, which a config reload does not
+/// move. The server listens on loopback only (2026-10-16: no LAN access).
+fn host_allowed(host: &str, port: u16) -> bool {
+    let Some((name, host_port)) = host.rsplit_once(':') else {
+        return false;
+    };
+    host_port == port.to_string() && matches!(name, "127.0.0.1" | "localhost" | "[::1]")
+}
+
+async fn require_own_host(
+    axum::extract::State(port): axum::extract::State<u16>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let host = req
+        .headers()
+        .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok())
-        .map(|t| t == expected)
-        .unwrap_or(false)
-        || query.token.as_deref() == Some(expected)
-}
-
-// ── QR code endpoint ──────────────────────────────────────────────────────────
-
-/// Returns an HTML page with an inline SVG QR code for the connection URL.
-/// The URL encodes: kakuremote://host:port?token=xxx
-/// Restricted to localhost: the token must never be served to LAN peers.
-async fn route_qr(
-    axum::extract::ConnectInfo(addr): axum::extract::ConnectInfo<SocketAddr>,
-) -> Response {
-    if !addr.ip().is_loopback() {
-        return (
-            StatusCode::FORBIDDEN,
-            "QR endpoint only accessible from localhost",
-        )
-            .into_response();
+        .unwrap_or("");
+    if !host_allowed(host, port) {
+        return (StatusCode::FORBIDDEN, "unexpected host").into_response();
     }
-    route_qr_inner().await.into_response()
+    next.run(req).await
 }
 
-async fn route_qr_inner() -> Html<String> {
-    let cfg = configuration();
-    let port = cfg.remote.port;
-    let token = get_or_init_token();
-
-    let host = lan_ip().unwrap_or_else(|| "127.0.0.1".to_string());
-    let url = format!("kakuremote://{}:{}?token={}", host, port, token);
-
-    let svg_string = QrCode::new(url.as_bytes())
-        .map(|code| {
-            code.render::<svg::Color>()
-                .min_dimensions(280, 280)
-                .quiet_zone(true)
-                .build()
-        })
-        .unwrap_or_else(|_| "<p>QR generation failed</p>".to_string());
-
-    let html = format!(
-        r#"<!DOCTYPE html>
-<html>
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Kaku Remote – Connect</title>
-  <style>
-    body {{ font-family: -apple-system, sans-serif; background: #1a1a1a; color: #eee;
-            display: flex; flex-direction: column; align-items: center;
-            justify-content: center; min-height: 100vh; margin: 0; padding: 24px; box-sizing: border-box; }}
-    h1 {{ font-size: 1.4rem; margin-bottom: 8px; }}
-    p  {{ color: #aaa; font-size: 0.85rem; margin-bottom: 24px; text-align: center; }}
-    .qr {{ background: #fff; border-radius: 12px; padding: 16px; }}
-    code {{ font-size: 0.75rem; color: #888; margin-top: 16px; word-break: break-all; max-width: 320px; text-align: center; }}
-  </style>
-</head>
-<body>
-  <h1>Kaku Remote</h1>
-  <p>Open the Kaku Remote iOS app and tap <strong>Scan QR</strong></p>
-  <div class="qr">{}</div>
-  <code>{}</code>
-</body>
-</html>"#,
-        svg_string, url
-    );
-
-    Html(html)
-}
-
-/// Best-effort: return the first non-loopback IPv4 address.
-fn lan_ip() -> Option<String> {
-    use std::net::UdpSocket;
-    // Connect to a public address without sending data, just to discover
-    // the local interface IP the OS would route through.
-    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
-    sock.connect("8.8.8.8:80").ok()?;
-    let local = sock.local_addr().ok()?;
-    Some(local.ip().to_string())
-}
-
-// ── WebSocket handler ─────────────────────────────────────────────────────────
-
-async fn route_ws(
-    Path(pane_id): Path<usize>,
-    Query(query): Query<WsQuery>,
-    State(state): State<AppState>,
-    headers: axum::http::HeaderMap,
-    ws_upgrade: ws::WebSocketUpgrade,
-) -> Response {
-    if !check_token(&query, &headers) {
-        return (StatusCode::UNAUTHORIZED, "invalid token").into_response();
+/// Write a file only this user can read, in full or not at all: it is
+/// created with mode 0600 (never briefly world-readable) under a temporary
+/// name, then renamed over the target.
+pub(crate) fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    // One name per writer: the GUI and the CLI may write the same file at
+    // once, and a shared name let one delete the other's half-written copy.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{n}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-
-    let rx = {
-        let mut senders = state.pane_senders.lock();
-        let tx = senders
-            .entry(pane_id)
-            .or_insert_with(|| broadcast::channel(64).0);
-        tx.subscribe()
-    };
-
-    ws_upgrade.on_upgrade(move |socket| handle_ws(socket, pane_id, rx))
+    let mut file = options.open(&tmp)?;
+    file.write_all(data)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, path)
 }
 
-async fn handle_ws(
-    socket: ws::WebSocket,
-    pane_id: usize,
-    mut rx: broadcast::Receiver<ScreenUpdate>,
-) {
-    let (mut sender, mut receiver) = socket.split();
-
-    // Initial snapshot
-    if let Some(update) = capture_pane(pane_id) {
-        let msg = ServerMsg::Screen(update);
-        if let Ok(json) = serde_json::to_string(&msg) {
-            if sender.send(ws::Message::Text(json.into())).await.is_err() {
-                return;
-            }
-        }
-    }
-
-    // Merge screen-update broadcast + AI-event mpsc into a single send loop.
-    let (ai_tx, mut ai_rx) = mpsc::unbounded_channel::<AiEvent>();
-    let cancel_handles: CancelMap = Arc::new(Mutex::new(HashMap::new()));
-    let in_flight = Arc::new(AtomicUsize::new(0));
-
-    let cancel_handles_send = cancel_handles.clone();
-    let send_task = tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                biased;
-                ai = ai_rx.recv() => {
-                    let Some(event) = ai else { break };
-                    // Conversation ended on its own; drop the cancel handle.
-                    if let AiEvent::AiDone { conversation_id }
-                        | AiEvent::AiError { conversation_id, .. } = &event
-                    {
-                        finish_ai_conversation(conversation_id, &cancel_handles_send);
-                    }
-                    let msg: ServerMsg = event.into();
-                    if let Ok(json) = serde_json::to_string(&msg) {
-                        if sender.send(ws::Message::Text(json.into())).await.is_err() {
-                            break;
-                        }
-                    }
-                }
-                recv = rx.recv() => {
-                    match recv {
-                        Ok(update) => {
-                            let msg = ServerMsg::Screen(update);
-                            if let Ok(json) = serde_json::to_string(&msg) {
-                                if sender.send(ws::Message::Text(json.into())).await.is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-            }
-        }
-    });
-
-    while let Some(Ok(msg)) = receiver.next().await {
-        let text = match msg {
-            ws::Message::Text(t) => t.to_string(),
-            ws::Message::Close(_) => break,
-            _ => continue,
-        };
-
-        match serde_json::from_str::<ClientMsg>(&text) {
-            Ok(ClientMsg::Input { text: input, .. }) => {
-                if input.len() > MAX_INPUT_LEN {
-                    log::warn!(
-                        "kaku-remote: input too large ({} bytes), dropping",
-                        input.len()
-                    );
-                    continue;
-                }
-                if let Some(mux) = Mux::try_get() {
-                    if let Some(pane) = mux.get_pane(mux::pane::PaneId::from(pane_id)) {
-                        if let Err(e) = pane.writer().write_all(input.as_bytes()) {
-                            log::debug!(
-                                "kaku-remote: failed to write input to pane {}: {}",
-                                pane_id,
-                                e
-                            );
-                        }
-                    }
-                }
-            }
-            Ok(ClientMsg::Scroll { .. }) => {
-                // Reserved for future server-side scroll routing.
-            }
-            Ok(ClientMsg::AiChat {
-                conversation_id,
-                content,
-                attach_pane,
-            }) => {
-                dispatch_ai_chat(
-                    conversation_id,
-                    content,
-                    attach_pane,
-                    &ai_tx,
-                    &cancel_handles,
-                    &in_flight,
-                );
-            }
-            Ok(ClientMsg::AiCancel { conversation_id }) => {
-                cancel_ai_conversation(&conversation_id, &cancel_handles);
-            }
-            Err(e) => {
-                log::debug!("kaku-remote: unknown ws message: {}", e);
-            }
-        }
-    }
-
-    send_task.abort();
-}
-
-// ── Mux subscriber ────────────────────────────────────────────────────────────
-
-fn on_pane_output(pane_id: usize, senders: PaneSenders, throttle: PaneThrottle) {
-    let tx = {
-        let guard = senders.lock();
-        guard.get(&pane_id).cloned()
-    };
-    if let Some(tx) = tx {
-        if tx.receiver_count() == 0 {
-            return;
-        }
-        {
-            let mut times = throttle.lock();
-            let now = Instant::now();
-            if let Some(last) = times.get(&pane_id) {
-                if now.duration_since(*last) < CAPTURE_INTERVAL {
-                    return;
-                }
-            }
-            times.insert(pane_id, now);
-        }
-        if let Some(update) = capture_pane(pane_id) {
-            if let Err(e) = tx.send(update) {
-                log::debug!(
-                    "kaku-remote: failed to broadcast update for pane {}: {:?}",
-                    pane_id,
-                    e
-                );
-            }
-        }
-    }
-}
-
-// ── State file (written by GUI, read by CLI) ──────────────────────────────────
+// ── State file ────────────────────────────────────────────────────────────────
 
 fn state_path() -> std::path::PathBuf {
     std::env::temp_dir().join("kaku-remote.json")
 }
 
-fn write_state(port: u16, token: &str, tunnel_relay: Option<&str>) {
+/// Remove the state file unless another running Kaku wrote it. A copy with
+/// remote access off (say a test instance with its own HOME, whose lock file
+/// cannot see this one) used to delete the serving Kaku's file, and `kaku
+/// remote` then failed until that Kaku restarted.
+fn remove_state_unless_live_owner(path: &std::path::Path) {
+    let owner = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|data| serde_json::from_str::<serde_json::Value>(&data).ok())
+        .and_then(|state| state.get("pid")?.as_u64())
+        .and_then(|pid| u32::try_from(pid).ok());
+    if let Some(pid) = owner {
+        if pid != std::process::id() && process_alive(pid) {
+            log::info!("kaku-remote: state file belongs to running Kaku {pid}; leaving it");
+            return;
+        }
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+fn process_alive(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // Signal 0 only checks that the process exists; EPERM still means it does.
+    let signalled = unsafe { libc::kill(pid, 0) } == 0;
+    signalled || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+fn write_state_at(path: &std::path::Path, port: u16, token: &str, tunnel_relay: Option<&str>) {
     let mut val = serde_json::json!({
         "port": port,
         "token": token,
+        "pid": std::process::id(),
     });
     if let Some(relay) = tunnel_relay {
         val["tunnel_relay"] = serde_json::Value::String(relay.to_string());
     }
     if let Ok(json) = serde_json::to_string(&val) {
-        let path = state_path();
-        if let Err(e) = std::fs::write(&path, json) {
-            log::warn!("kaku-remote: failed to write state file: {}", e);
-        } else {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-            }
+        if let Err(e) = write_private(path, json.as_bytes()) {
+            log::warn!("kaku-remote: failed to write state file: {e}");
         }
     }
 }
@@ -750,274 +301,316 @@ pub fn read_state() -> anyhow::Result<RemoteState> {
     serde_json::from_str(&data).context("invalid state file")
 }
 
-pub fn render_qr_terminal(host: &str, port: u16, token: &str) -> String {
-    let url = format!("kakuremote://{}:{}?token={}", host, port, token);
-    let qr = match QrCode::new(url.as_bytes()) {
-        Ok(q) => q,
-        Err(_) => return "Failed to generate QR code".to_string(),
+/// What the relay bridge last saw, for `kaku doctor`. Holds nothing secret:
+/// no token, key or relay id.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct RelayStatus {
+    pub relay: String,
+    pub connected: bool,
+    /// Unix seconds when `connected` last changed.
+    pub since: u64,
+    #[serde(default)]
+    pub last_error: String,
+    /// The Kaku that wrote it; the file outlives it when it quits.
+    #[serde(default)]
+    pub pid: u32,
+    /// Unix seconds of the attempt this records, so `kaku remote` can tell
+    /// that the bridge tried again after a new access code was saved.
+    #[serde(default)]
+    pub checked: u64,
+    /// `share::access_fingerprint` of the access code that attempt
+    /// presented, "" for none.
+    #[serde(default)]
+    pub access: String,
+}
+
+impl RelayStatus {
+    /// Whether the relay turned this Mac away for its access code.
+    pub fn needs_access_code(&self) -> bool {
+        !self.connected && self.last_error.contains(share::ACCESS_REFUSAL)
+    }
+
+    /// Whether the Kaku that wrote this is still running.
+    pub fn is_current(&self) -> bool {
+        // SAFETY: signal 0 only checks that the process exists.
+        self.pid != 0 && unsafe { libc::kill(self.pid as libc::pid_t, 0) } == 0
+    }
+}
+
+fn relay_status_path() -> std::path::PathBuf {
+    std::env::temp_dir().join("kaku-remote-relay.json")
+}
+
+/// Record a change in the relay link; `since` moves only when `connected`
+/// flips, so a link failing every 30 s still reads as down since it fell.
+pub(crate) fn record_relay_status(relay: &str, connected: bool, error: Option<String>) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let previous = read_relay_status();
+    let status = next_relay_status(
+        previous.as_ref(),
+        relay,
+        connected,
+        error,
+        now,
+        std::process::id(),
+    );
+    if previous.as_ref() == Some(&status) {
+        return;
+    }
+    if let Ok(json) = serde_json::to_string(&status) {
+        if let Err(e) = write_private(&relay_status_path(), json.as_bytes()) {
+            log::debug!("kaku-remote: failed to write relay status: {e}");
+        }
+    }
+}
+
+fn next_relay_status(
+    previous: Option<&RelayStatus>,
+    relay: &str,
+    connected: bool,
+    error: Option<String>,
+    now: u64,
+    pid: u32,
+) -> RelayStatus {
+    let since = match previous {
+        Some(p) if p.connected == connected && p.relay == relay && p.pid == pid => p.since,
+        _ => now,
     };
-    let rendered = qr
-        .render::<qrcode::render::unicode::Dense1x2>()
-        .dark_color(qrcode::render::unicode::Dense1x2::Dark)
-        .light_color(qrcode::render::unicode::Dense1x2::Light)
-        .quiet_zone(false)
-        .build();
-    format!("{}\n{}", rendered.trim_end(), url)
+    RelayStatus {
+        relay: relay.to_string(),
+        connected,
+        since,
+        last_error: error.unwrap_or_default(),
+        pid,
+        checked: now,
+        access: share::tried_access(),
+    }
 }
 
-// ── Relay tunnel ──────────────────────────────────────────────────────────────
-
-/// Render a TUI QR code for the relay connection URL.
-/// URL scheme: `kakuremote://relay?server=<host>&token=<token>`
-pub fn render_relay_qr_terminal(relay_server: &str, token: &str) -> String {
-    let host = relay_server
-        .trim_start_matches("wss://")
-        .trim_start_matches("ws://");
-    let url = format!("kakuremote://relay?server={}&token={}", host, token);
-    let qr = match QrCode::new(url.as_bytes()) {
-        Ok(q) => q,
-        Err(_) => return "Failed to generate QR code".to_string(),
-    };
-    let rendered = qr
-        .render::<qrcode::render::unicode::Dense1x2>()
-        .dark_color(qrcode::render::unicode::Dense1x2::Dark)
-        .light_color(qrcode::render::unicode::Dense1x2::Light)
-        .quiet_zone(false)
-        .build();
-    format!("{}\n{}", rendered.trim_end(), url)
-}
-
-/// Start the outbound relay tunnel. Spawns a dedicated thread with its own
-/// tokio runtime that maintains a persistent WSS connection to the relay host
-/// endpoint, forwarding pane screen updates and routing client input back.
-pub fn start_tunnel(tunnel_url: String) {
-    let token = get_or_init_token().to_string();
-
-    // One broadcast channel for all pane updates; tunnel subscribes per session.
-    let (tx, _) = broadcast::channel::<ScreenUpdate>(128);
-    let tx = Arc::new(tx);
-    let tx_for_sub = tx.clone();
-
-    if let Some(mux) = Mux::try_get() {
-        // Throttle tunnel captures to CAPTURE_INTERVAL (16ms) per pane,
-        // matching the local WebSocket path, to avoid capturing on every
-        // PaneOutput event under high-throughput output.
-        let tunnel_throttle: PaneThrottle = Arc::new(Mutex::new(HashMap::new()));
-        mux.subscribe(move |notification| {
-            if let MuxNotification::PaneOutput(pane_id) = notification {
-                let pid: usize = (*pane_id).into();
-                if tx_for_sub.receiver_count() > 0 {
-                    {
-                        let mut times = tunnel_throttle.lock();
-                        let now = Instant::now();
-                        if let Some(last) = times.get(&pid) {
-                            if now.duration_since(*last) < CAPTURE_INTERVAL {
-                                return true;
-                            }
-                        }
-                        times.insert(pid, now);
-                    }
-                    if let Some(update) = capture_pane(pid) {
-                        if let Err(e) = tx_for_sub.send(update) {
-                            log::debug!("kaku-tunnel: failed to send update: {:?}", e);
-                        }
-                    }
-                }
-            }
-            true
-        });
-    }
-
-    std::thread::Builder::new()
-        .name("kaku-tunnel".to_string())
-        .spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("kaku-tunnel tokio runtime");
-            rt.block_on(async move {
-                let host_url = format!("{}/h/{}", tunnel_url, token);
-                loop {
-                    let rx = tx.subscribe();
-                    log::info!("kaku-tunnel: connecting to {}", host_url);
-                    match run_tunnel_session(&host_url, rx).await {
-                        Ok(()) => log::info!("kaku-tunnel: session ended, reconnecting..."),
-                        Err(e) => {
-                            log::warn!("kaku-tunnel: error: {}, reconnecting in 5s", e)
-                        }
-                    }
-                    tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
-                }
-            });
-        })
-        .expect("spawn kaku-tunnel thread");
-}
-
-async fn run_tunnel_session(
-    url: &str,
-    mut rx: broadcast::Receiver<ScreenUpdate>,
-) -> anyhow::Result<()> {
-    use tokio_tungstenite::connect_async;
-    use tokio_tungstenite::tungstenite::Message;
-
-    let (ws_stream, _) = connect_async(url).await.context("tunnel connect")?;
-    let (mut ws_tx, mut ws_rx) = ws_stream.split();
-
-    let (ai_tx, mut ai_rx) = mpsc::unbounded_channel::<AiEvent>();
-    let cancel_handles: CancelMap = Arc::new(Mutex::new(HashMap::new()));
-    let in_flight = Arc::new(AtomicUsize::new(0));
-
-    if let Some(mux) = Mux::try_get() {
-        for pane in mux.iter_panes() {
-            let pid: usize = pane.pane_id().into();
-            if let Some(update) = capture_pane(pid) {
-                let msg = ServerMsg::Screen(update);
-                if let Ok(json) = serde_json::to_string(&msg) {
-                    ws_tx.send(Message::Text(json.into())).await?;
-                }
-            }
-        }
-    }
-
-    let cancel_handles_fwd = cancel_handles.clone();
-    let fwd = tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                biased;
-                ai = ai_rx.recv() => {
-                    let Some(event) = ai else { break };
-                    if let AiEvent::AiDone { conversation_id }
-                        | AiEvent::AiError { conversation_id, .. } = &event
-                    {
-                        finish_ai_conversation(conversation_id, &cancel_handles_fwd);
-                    }
-                    let msg: ServerMsg = event.into();
-                    if let Ok(json) = serde_json::to_string(&msg) {
-                        if ws_tx.send(Message::Text(json.into())).await.is_err() {
-                            break;
-                        }
-                    }
-                }
-                recv = rx.recv() => {
-                    match recv {
-                        Ok(update) => {
-                            let msg = ServerMsg::Screen(update);
-                            if let Ok(json) = serde_json::to_string(&msg) {
-                                if ws_tx.send(Message::Text(json.into())).await.is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-            }
-        }
-    });
-
-    while let Some(msg) = ws_rx.next().await {
-        match msg? {
-            Message::Text(text) => match serde_json::from_str::<ClientMsg>(text.as_str()) {
-                Ok(ClientMsg::Input {
-                    pane_id,
-                    text: input,
-                }) => {
-                    if input.len() > MAX_INPUT_LEN {
-                        log::warn!(
-                            "kaku-tunnel: input too large ({} bytes), dropping",
-                            input.len()
-                        );
-                        continue;
-                    }
-                    if let Some(mux) = Mux::try_get() {
-                        let target = pane_id
-                            .and_then(|id| mux.get_pane(mux::pane::PaneId::from(id)))
-                            .or_else(|| mux.iter_panes().into_iter().next());
-                        if let Some(pane) = target {
-                            if let Err(e) = pane.writer().write_all(input.as_bytes()) {
-                                log::debug!("kaku-remote: failed to write to pane: {}", e);
-                            }
-                        }
-                    }
-                }
-                Ok(ClientMsg::Scroll { .. }) => {}
-                Ok(ClientMsg::AiChat {
-                    conversation_id,
-                    content,
-                    attach_pane,
-                }) => {
-                    dispatch_ai_chat(
-                        conversation_id,
-                        content,
-                        attach_pane,
-                        &ai_tx,
-                        &cancel_handles,
-                        &in_flight,
-                    );
-                }
-                Ok(ClientMsg::AiCancel { conversation_id }) => {
-                    cancel_ai_conversation(&conversation_id, &cancel_handles);
-                }
-                Err(e) => log::debug!("kaku-tunnel: unknown message: {}", e),
-            },
-            Message::Close(_) => break,
-            _ => {}
-        }
-    }
-
-    fwd.abort();
-    Ok(())
+pub fn read_relay_status() -> Option<RelayStatus> {
+    let data = std::fs::read_to_string(relay_status_path()).ok()?;
+    serde_json::from_str(&data).ok()
 }
 
 // ── Entry point ───────────────────────────────────────────────────────────────
 
+/// The relay when `remote.tunnel_url` is empty. It lives here, not in the
+/// config crate, so builds without the web terminal do not carry it.
+const DEFAULT_RELAY: &str = "wss://r.kaku.fun";
+/// Where the page lives for the default relay: its own origin, apart from
+/// the relay, which only forwards ciphertext and redirects old links here.
+const DEFAULT_PAGE: &str = "https://t.kaku.fun";
+
+/// Whether the bridge is serving; it follows `remote.enabled` on reload.
+static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WEB_DIRTY: std::sync::OnceLock<web::WebDirty> = std::sync::OnceLock::new();
+/// This Kaku's hold on `remote.lock`, kept until it quits. flock locks
+/// belong to the open file, so opening it again in this process to turn
+/// remote access back on would conflict with this hold and wait on itself.
+static SOLE_LOCK: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+
+/// Called once at GUI startup. Remote access stays off until the user turns
+/// it on (`kaku remote` writes `remote.enabled`); the bridge then starts on
+/// that config reload, and stops, ending every web session, when it is
+/// turned off again.
 pub fn start() {
     // install_default() returns Err if a provider is already installed; that is fine.
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    let cfg = configuration();
-    if !cfg.remote.enabled {
+    WEB_DIRTY.get_or_init(|| {
+        let web_dirty: web::WebDirty = Arc::new(Mutex::new(HashMap::new()));
+        let web_dirty_for_sub = web_dirty.clone();
+        if let Some(mux) = Mux::try_get() {
+            mux.subscribe(move |notification| {
+                match notification {
+                    MuxNotification::PaneOutput(pane_id) => {
+                        web::notify_output(&web_dirty_for_sub, (*pane_id).into());
+                    }
+                    MuxNotification::AssignClipboard {
+                        pane_id,
+                        clipboard: Some(text),
+                        ..
+                    } => {
+                        web::publish_clipboard((*pane_id).into(), text.clone());
+                    }
+                    MuxNotification::Alert {
+                        pane_id,
+                        alert: wezterm_term::Alert::ToastNotification { title, body, .. },
+                    } => {
+                        web::publish_notification((*pane_id).into(), title.as_deref(), body);
+                    }
+                    MuxNotification::PaneRemoved(pane_id) => {
+                        web::pane_removed(&web_dirty_for_sub, (*pane_id).into());
+                        web::tabs_changed(true);
+                    }
+                    MuxNotification::PaneAdded(_)
+                    | MuxNotification::PaneFocused(_)
+                    | MuxNotification::TabAddedToWindow { .. }
+                    | MuxNotification::TabResized(_)
+                    | MuxNotification::WindowCreated(_)
+                    | MuxNotification::WindowRemoved(_)
+                    | MuxNotification::WindowInvalidated(_)
+                    | MuxNotification::WindowWorkspaceChanged(_) => web::tabs_changed(true),
+                    MuxNotification::TabTitleChanged { .. }
+                    | MuxNotification::WindowTitleChanged { .. } => web::tabs_changed(false),
+                    _ => {}
+                }
+                true
+            });
+        }
+        web_dirty
+    });
+
+    // Kept for the life of the process.
+    std::mem::forget(config::subscribe_to_config_reload(|| {
+        follow_config();
+        true
+    }));
+    follow_config();
+}
+
+/// Start the bridge if remote access is on and it is not running.
+fn follow_config() {
+    use std::sync::atomic::Ordering;
+    if !configuration().remote.enabled {
+        if !RUNNING.load(Ordering::SeqCst) {
+            // A state file left by an earlier run would tell `kaku remote`
+            // that sharing is on.
+            remove_state_unless_live_owner(&state_path());
+        }
         return;
     }
+    if !RUNNING.swap(true, Ordering::SeqCst) {
+        launch_when_sole();
+    }
+}
 
-    let port = cfg.remote.port;
-    let bind = cfg.remote.bind.clone();
-    let tunnel = cfg.remote.tunnel;
-    let tunnel_url = cfg.remote.tunnel_url.clone();
-    let token = get_or_init_token();
-
-    log::info!("kaku-remote: starting on {}:{} token={}", bind, port, token);
-
-    let pane_senders: PaneSenders = Arc::new(Mutex::new(HashMap::new()));
-    let senders_for_sub = pane_senders.clone();
-    let pane_throttle: PaneThrottle = Arc::new(Mutex::new(HashMap::new()));
-    let throttle_for_sub = pane_throttle.clone();
-
-    if let Some(mux) = Mux::try_get() {
-        mux.subscribe(move |notification| {
-            match notification {
-                MuxNotification::PaneOutput(pane_id) => {
-                    on_pane_output(
-                        (*pane_id).into(),
-                        senders_for_sub.clone(),
-                        throttle_for_sub.clone(),
-                    );
-                }
-                MuxNotification::PaneRemoved(pane_id) => {
-                    let id: usize = (*pane_id).into();
-                    senders_for_sub.lock().remove(&id);
-                    throttle_for_sub.lock().remove(&id);
-                }
-                _ => {}
+/// One Kaku per data directory serves remote access. A second one (a copy
+/// opened from a build folder, or `kaku start` starting another GUI) shares
+/// the identity, so it registered with the relay as the same Mac and took
+/// the browser over to its own terminals; it also overwrote the state file
+/// `kaku remote` reads. It now waits for the first to quit and takes over.
+fn launch_when_sole() {
+    let path = config::DATA_DIR.join("remote.lock");
+    match hold_sole_lock(&SOLE_LOCK, &path) {
+        Ok(true) => launch(),
+        Ok(false) => {
+            log::info!(
+                "kaku-remote: another Kaku serves remote access; this one takes over when it quits"
+            );
+            let spawned = std::thread::Builder::new()
+                .name("kaku-remote-wait".to_string())
+                .spawn(move || match wait_sole_lock(&path) {
+                    Ok(lock) => {
+                        let _ = SOLE_LOCK.set(lock);
+                        if configuration().remote.enabled {
+                            launch();
+                        } else {
+                            RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    }
+                    Err(e) => log::warn!("kaku-remote: {e:#}"),
+                });
+            if let Err(e) = spawned {
+                log::warn!("kaku-remote: cannot wait for remote access: {e}");
             }
-            true
-        });
+        }
+        Err(e) => {
+            // Without a lock file nothing can tell two copies apart; serve
+            // anyway rather than leave remote access off.
+            log::warn!("kaku-remote: {e:#}");
+            launch();
+        }
     }
+}
 
-    if tunnel {
-        start_tunnel(tunnel_url.clone());
+fn open_lock(path: &std::path::Path) -> anyhow::Result<std::fs::File> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).context("create data dir")?;
     }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .with_context(|| format!("open {}", path.display()))
+}
+
+/// Whether this process holds the lock, taking it when no other process
+/// does. Once taken it stays in `held`, so a later call reuses it.
+fn hold_sole_lock(
+    held: &std::sync::OnceLock<std::fs::File>,
+    path: &std::path::Path,
+) -> anyhow::Result<bool> {
+    if held.get().is_some() {
+        return Ok(true);
+    }
+    match try_sole_lock(path)? {
+        Some(file) => {
+            let _ = held.set(file);
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
+/// The lock if no other process holds it. It is released when the returned
+/// file closes, which the OS also does for a Kaku that crashed.
+fn try_sole_lock(path: &std::path::Path) -> anyhow::Result<Option<std::fs::File>> {
+    use std::os::unix::io::AsRawFd;
+    let file = open_lock(path)?;
+    // SAFETY: flock on a descriptor this function owns.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(Some(file));
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
+        Ok(None)
+    } else {
+        Err(err).context("lock remote access")
+    }
+}
+
+fn wait_sole_lock(path: &std::path::Path) -> anyhow::Result<std::fs::File> {
+    use std::os::unix::io::AsRawFd;
+    let file = open_lock(path)?;
+    loop {
+        // SAFETY: flock on a descriptor this function owns.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(file);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(err).context("wait for remote access");
+        }
+    }
+}
+
+/// Resolves once remote access is turned off.
+async fn turned_off() {
+    while configuration().remote.enabled {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+}
+
+fn launch() {
+    let cfg = configuration();
+    let port = cfg.remote.port;
+    let tunnel = cfg.remote.tunnel;
+    let tunnel_url = match cfg.remote.tunnel_url.trim() {
+        "" => DEFAULT_RELAY.to_string(),
+        url => url.to_string(),
+    };
+    let token = get_or_init_token();
+    let web_dirty = WEB_DIRTY.get().expect("start() sets it").clone();
+    // The status left by an earlier run (say "remote access is off") must
+    // not stand in for this one's first attempt.
+    let _ = std::fs::remove_file(relay_status_path());
+
+    log::info!("kaku-remote: starting on 127.0.0.1:{}", port);
 
     let tunnel_relay_opt: Option<String> = if tunnel { Some(tunnel_url) } else { None };
     std::thread::Builder::new()
@@ -1029,43 +622,290 @@ pub fn start() {
                 .build()
                 .expect("kaku-remote tokio runtime");
 
+            let relay_for_status = tunnel_relay_opt.clone();
             rt.block_on(async move {
-                let state = AppState { pane_senders };
-
-                let app = Router::new()
-                    .route("/api/config", get(route_config))
-                    .route("/api/panes", get(route_panes))
-                    .route("/qr", get(route_qr))
-                    .route("/ws/{pane_id}", get(route_ws))
-                    .with_state(state);
-
-                let addr: SocketAddr = match format!("{}:{}", bind, port).parse() {
-                    Ok(a) => a,
-                    Err(e) => {
-                        log::error!("kaku-remote: invalid bind address: {e}");
-                        return;
-                    }
-                };
-
-                log::info!("kaku-remote: listening on http://{}", addr);
-                write_state(port, token, tunnel_relay_opt.as_deref());
-
-                let listener = match tokio::net::TcpListener::bind(addr).await {
-                    Ok(l) => l,
-                    Err(e) => {
-                        log::error!("kaku-remote: failed to bind {addr}: {e}");
-                        return;
-                    }
-                };
-                if let Err(e) = axum::serve(
-                    listener,
-                    app.into_make_service_with_connect_info::<SocketAddr>(),
-                )
-                .await
-                {
-                    log::error!("kaku-remote: server error: {e}");
+                tokio::select! {
+                    _ = serve_all(port, token, tunnel_relay_opt, web_dirty) => {}
+                    _ = turned_off() => log::info!("kaku-remote: remote access turned off"),
                 }
             });
+            // Dropping the runtime ends the relay link and every session.
+            drop(rt);
+            remove_state_unless_live_owner(&state_path());
+            if let Some(relay) = relay_for_status {
+                record_relay_status(&relay, false, Some("remote access is off".into()));
+            }
+            RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+            // Turned back on while this one was stopping.
+            follow_config();
         })
         .expect("spawn kaku-remote thread");
 }
+
+/// Bind the local page's port, then record the state `kaku remote` reads.
+/// The token and port go into the state only once the port is Kaku's: with
+/// another app (another account, a sandboxed one) holding it, the printed
+/// link would hand that app the token and a page of its own to type into.
+/// Port 0 then says the local page is not served; the relay link still is.
+async fn bind_and_record(
+    path: &std::path::Path,
+    addr: SocketAddr,
+    token: &str,
+    tunnel_relay: Option<&str>,
+) -> Option<tokio::net::TcpListener> {
+    match tokio::net::TcpListener::bind(addr).await {
+        Ok(listener) => {
+            write_state_at(path, addr.port(), token, tunnel_relay);
+            Some(listener)
+        }
+        Err(e) => {
+            log::error!("kaku-remote: failed to bind {addr}: {e}");
+            write_state_at(path, 0, "", tunnel_relay);
+            None
+        }
+    }
+}
+
+async fn serve_all(
+    port: u16,
+    token: &'static str,
+    tunnel_relay_opt: Option<String>,
+    web_dirty: web::WebDirty,
+) {
+    if let Some(relay_url) = tunnel_relay_opt.clone() {
+        tokio::spawn(share::run(relay_url, web_dirty.clone()));
+    }
+
+    let app = Router::new()
+        .route("/", get(web::route_index))
+        .route("/assets/{name}", get(web::route_asset))
+        .route("/web/ws", get(web::route_ws))
+        .with_state(web_dirty)
+        .layer(axum::middleware::from_fn_with_state(port, require_own_host));
+
+    // The relay link does not depend on the local listener, so a busy port
+    // must not take it down with this task.
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+
+    let Some(listener) =
+        bind_and_record(&state_path(), addr, token, tunnel_relay_opt.as_deref()).await
+    else {
+        return std::future::pending().await;
+    };
+    log::info!("kaku-remote: listening on http://{}", addr);
+    // Keystrokes and frames are small writes; Nagle would hold one back
+    // until the previous is acknowledged, as the relay already avoids on its
+    // own sockets.
+    let listener = listener.tap_io(|tcp| {
+        let _ = tcp.set_nodelay(true);
+    });
+    if let Err(e) = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    {
+        log::error!("kaku-remote: server error: {e}");
+    }
+    std::future::pending().await
+}
+
+#[cfg(test)]
+mod relay_status_tests {
+    use super::*;
+
+    /// Another app on the port must not be handed the token in the link
+    /// `kaku remote` prints.
+    #[tokio::test]
+    async fn a_port_held_by_another_app_keeps_the_token_out_of_the_state() {
+        let squatter = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = squatter.local_addr().unwrap();
+        let path =
+            std::env::temp_dir().join(format!("kaku-remote-squat-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        assert!(bind_and_record(&path, addr, "secret-token", Some("wss://relay"))
+            .await
+            .is_none());
+        let state: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(state["port"], 0);
+        assert_eq!(state["token"], "");
+        assert_eq!(state["tunnel_relay"], "wss://relay");
+        drop(squatter);
+        // Free, the port and token are recorded.
+        assert!(bind_and_record(&path, addr, "secret-token", None)
+            .await
+            .is_some());
+        let state: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(state["port"], addr.port());
+        assert_eq!(state["token"], "secret-token");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn only_one_kaku_per_data_dir_serves_remote_access() {
+        let dir = std::env::temp_dir().join(format!("kaku-remote-lock-{}", std::process::id()));
+        let path = dir.join("remote.lock");
+        let first = try_sole_lock(&path)
+            .unwrap()
+            .expect("the first copy serves");
+        // flock locks belong to the open file, so a second open in this
+        // process stands in for a second Kaku.
+        assert!(try_sole_lock(&path).unwrap().is_none());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiting = path.clone();
+        std::thread::spawn(move || tx.send(wait_sole_lock(&waiting).is_ok()).unwrap());
+        assert!(rx
+            .recv_timeout(std::time::Duration::from_millis(200))
+            .is_err());
+        drop(first);
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_kaku_with_remote_off_leaves_a_running_kakus_state_file() {
+        let dir = std::env::temp_dir().join(format!("kaku-remote-state-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("kaku-remote.json");
+        let write = |pid: Option<u32>| {
+            let mut state = serde_json::json!({"port": 9988, "token": "t"});
+            if let Some(pid) = pid {
+                state["pid"] = pid.into();
+            }
+            std::fs::write(&path, state.to_string()).unwrap();
+        };
+
+        // Another Kaku that is still running keeps its file.
+        let mut serving = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        write(Some(serving.id()));
+        remove_state_unless_live_owner(&path);
+        assert!(path.exists(), "a running Kaku lost its state file");
+
+        // Once it has exited, the file is stale.
+        serving.kill().unwrap();
+        serving.wait().unwrap();
+        remove_state_unless_live_owner(&path);
+        assert!(!path.exists());
+
+        // This Kaku removes its own file, and so does one written before
+        // the file recorded a pid.
+        write(Some(std::process::id()));
+        remove_state_unless_live_owner(&path);
+        assert!(!path.exists());
+        write(None);
+        remove_state_unless_live_owner(&path);
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn turning_remote_access_back_on_reuses_this_kakus_lock() {
+        let dir = std::env::temp_dir().join(format!("kaku-remote-relock-{}", std::process::id()));
+        let path = dir.join("remote.lock");
+        let held = std::sync::OnceLock::new();
+        assert!(hold_sole_lock(&held, &path).unwrap());
+        // Off and on again in the same Kaku: it must not wait on itself.
+        assert!(hold_sole_lock(&held, &path).unwrap());
+        // Another Kaku still waits.
+        let other = std::sync::OnceLock::new();
+        assert!(!hold_sole_lock(&other, &path).unwrap());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_link_failing_over_and_over_reads_as_down_since_it_fell() {
+        let up = next_relay_status(None, "wss://r", true, None, 100, 7);
+        assert_eq!(up.since, 100);
+        let down = next_relay_status(Some(&up), "wss://r", false, Some("reset".into()), 200, 7);
+        assert_eq!((down.since, down.last_error.as_str()), (200, "reset"));
+        let still_down = next_relay_status(
+            Some(&down),
+            "wss://r",
+            false,
+            Some("timed out".into()),
+            230,
+            7,
+        );
+        assert_eq!(
+            (still_down.since, still_down.last_error.as_str()),
+            (200, "timed out")
+        );
+        // A new Kaku, or another relay, starts its own clock.
+        assert_eq!(
+            next_relay_status(Some(&down), "wss://r", false, None, 300, 8).since,
+            300
+        );
+        assert_eq!(
+            next_relay_status(Some(&down), "wss://x", false, None, 300, 7).since,
+            300
+        );
+    }
+
+    #[test]
+    fn an_access_code_refusal_is_told_apart() {
+        let refused = |why: &str| {
+            next_relay_status(
+                None,
+                "wss://r",
+                false,
+                Some(format!("relay refused this Mac (401 Unauthorized): {why}")),
+                1,
+                7,
+            )
+        };
+        assert!(refused("access code required").needs_access_code());
+        assert!(refused("wrong access code").needs_access_code());
+        assert!(!refused("registration token refused").needs_access_code());
+        assert!(!next_relay_status(None, "wss://r", true, None, 1, 7).needs_access_code());
+        // Every attempt is stamped, even one that changes nothing else.
+        let again = next_relay_status(
+            Some(&refused("wrong access code")),
+            "wss://r",
+            false,
+            Some("x".into()),
+            9,
+            7,
+        );
+        assert_eq!(again.checked, 9);
+    }
+
+    #[test]
+    fn only_a_running_writer_makes_the_status_current() {
+        let mine = next_relay_status(None, "wss://r", true, None, 0, std::process::id());
+        assert!(mine.is_current());
+        let gone = RelayStatus { pid: 0, ..mine };
+        assert!(!gone.is_current());
+    }
+}
+
+#[cfg(test)]
+mod host_guard_tests {
+    use super::*;
+
+    #[test]
+    fn only_loopback_names_are_accepted() {
+        let ok = |host: &str| host_allowed(host, 9988);
+        assert!(ok("127.0.0.1:9988"));
+        assert!(ok("localhost:9988"));
+        assert!(ok("[::1]:9988"));
+        // A rebound name, another port, a LAN address, a missing header.
+        assert!(!ok("evil.example:9988"));
+        assert!(!ok("127.0.0.1:9989"));
+        assert!(!ok("192.168.1.5:9988"));
+        assert!(!ok(""));
+    }
+
+    #[test]
+    fn secrets_compare_whole() {
+        assert!(same_secret("abc123", "abc123"));
+        assert!(!same_secret("abc124", "abc123"));
+        assert!(!same_secret("abc12", "abc123"));
+        assert!(!same_secret("", "abc123"));
+    }
+}
+

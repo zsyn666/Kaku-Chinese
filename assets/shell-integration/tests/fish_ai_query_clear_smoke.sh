@@ -38,9 +38,17 @@ if [[ "$setup_status" -ne 0 ]]; then
   fail "setup_fish.sh failed with exit $setup_status"
 fi
 
+# Bash expands backticks and $(...) in an unquoted heredoc while generating the
+# fish files, so an unescaped one runs as a command and setup still exits 0
+# (the zsh form of this was #450).
+if grep -Fq ": command not found" <<<"$setup_out"; then
+  echo "$setup_out" >&2
+  fail "setup_fish.sh ran a command while generating its files"
+fi
+
 kaku_fish="$HOME/.config/kaku/fish/kaku.fish"
 [[ -f "$kaku_fish" ]] || fail "managed init file not created at $kaku_fish"
-grep -Fq 'if set -q TERM_PROGRAM; and test "$TERM_PROGRAM" = "Kaku"; and command -q starship' \
+grep -Fq 'if begin; test $_kaku_in_kaku = 1; or set -q KAKU_PROMPT_EVERYWHERE; end; and command -q starship' \
   "$kaku_fish" \
   || fail "generated kaku.fish did not preserve the runtime Kaku session guard"
 grep -Fq 'set -l capability_file "$HOME/.config/kaku/ai_inline_capability"' \
@@ -49,6 +57,32 @@ grep -Fq 'set -l capability_file "$HOME/.config/kaku/ai_inline_capability"' \
 
 if command -v fish >/dev/null 2>&1; then
   fish_bin="$(command -v fish)"
+  mouse_reset="$(env HOME="$HOME" TERM_PROGRAM=Kaku "$fish_bin" --no-config -c '
+    source "$HOME/.config/kaku/fish/kaku.fish" >/dev/null
+    __kaku_semantic_precmd
+  ')"
+  [[ "$mouse_reset" == $'\e[?1000;1002;1003;1004;1005;1006;1007;1016l\e[?25h\e]133;A\a' ]] \
+    || fail "prompt did not reset stale mouse/focus reporting and show the cursor before its marker"
+
+  command_status="$(env HOME="$HOME" TERM_PROGRAM=Kaku "$fish_bin" --no-config -c '
+    source "$HOME/.config/kaku/fish/kaku.fish" >/dev/null
+    false
+    emit fish_postexec false
+  ')"
+  # Through the event, as an interactive fish fires it: the handler has to be
+  # registered for fish_postexec and see the command's status there.
+  [[ "$command_status" == $'\e]133;D;1\a' ]] \
+    || fail "a finished command did not report its exit status through fish_postexec"
+
+  outside_reset="$(env HOME="$HOME" TERM_PROGRAM=Apple_Terminal "$fish_bin" --no-config -c '
+    source "$HOME/.config/kaku/fish/kaku.fish" >/dev/null
+    set -gx TMUX ""
+    set -gx KAKU_SESSION 1
+    __kaku_semantic_precmd
+  ')"
+  [[ "$outside_reset" == $'\e]133;A\a' ]] \
+    || fail "mouse hook changed a different terminal"
+
   starship_stub_dir="$tmp_dir/starship-bin"
   starship_marker="$tmp_dir/starship-initialized"
   mkdir -p "$starship_stub_dir"
@@ -90,7 +124,7 @@ function_body="$(
   ' "$kaku_fish"
 )"
 
-[[ "$function_body" == *'if __kaku_set_ai_user_var kaku_ai_query "[mode:$mode] $query"'* ]] \
+[[ "$function_body" == *'if __kaku_set_ai_user_var kaku_ai_query ""; and __kaku_set_ai_user_var kaku_ai_query "[mode:$mode] $query"'* ]] \
   || fail "kaku_ai_query user var is missing or not mode-tagged"
 [[ "$function_body" == *'commandline -r ""'* ]] \
   || fail "submitted # query buffer is not cleared"
@@ -98,7 +132,7 @@ function_body="$(
 sequence_ok="$(
   awk '
     /^function __kaku_ai_query_execute$/ { in_fn = 1 }
-    in_fn && /if __kaku_set_ai_user_var kaku_ai_query "\[mode:\$mode\] \$query"/ { saw_user_var = 1 }
+    in_fn && /if __kaku_set_ai_user_var kaku_ai_query ""; and __kaku_set_ai_user_var kaku_ai_query "\[mode:\$mode\] \$query"/ { saw_user_var = 1 }
     in_fn && saw_user_var && /commandline -r ""/ { saw_clear = 1 }
     in_fn && saw_clear && /commandline -f repaint/ { print "ok"; exit }
     in_fn && /^end$/ { exit }

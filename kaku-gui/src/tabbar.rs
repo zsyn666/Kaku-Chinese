@@ -20,6 +20,11 @@ use window::{IntegratedTitleButton, IntegratedTitleButtonAlignment, IntegratedTi
 pub struct TabBarState {
     line: Line,
     items: Vec<TabEntry>,
+    /// Touch Mode close buttons: (tab index, active, first cell, cells),
+    /// drawn over blank cells kept at the end of each tab.
+    close_slots: Vec<(usize, bool, usize, usize)>,
+    /// The bar's own background, which fills the cells a dragged tab leaves.
+    background: CellAttributes,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +49,19 @@ pub struct TabEntry {
 #[derive(Clone, Debug)]
 struct TitleText {
     items: Vec<FormatItem>,
+}
+
+/// The visible text of a tab title, without colors or attributes.
+#[cfg(feature = "remote")]
+fn title_plain_text(title: &TitleText) -> String {
+    title
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            FormatItem::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug)]
@@ -88,6 +106,30 @@ fn has_format_tab_title_callback(lua: &mlua::Lua) -> mlua::Result<bool> {
     Ok(matches!(tbl, mlua::Value::Table(_)))
 }
 
+/// The title a fresh terminal reports before any program sets one through
+/// OSC 0/2 (`term/src/terminalstate/mod.rs`). It is a placeholder, not a title
+/// an application chose, so `tab_title_use_pane_title` must fall through it.
+pub(crate) const DEFAULT_PANE_TITLE: &str = "kaku";
+
+/// The pane title an application set through OSC 0/2, when the user opted into
+/// showing it with `tab_title_use_pane_title`.
+fn app_pane_title<'a>(config: &ConfigHandle, pane: &'a PaneInformation) -> Option<&'a str> {
+    (config.tab_title_use_pane_title && !pane.title.is_empty() && pane.title != DEFAULT_PANE_TITLE)
+        .then_some(pane.title.as_str())
+}
+
+fn ssh_destination_for_default_title(
+    tab: &TabInformation,
+    config: &ConfigHandle,
+) -> Option<String> {
+    let pane = tab.active_pane.as_ref()?;
+    if tab.tab_title.is_empty() && app_pane_title(config, pane).is_none() {
+        ssh_destination_for_pane(pane)
+    } else {
+        None
+    }
+}
+
 fn call_format_tab_titles_batch_with_lua(
     lua: &mlua::Lua,
     tab_info: &[TabInformation],
@@ -107,12 +149,10 @@ fn call_format_tab_titles_batch_with_lua(
 
     let mut results = Vec::with_capacity(n);
     for tab in tab_info {
-        // SSH tabs skip Lua; caller will use build_default_title fallback.
-        if let Some(pane) = &tab.active_pane {
-            if tab.tab_title.is_empty() && ssh_destination_for_pane(pane).is_some() {
-                results.push(None);
-                continue;
-            }
+        // Default SSH titles skip Lua unless pane titles are enabled.
+        if ssh_destination_for_default_title(tab, config).is_some() {
+            results.push(None);
+            continue;
         }
 
         let result = config::lua::emit_sync_callback(
@@ -147,7 +187,7 @@ fn call_format_tab_titles_batch_with_lua(
 
 /// Calls format-tab-title for all tabs in a single Lua scope, serializing
 /// Config, tabs, and panes sequences only once instead of once per tab.
-/// Returns None for SSH tabs (which skip Lua) or when no callback is registered.
+/// Returns None for default SSH titles or when no callback is registered.
 fn call_format_tab_titles_batch(
     tab_info: &[TabInformation],
     pane_info: &[PaneInformation],
@@ -322,12 +362,13 @@ fn compute_tab_title_from_precomputed(
     config: &ConfigHandle,
     precomputed: Option<TitleText>,
 ) -> TitleText {
-    if let Some(pane) = &tab.active_pane {
-        if tab.tab_title.is_empty() {
-            if let Some(ssh_host) = ssh_destination_for_pane(pane) {
-                return build_default_title(tab, config, &ssh_title(&ssh_host), false, true);
-            }
+    if let Some(ssh_host) = ssh_destination_for_default_title(tab, config) {
+        // This path skips the bundled formatter, so add its `N:` index here.
+        let mut title = ssh_title(&ssh_host);
+        if config.show_tab_index_in_tab_bar {
+            title = format!("{}:{title}", tab_display_index(tab, config));
         }
+        return build_default_title(tab, config, &title, false, true);
     }
     match precomputed {
         Some(title) => title,
@@ -335,6 +376,8 @@ fn compute_tab_title_from_precomputed(
             if let Some(pane) = &tab.active_pane {
                 let title = if !tab.tab_title.is_empty() {
                     tab.tab_title.clone()
+                } else if let Some(app_title) = app_pane_title(config, pane) {
+                    app_title.to_string()
                 } else if let Some(multi) =
                     tab_multi_pane_title(tab.tab_id, config.tab_title_show_foreground_process)
                 {
@@ -384,7 +427,11 @@ pub fn compute_tab_plain_title(tab: &TabInformation) -> String {
     }
 
     if let Some(pane) = &tab.active_pane {
-        let include_foreground_process = config::configuration().tab_title_show_foreground_process;
+        let config = config::configuration();
+        if let Some(app_title) = app_pane_title(&config, pane) {
+            return app_title.to_string();
+        }
+        let include_foreground_process = config.tab_title_show_foreground_process;
         return choose_plain_tab_title(
             ssh_destination_for_pane(pane),
             tab_multi_pane_title(tab.tab_id, include_foreground_process),
@@ -407,9 +454,16 @@ pub(crate) fn compute_pane_plain_title(
     pane: &PaneInformation,
     include_foreground_process: bool,
 ) -> String {
+    if let Some(app_title) = app_pane_title(&config::configuration(), pane) {
+        return app_title.to_string();
+    }
     ssh_destination_for_pane(pane)
         .or_else(|| pane_context_title(pane, include_foreground_process))
         .unwrap_or_else(|| pane.title.clone())
+}
+
+fn tab_display_index(tab: &TabInformation, config: &ConfigHandle) -> usize {
+    tab.tab_index + usize::from(!config.tab_and_split_indices_are_zero_based)
 }
 
 fn build_default_title(
@@ -425,15 +479,7 @@ fn build_default_title(
 
     let classic_spacing = if config.use_fancy_tab_bar { "" } else { " " };
     if with_tab_index && config.show_tab_index_in_tab_bar {
-        let index = format!(
-            "{classic_spacing}{}: ",
-            tab.tab_index
-                + if config.tab_and_split_indices_are_zero_based {
-                    0
-                } else {
-                    1
-                }
-        );
+        let index = format!("{classic_spacing}{}: ", tab_display_index(tab, config));
         len += unicode_column_width(&index, None);
         items.push(FormatItem::Text(index));
         title = format!("{}{classic_spacing}", title);
@@ -737,6 +783,37 @@ fn foreground_process_title(pane: &dyn mux::pane::Pane) -> Option<String> {
     process_title_from_program(&proc_name)
 }
 
+/// Whether the pane's foreground program is an AI agent CLI (Claude Code,
+/// Codex): its last full-screen view is the conversation, worth keeping
+/// across a restart, unlike vim or htop.
+pub(crate) fn foreground_is_agent_cli(pane: &dyn mux::pane::Pane) -> bool {
+    foreground_agent_cli(pane).is_some_and(|program| matches!(program, "claude" | "codex"))
+}
+
+/// The agent and topic the window's top right would show for this tab's
+/// active pane, for the browser's tab bar.
+#[cfg(feature = "remote")]
+fn tab_agent_title(tab: &TabInformation) -> Option<(&'static str, String, bool)> {
+    use crate::termwindow::render::agent_title::{agent_topic, pane_shows_topic};
+    let pane = Mux::try_get()?.get_pane(tab.active_pane.as_ref()?.pane_id)?;
+    let program = foreground_agent_cli(&*pane)?;
+    let topic = agent_topic(program, &pane.get_title());
+    let on_screen = pane_shows_topic(&*pane, &topic);
+    Some((program, topic, on_screen))
+}
+
+/// The AI agent CLI running in the pane's foreground, by program name.
+pub(crate) fn foreground_agent_cli(pane: &dyn mux::pane::Pane) -> Option<&'static str> {
+    let title = foreground_process_title(pane)?;
+    match title.split_whitespace().next()? {
+        "claude" => Some("claude"),
+        "codex" => Some("codex"),
+        "kimi" => Some("kimi"),
+        "pi" => Some("pi"),
+        _ => None,
+    }
+}
+
 fn foreground_process_title_for_pane_info(pane: &PaneInformation) -> Option<String> {
     if let Some(prog) = pane.user_vars.get("WEZTERM_PROG") {
         return if prog.is_empty() {
@@ -792,6 +869,33 @@ fn is_tab_hover(mouse_x: Option<usize>, x: usize, tab_title_len: usize) -> bool 
 /// budget that governs the "tab gets cut off / squeezed to nothing" class of
 /// layout bugs. Returns `usize::MAX` when no per-tab cap applies (the fancy
 /// bar lays itself out and is never truncated here).
+/// Cells kept at the end of each tab for the Touch Mode close button.
+const CLOSE_BUTTON_CELLS: usize = 2;
+/// Cells a top bar leaves free at its start for the native traffic lights.
+const NATIVE_TITLE_BUTTONS_CELLS: usize = 10;
+
+/// Cells the hide, maximize and close buttons that Kaku draws in the tab
+/// bar take, at their wider hover form.
+fn drawn_title_buttons_cells(config: &ConfigHandle) -> usize {
+    let len = |plain: &str, hover: &str| {
+        parse_status_text(plain, CellAttributes::default())
+            .len()
+            .max(parse_status_text(hover, CellAttributes::default()).len())
+    };
+    let style = &config.tab_bar_style;
+    config
+        .integrated_title_buttons
+        .iter()
+        .map(|button| match button {
+            IntegratedTitleButton::Hide => len(&style.window_hide, &style.window_hide_hover),
+            IntegratedTitleButton::Maximize => {
+                len(&style.window_maximize, &style.window_maximize_hover)
+            }
+            IntegratedTitleButton::Close => len(&style.window_close, &style.window_close_hover),
+        })
+        .sum()
+}
+
 fn tab_width_budget(
     title_width: usize,
     controls_width: usize,
@@ -824,6 +928,8 @@ impl TabBarState {
                 x: 1,
                 width: 1,
             }],
+            close_slots: vec![],
+            background: CellAttributes::blank(),
         }
     }
 
@@ -937,6 +1043,7 @@ impl TabBarState {
         config: &ConfigHandle,
         left_status: &str,
         right_status: &str,
+        close_buttons: bool,
     ) -> Self {
         let colors = colors.cloned().unwrap_or_else(TabBarColors::default);
 
@@ -994,9 +1101,43 @@ impl TabBarState {
         } else {
             0
         };
+        // Touch Mode keeps cells at the end of every tab for a drawn close
+        // button; the retro bar has no hover to reveal one.
+        let close_cells = if close_buttons && !config.use_fancy_tab_bar {
+            CLOSE_BUTTON_CELLS
+        } else {
+            0
+        };
+        // A top bar starts after the space it keeps for the native traffic
+        // lights and after the left status, so tabs get only what is left;
+        // otherwise a narrow window pushes the last tab and the new-tab
+        // button past its right edge.
+        let native_buttons_cells = if use_integrated_title_buttons
+            && config.integrated_title_button_style == IntegratedTitleButtonStyle::MacOsNative
+            && !config.use_fancy_tab_bar
+            && !config.tab_bar_at_bottom
+            && !is_fullscreen
+        {
+            NATIVE_TITLE_BUTTONS_CELLS
+        } else {
+            0
+        };
+        // Title buttons Kaku draws itself sit on the same row at either end.
+        let drawn_buttons_cells = if use_integrated_title_buttons
+            && config.integrated_title_button_style != IntegratedTitleButtonStyle::MacOsNative
+        {
+            drawn_title_buttons_cells(config)
+        } else {
+            0
+        };
+        let left_status_cells = parse_status_text(left_status, CellAttributes::default()).len();
         let tab_width_max = tab_width_budget(
             title_width,
-            controls_width,
+            controls_width
+                + close_cells * number_of_tabs
+                + native_buttons_cells
+                + drawn_buttons_cells
+                + left_status_cells,
             number_of_tabs,
             config.tab_max_width,
             config.use_fancy_tab_bar,
@@ -1011,6 +1152,7 @@ impl TabBarState {
 
         let mut x = 0;
         let mut items = vec![];
+        let mut close_slots = vec![];
 
         let black_cell = Cell::blank_with_attrs(
             CellAttributes::default()
@@ -1018,16 +1160,9 @@ impl TabBarState {
                 .clone(),
         );
 
-        if use_integrated_title_buttons
-            && config.integrated_title_button_style == IntegratedTitleButtonStyle::MacOsNative
-            && !config.use_fancy_tab_bar
-            && !config.tab_bar_at_bottom
-            && !is_fullscreen
-        {
-            for _ in 0..10_usize {
-                line.insert_cell(0, black_cell.clone(), title_width, SEQ_ZERO);
-                x += 1;
-            }
+        for _ in 0..native_buttons_cells {
+            line.insert_cell(0, black_cell.clone(), title_width, SEQ_ZERO);
+            x += 1;
         }
 
         if use_integrated_title_buttons
@@ -1062,6 +1197,16 @@ impl TabBarState {
         } else {
             BatchTabTitles::without_callback(0)
         };
+        // The page's tab bar scrolls, so it gets titles cut at
+        // `tab_max_width`, not at this window's share per tab: eleven tabs in
+        // one window sent every title to the page as "www/m…".
+        #[cfg(feature = "remote")]
+        let remote_titles = (config.remote.enabled
+            && precomputed_titles.callback_present
+            && tab_title_max_width_for_callback < config.tab_max_width)
+            .then(|| {
+                call_format_tab_titles_batch(tab_info, pane_info, config, config.tab_max_width)
+            });
 
         for tab_idx in 0..number_of_tabs {
             let active = tab_idx == active_tab_no;
@@ -1073,6 +1218,33 @@ impl TabBarState {
 
             let mut tab_title =
                 compute_tab_title_from_precomputed(&tab_info[tab_idx], config, precomputed.clone());
+            #[cfg(feature = "remote")]
+            {
+                let remote_title = remote_titles.as_ref().map(|batch| {
+                    compute_tab_title_from_precomputed(
+                        &tab_info[tab_idx],
+                        config,
+                        batch.titles.get(tab_idx).and_then(|t| t.clone()),
+                    )
+                });
+                kaku_remote::publish_tab_title(
+                    tab_info[tab_idx].tab_id.into(),
+                    &title_plain_text(remote_title.as_ref().unwrap_or(&tab_title)),
+                );
+            }
+            #[cfg(feature = "remote")]
+            {
+                let agent = config
+                    .show_agent_title
+                    .then(|| tab_agent_title(&tab_info[tab_idx]))
+                    .flatten();
+                kaku_remote::publish_agent_title(
+                    tab_info[tab_idx].tab_id.into(),
+                    agent
+                        .as_ref()
+                        .map(|(program, topic, on_screen)| (*program, topic.as_str(), *on_screen)),
+                );
+            }
             let mut cell_attrs = if active {
                 &active_cell_attrs
             } else {
@@ -1099,16 +1271,9 @@ impl TabBarState {
             if hover {
                 // The normal callback may return nil to opt into the default
                 // title while still customizing the hover state.
-                // SSH tabs skip Lua entirely: compute_tab_title_from_precomputed
-                // returns the SSH default title regardless of hover_precomputed.
-                let is_ssh_tab = tab_info[tab_idx]
-                    .active_pane
-                    .as_ref()
-                    .map(|p| {
-                        tab_info[tab_idx].tab_title.is_empty()
-                            && ssh_destination_for_pane(p).is_some()
-                    })
-                    .unwrap_or(false);
+                // Use the same SSH fallback policy as the normal title.
+                let is_ssh_tab =
+                    ssh_destination_for_default_title(&tab_info[tab_idx], config).is_some();
                 let hover_precomputed = if precomputed_titles.callback_present && !is_ssh_tab {
                     call_format_tab_title_hover(
                         &tab_info[tab_idx],
@@ -1145,6 +1310,19 @@ impl TabBarState {
                 width = tab_line.len();
             }
             let title = tab_line.clone();
+            if close_cells > 0 {
+                close_slots.push((tab_idx, active, tab_start_idx + width, close_cells));
+                for _ in 0..close_cells {
+                    let end = tab_line.len();
+                    tab_line.insert_cell(
+                        end,
+                        Cell::blank_with_attrs(cell_attrs.clone()),
+                        end + 1,
+                        SEQ_ZERO,
+                    );
+                }
+                width += close_cells;
+            }
 
             items.push(TabEntry {
                 item: TabBarItem::Tab { tab_idx, active },
@@ -1185,46 +1363,7 @@ impl TabBarState {
             && config.integrated_title_button_style != IntegratedTitleButtonStyle::MacOsNative
             && config.integrated_title_button_alignment == IntegratedTitleButtonAlignment::Right
         {
-            let window_hide =
-                parse_status_text(&config.tab_bar_style.window_hide, CellAttributes::default());
-            let window_hide_hover = parse_status_text(
-                &config.tab_bar_style.window_hide_hover,
-                CellAttributes::default(),
-            );
-
-            let window_maximize = parse_status_text(
-                &config.tab_bar_style.window_maximize,
-                CellAttributes::default(),
-            );
-            let window_maximize_hover = parse_status_text(
-                &config.tab_bar_style.window_maximize_hover,
-                CellAttributes::default(),
-            );
-            let window_close = parse_status_text(
-                &config.tab_bar_style.window_close,
-                CellAttributes::default(),
-            );
-            let window_close_hover = parse_status_text(
-                &config.tab_bar_style.window_close_hover,
-                CellAttributes::default(),
-            );
-
-            let hide_len = window_hide.len().max(window_hide_hover.len());
-            let maximize_len = window_maximize.len().max(window_maximize_hover.len());
-            let close_len = window_close.len().max(window_close_hover.len());
-
-            let mut width_to_reserve = 0;
-            for button in &config.integrated_title_buttons {
-                use IntegratedTitleButton as Button;
-                let button_len = match button {
-                    Button::Hide => hide_len,
-                    Button::Maximize => maximize_len,
-                    Button::Close => close_len,
-                };
-                width_to_reserve += button_len;
-            }
-
-            title_width.saturating_sub(width_to_reserve)
+            title_width.saturating_sub(drawn_title_buttons_cells(config))
         } else {
             title_width
         };
@@ -1258,7 +1397,12 @@ impl TabBarState {
             Self::integrated_title_buttons(mouse_x, &mut x, config, &mut items, &mut line, &colors);
         }
 
-        Self { line, items }
+        Self {
+            line,
+            items,
+            close_slots,
+            background: black_cell.attrs().clone(),
+        }
     }
 
     pub fn compute_ui_items(&self, y: usize, cell_height: usize, cell_width: usize) -> Vec<UIItem> {
@@ -1273,8 +1417,49 @@ impl TabBarState {
                 item_type: UIItemType::TabBar(entry.item),
             });
         }
+        // Last, so hit testing (which searches from the end) finds the close
+        // button before the tab under it.
+        for &(tab_idx, _, x, cells) in self.close_slots.iter() {
+            items.push(UIItem {
+                x: x * cell_width,
+                width: cells * cell_width,
+                y,
+                height: cell_height,
+                item_type: UIItemType::CloseTab(tab_idx),
+            });
+        }
 
         items
+    }
+
+    /// Splits the bar for a tab drag: the bar with each lifted tab's cells
+    /// filled with the bar background, and each lifted tab as (tab index,
+    /// first cell, its cells), so those tabs can be drawn at pixel offsets
+    /// above the bar instead of on its cell grid.
+    pub fn lift_tabs(&self, lifted: impl Fn(usize) -> bool) -> (Line, Vec<(usize, usize, Line)>) {
+        let mut base = self.line.clone();
+        let blank = Cell::blank_with_attrs(self.background.clone());
+        let mut tabs = vec![];
+        for entry in self.items.iter() {
+            let TabBarItem::Tab { tab_idx, .. } = entry.item else {
+                continue;
+            };
+            let end = (entry.x + entry.width).min(base.len());
+            if !lifted(tab_idx) || entry.x >= end {
+                continue;
+            }
+            tabs.push((tab_idx, entry.x, self.line.columns_as_line(entry.x..end)));
+            // Not fill_range: it prunes trailing blanks, shortening the bar.
+            for col in entry.x..end {
+                base.set_cell(col, blank.clone(), SEQ_ZERO);
+            }
+        }
+        (base, tabs)
+    }
+
+    /// Touch Mode close buttons as (tab index, active, first cell, cells).
+    pub fn close_slots(&self) -> &[(usize, bool, usize, usize)] {
+        &self.close_slots
     }
 }
 
@@ -1384,8 +1569,146 @@ pub fn parse_status_text(text: &str, default_cell: CellAttributes) -> Line {
 }
 
 #[cfg(test)]
-mod test {
+pub(crate) mod test {
     use super::*;
+
+    /// Held by every test that sets, clears or replaces the process-wide
+    /// configuration or its file override, so cargo's parallel runner cannot
+    /// swap one test's config out in the middle of another (a reload here
+    /// turned the tab index off under the SSH title test).
+    pub(crate) static CONFIG_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+    #[test]
+    fn lifting_a_dragged_tab_leaves_bar_background_and_keeps_its_cells() {
+        let background = CellAttributes::default()
+            .set_background(ColorSpec::PaletteIndex(4))
+            .clone();
+        let tab = |tab_idx, x, width| TabEntry {
+            item: TabBarItem::Tab {
+                tab_idx,
+                active: tab_idx == 1,
+            },
+            title: Line::from_text(" ", &CellAttributes::blank(), SEQ_ZERO, None),
+            progress: Progress::None,
+            x,
+            width,
+        };
+        let bar = TabBarState {
+            line: Line::from_text("[aa][bbb][c] ", &CellAttributes::blank(), SEQ_ZERO, None),
+            items: vec![tab(0, 0, 4), tab(1, 4, 5), tab(2, 9, 3)],
+            close_slots: vec![],
+            background: background.clone(),
+        };
+
+        let (base, lifted) = bar.lift_tabs(|idx| idx == 1);
+        assert_eq!(base.len(), bar.line().len());
+        assert_eq!(base.as_str(), "[aa]     [c] ");
+        for col in 4..9 {
+            assert_eq!(base.get_cell(col).unwrap().attrs(), &background);
+        }
+        assert_eq!(lifted.len(), 1);
+        let (tab_idx, x, cells) = &lifted[0];
+        assert_eq!((*tab_idx, *x), (1, 4));
+        assert_eq!(cells.as_str(), "[bbb]");
+
+        // Nothing lifted: the bar is drawn exactly as built.
+        let (base, lifted) = bar.lift_tabs(|_| false);
+        assert_eq!(&base, bar.line());
+        assert!(lifted.is_empty());
+    }
+
+    #[test]
+    fn ssh_pane_titles_keep_the_formatter_on_hover() -> anyhow::Result<()> {
+        let _config = CONFIG_TEST_LOCK.lock();
+        config::designate_this_as_the_main_thread();
+        let config_file = tempfile::NamedTempFile::new()?;
+        let mut tab = make_tab(0, 0, false, "");
+        let mut user_vars = std::collections::HashMap::new();
+        user_vars.insert("WEZTERM_PROG".to_string(), "ssh test-host".to_string());
+        let pane = PaneInformation {
+            pane_id: 10000.into(),
+            pane_index: 0,
+            is_active: true,
+            is_zoomed: false,
+            has_unseen_output: false,
+            left: 0,
+            top: 0,
+            width: 80,
+            height: 24,
+            pixel_width: 0,
+            pixel_height: 0,
+            title: "application-title".to_string(),
+            user_vars,
+            progress: Progress::None,
+        };
+        // The second write would wake the config watcher, whose reload 100ms
+        // later supersedes ours if ours is still loading on a slow runner,
+        // and the assertion then reads the first file's value.
+        for enabled in [false, true] {
+            std::fs::write(
+                config_file.path(),
+                format!(
+                    r#"
+local wezterm = require 'wezterm'
+wezterm.on('format-tab-title', function() return ' Lua title ' end)
+return {{ use_fancy_tab_bar = false, show_new_tab_button_in_tab_bar = false,
+          show_tab_index_in_tab_bar = true,
+          automatically_reload_config = false, tab_title_use_pane_title = {} }}
+"#,
+                    enabled
+                ),
+            )?;
+            config::set_config_file_override(config_file.path());
+            config::reload();
+            let config = config::configuration_result()?;
+            assert_eq!(config.tab_title_use_pane_title, enabled);
+            // The second title is the terminal default: no program has set one
+            // yet, so the opt-in has nothing to show and SSH stays in charge (#566).
+            for (pane_title, app_title_set) in
+                [("application-title", true), (DEFAULT_PANE_TITLE, false)]
+            {
+                let mut pane = pane.clone();
+                pane.title = pane_title.to_string();
+                tab.active_pane = Some(pane.clone());
+                let tabs = [tab.clone()];
+                let panes = [pane.clone()];
+                let normal =
+                    TabBarState::new(80, None, &tabs, &panes, false, None, &config, "", "", false);
+                let normal_tab = normal
+                    .items
+                    .iter()
+                    .find(|entry| matches!(entry.item, TabBarItem::Tab { .. }))
+                    .expect("tab entry");
+                let hovered = TabBarState::new(
+                    80,
+                    Some(normal_tab.x),
+                    &tabs,
+                    &panes,
+                    false,
+                    None,
+                    &config,
+                    "",
+                    "",
+                    false,
+                );
+                let hovered_tab = hovered
+                    .items
+                    .iter()
+                    .find(|entry| matches!(entry.item, TabBarItem::Tab { .. }))
+                    .expect("hovered tab entry");
+                if enabled && app_title_set {
+                    assert_eq!(normal_tab.title.as_str(), " Lua title ");
+                } else {
+                    assert!(normal_tab.title.as_str().contains("test-host"));
+                    // The SSH path skips Lua, so it must keep the tab index itself.
+                    assert!(normal_tab.title.as_str().starts_with(" 1:"));
+                }
+                assert_eq!(normal_tab.title.as_str(), hovered_tab.title.as_str());
+                assert_eq!(normal_tab.width, hovered_tab.width);
+            }
+        }
+        Ok(())
+    }
 
     fn plain_text(title: &TitleText) -> String {
         title
@@ -1738,6 +2061,131 @@ mod test {
         .expect("hover callback should produce a title");
 
         assert_eq!(plain_text(&hover), "HOVER");
+        Ok(())
+    }
+
+    /// A top bar in a narrow window fits every tab and the new-tab button
+    /// after the space it keeps for the traffic lights and the left status.
+    #[test]
+    fn top_bar_fits_its_tabs_after_the_traffic_lights() -> anyhow::Result<()> {
+        let _config = CONFIG_TEST_LOCK.lock();
+        config::designate_this_as_the_main_thread();
+        let config_file = tempfile::NamedTempFile::new()?;
+        std::fs::write(
+            config_file.path(),
+            "return { use_fancy_tab_bar = false, tab_bar_at_bottom = false, \
+             window_decorations = 'INTEGRATED_BUTTONS|RESIZE', tab_max_width = 48, \
+             show_new_tab_button_in_tab_bar = true, \
+             integrated_title_button_style = 'MacOsNative' }",
+        )?;
+        config::set_config_file_override(config_file.path());
+        config::reload();
+        let config = config::configuration_result()?;
+        let tabs: Vec<_> = (0..8)
+            .map(|i| make_tab(i, i, i == 5, "private/tmp"))
+            .collect();
+        let drawn = tempfile::NamedTempFile::new()?;
+        std::fs::write(
+            drawn.path(),
+            "return { use_fancy_tab_bar = false, tab_bar_at_bottom = false, \
+             window_decorations = 'INTEGRATED_BUTTONS|RESIZE', tab_max_width = 48, \
+             show_new_tab_button_in_tab_bar = true, \
+             integrated_title_button_style = 'Windows', \
+             integrated_title_button_alignment = 'Left' }",
+        )?;
+        config::set_config_file_override(drawn.path());
+        config::reload();
+        let drawn_config = config::configuration_result()?;
+        for (config, left_status) in [(&config, ""), (&config, "   "), (&drawn_config, "")] {
+            let bar = TabBarState::new(
+                56,
+                None,
+                &tabs,
+                &[],
+                false,
+                None,
+                config,
+                left_status,
+                "",
+                false,
+            );
+            let end = |item: &TabBarItem| {
+                bar.items
+                    .iter()
+                    .filter(|e| std::mem::discriminant(&e.item) == std::mem::discriminant(item))
+                    .map(|e| e.x + e.width)
+                    .max()
+                    .expect("item present")
+            };
+            let last_tab = bar
+                .items
+                .iter()
+                .filter(|e| matches!(e.item, TabBarItem::Tab { .. }))
+                .map(|e| e.x + e.width)
+                .max()
+                .expect("tabs");
+            assert!(
+                last_tab <= 56,
+                "last tab ends at {} with {:?}",
+                last_tab,
+                left_status
+            );
+            assert!(
+                end(&TabBarItem::NewTabButton) <= 56,
+                "new-tab button ends past the edge with {:?}",
+                left_status
+            );
+        }
+        Ok(())
+    }
+
+    /// Touch Mode keeps two cells at the end of every retro tab for a drawn
+    /// close button, and its hit target wins over the tab beneath it.
+    #[test]
+    fn touch_mode_keeps_a_close_slot_at_the_end_of_each_tab() -> anyhow::Result<()> {
+        let _config = CONFIG_TEST_LOCK.lock();
+        config::designate_this_as_the_main_thread();
+        let config_file = tempfile::NamedTempFile::new()?;
+        std::fs::write(
+            config_file.path(),
+            "return { use_fancy_tab_bar = false, show_new_tab_button_in_tab_bar = false }",
+        )?;
+        config::set_config_file_override(config_file.path());
+        config::reload();
+        let config = config::configuration_result()?;
+        assert!(!config.use_fancy_tab_bar);
+        let tabs = [make_tab(0, 0, true, "one"), make_tab(1, 1, false, "two")];
+
+        let plain = TabBarState::new(80, None, &tabs, &[], false, None, &config, "", "", false);
+        assert!(plain.close_slots().is_empty());
+        let touch = TabBarState::new(80, None, &tabs, &[], false, None, &config, "", "", true);
+        let tab_entries = |bar: &TabBarState| -> Vec<(usize, usize)> {
+            bar.items
+                .iter()
+                .filter(|e| matches!(e.item, TabBarItem::Tab { .. }))
+                .map(|e| (e.x, e.width))
+                .collect()
+        };
+        let plain_tabs = tab_entries(&plain);
+        let touch_tabs = tab_entries(&touch);
+        assert_eq!(touch.close_slots().len(), 2);
+        for (i, &(tab_idx, active, x, cells)) in touch.close_slots().iter().enumerate() {
+            assert_eq!(tab_idx, i);
+            assert_eq!(active, i == 0);
+            assert_eq!(cells, CLOSE_BUTTON_CELLS);
+            // The slot follows the same title the plain bar shows.
+            assert_eq!(touch_tabs[i].1, plain_tabs[i].1 + CLOSE_BUTTON_CELLS);
+            assert_eq!(x + cells, touch_tabs[i].0 + touch_tabs[i].1);
+        }
+        let items = touch.compute_ui_items(0, 20, 10);
+        let hit = items.iter().rev().find(|item| {
+            let (_, _, x, _) = touch.close_slots()[1];
+            item.hit_test((x * 10 + 5) as isize, 5)
+        });
+        assert_eq!(
+            hit.map(|i| i.item_type.clone()),
+            Some(UIItemType::CloseTab(1))
+        );
         Ok(())
     }
 }

@@ -14,13 +14,12 @@ use crate::Mux;
 use anyhow::{bail, Context, Error};
 use async_trait::async_trait;
 use config::keyassignment::{PaneEncoding, SpawnCommand, SpawnTabDomain};
-use config::{configuration, ExecDomain, SerialDomain, ValueOrFunc, WslDomain};
+use config::{configuration, ExecDomain, SerialDomain, ValueOrFunc};
 use downcast_rs::{impl_downcast, Downcast};
 use parking_lot::Mutex;
 use portable_pty::{native_pty_system, CommandBuilder, ExitStatus, MasterPty, PtySize, PtySystem};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -268,6 +267,7 @@ pub struct LocalDomain {
     pty_system: Mutex<Box<dyn PtySystem + Send>>,
     id: DomainId,
     name: String,
+    is_local_pty: bool,
 }
 
 impl LocalDomain {
@@ -283,29 +283,20 @@ impl LocalDomain {
             .cloned()
     }
 
-    fn resolve_wsl_domain(&self) -> Option<WslDomain> {
-        config::configuration()
-            .wsl_domains()
-            .iter()
-            .find(|d| d.name == self.name)
-            .cloned()
-    }
-
     pub fn with_pty_system(name: &str, pty_system: Box<dyn PtySystem + Send>) -> Self {
         let id = alloc_domain_id();
         Self {
             pty_system: Mutex::new(pty_system),
             id,
             name: name.to_string(),
+            is_local_pty: true,
         }
     }
 
-    pub fn new_wsl(wsl: WslDomain) -> Result<Self, Error> {
-        Self::new(&wsl.name)
-    }
-
     pub fn new_exec_domain(exec_domain: ExecDomain) -> anyhow::Result<Self> {
-        Self::new(&exec_domain.name)
+        let mut domain = Self::new(&exec_domain.name)?;
+        domain.is_local_pty = false;
+        Ok(domain)
     }
 
     pub fn new_serial_domain(serial_domain: SerialDomain) -> anyhow::Result<Self> {
@@ -315,7 +306,9 @@ impl LocalDomain {
             serial.set_baud_rate(baud as u32);
         }
         let pty_system = Box::new(serial);
-        Ok(Self::with_pty_system(&serial_domain.name, pty_system))
+        let mut domain = Self::with_pty_system(&serial_domain.name, pty_system);
+        domain.is_local_pty = false;
+        Ok(domain)
     }
 
     #[cfg(unix)]
@@ -323,59 +316,8 @@ impl LocalDomain {
         false
     }
 
-    #[cfg(windows)]
-    fn is_conpty(&self) -> bool {
-        let pty_system = self.pty_system.lock();
-        let pty_system: &dyn PtySystem = &**pty_system;
-        pty_system
-            .downcast_ref::<portable_pty::win::conpty::ConPtySystem>()
-            .is_some()
-    }
-
     async fn fixup_command(&self, cmd: &mut CommandBuilder) -> anyhow::Result<()> {
-        if let Some(wsl) = self.resolve_wsl_domain() {
-            let mut args: Vec<OsString> = cmd.get_argv().clone();
-
-            if args.is_empty() {
-                if let Some(def_prog) = &wsl.default_prog {
-                    for arg in def_prog {
-                        args.push(arg.into());
-                    }
-                }
-            }
-
-            let mut argv: Vec<OsString> = vec![
-                "wsl.exe".into(),
-                "--distribution".into(),
-                wsl.distribution
-                    .as_deref()
-                    .unwrap_or(wsl.name.as_str())
-                    .into(),
-            ];
-
-            if let Some(cwd) = cmd.get_cwd() {
-                argv.push("--cd".into());
-                argv.push(cwd.into());
-            }
-
-            if let Some(user) = &wsl.username {
-                argv.push("--user".into());
-                argv.push(user.into());
-            }
-
-            if !args.is_empty() {
-                argv.push("--exec".into());
-                for arg in args {
-                    argv.push(arg);
-                }
-            }
-
-            // TODO: process env list and update WLSENV so that they
-            // get passed through
-
-            cmd.clear_cwd();
-            *cmd.get_argv_mut() = argv;
-        } else if let Some(ed) = self.resolve_exec_domain() {
+        if let Some(ed) = self.resolve_exec_domain() {
             let mut args = vec![];
             let mut set_environment_variables = HashMap::new();
             for arg in cmd.get_argv() {
@@ -521,24 +463,14 @@ impl LocalDomain {
     ) -> anyhow::Result<CommandBuilder> {
         let config = configuration();
 
-        let wsl = self.resolve_wsl_domain();
-        let default_prog = wsl
-            .as_ref()
-            .map(|wsl| wsl.default_prog.as_ref())
-            .unwrap_or(config.default_prog.as_ref());
+        let default_prog = config.default_prog.as_ref();
 
         let mut cmd = match command {
             Some(mut cmd) => {
                 config.apply_cmd_defaults(&mut cmd, default_prog, config.default_cwd.as_ref());
                 cmd
             }
-            None => config.build_prog(
-                None,
-                default_prog,
-                wsl.as_ref()
-                    .map(|wsl| wsl.default_cwd.as_ref())
-                    .unwrap_or(config.default_cwd.as_ref()),
-            )?,
+            None => config.build_prog(None, default_prog, config.default_cwd.as_ref())?,
         };
         if let Some(dir) = command_dir {
             cmd.cwd(dir);
@@ -643,11 +575,6 @@ impl portable_pty::Child for FailedProcessSpawn {
     fn process_id(&self) -> Option<u32> {
         None
     }
-
-    #[cfg(windows)]
-    fn as_raw_handle(&self) -> Option<std::os::windows::io::RawHandle> {
-        None
-    }
 }
 
 impl portable_pty::ChildKiller for FailedProcessSpawn {
@@ -670,7 +597,7 @@ impl Domain for LocalDomain {
         encoding: PaneEncoding,
     ) -> anyhow::Result<Arc<dyn Pane>> {
         let pane_id = alloc_pane_id();
-        let cmd = self
+        let mut cmd = self
             .build_command(mux, command, command_dir, pane_id)
             .await
             .context("build_command")?;
@@ -691,6 +618,29 @@ impl Domain for LocalDomain {
             },
             self.name
         );
+
+        // Inject a fresh, per-pane OSC 7577 token only after build_command
+        // (including ExecDomain Lua fixups) and command_description so the
+        // secret never reaches logs, Lua hooks, containers, serial ports, or
+        // elevated sessions.
+        let resume_token = if self.is_local_pty
+            && self.resolve_exec_domain().is_none()
+            && !crate::program_resume::is_current_process_elevated()
+        {
+            match crate::program_resume::ProgramResumeToken::generate() {
+                Ok(token) => {
+                    cmd.env(crate::program_resume::OSC7577_TOKEN_ENV, token.as_str());
+                    Some(token)
+                }
+                Err(err) => {
+                    log::warn!("failed to generate OSC 7577 token for pane {pane_id}: {err:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         let child_result = pair.slave.spawn_command(cmd);
         let encoding = Arc::new(AtomicU8::new(encoding.to_u8()));
         let mut writer = WriterWrapper::new(pair.master.take_writer()?, Arc::clone(&encoding));
@@ -707,7 +657,7 @@ impl Domain for LocalDomain {
         }
 
         let pane: Arc<dyn Pane> = match child_result {
-            Ok(child) => Arc::new(LocalPane::new(
+            Ok(child) => Arc::new(LocalPane::new_with_resume_token(
                 pane_id,
                 terminal,
                 child,
@@ -716,6 +666,7 @@ impl Domain for LocalDomain {
                 self.id,
                 encoding,
                 command_description,
+                resume_token,
             )),
             Err(err) => {
                 // Show the error to the user in the new pane
@@ -724,7 +675,7 @@ impl Domain for LocalDomain {
                 }
 
                 // and return a dummy pane that has exited
-                Arc::new(LocalPane::new(
+                Arc::new(LocalPane::new_with_resume_token(
                     pane_id,
                     terminal,
                     Box::new(FailedProcessSpawn {}),
@@ -735,6 +686,7 @@ impl Domain for LocalDomain {
                     self.id,
                     encoding,
                     command_description,
+                    None,
                 ))
             }
         };
@@ -787,8 +739,6 @@ impl Domain for LocalDomain {
                 }
                 _ => self.name.to_string(),
             }
-        } else if let Some(wsl) = self.resolve_wsl_domain() {
-            wsl.distribution.unwrap_or_else(|| self.name.to_string())
         } else {
             self.name.to_string()
         }

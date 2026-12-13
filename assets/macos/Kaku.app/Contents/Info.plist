@@ -68,6 +68,8 @@
 	<string>An application launched via Kaku would like to access your location information.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>An application launched via Kaku would like to access your location information while active.</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>An application launched via Kaku would like to record system audio.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>An application launched via Kaku would like to access your microphone.</string>
 	<key>NSRemindersUsageDescription</key>
@@ -77,7 +79,7 @@
 	<key>NSDownloadsFolderUsageDescription</key>
 	<string>An application launched via Kaku would like to access your Downloads folder.</string>
 	<key>NSSystemAdministrationUsageDescription</key>
-	<string>An application launched via Kaku requires elevated permission.</string>
+	<string>A command in Kaku wants to change a protected system file. Touch ID for sudo only adds one line to sudo_local.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>An application launched via Kaku would like to access the local network.</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>

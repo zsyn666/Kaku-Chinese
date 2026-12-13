@@ -1,5 +1,157 @@
 use super::*;
+use crate::color::SrgbaTuple;
 use k9::assert_equal as assert_eq;
+
+#[derive(Debug)]
+struct ThemeConfig(Arc<Mutex<ColorPalette>>);
+
+impl TerminalConfiguration for ThemeConfig {
+    fn color_palette(&self) -> ColorPalette {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+fn theme_config(background: SrgbaTuple) -> Arc<ThemeConfig> {
+    let mut palette = ColorPalette::default();
+    palette.background = background;
+    Arc::new(ThemeConfig(Arc::new(Mutex::new(palette))))
+}
+
+#[test]
+fn color_scheme_query_reports_the_terminal_palette() {
+    let writer = SharedWriter::default();
+    let mut term = TestTerm::new_with_writer(4, 40, 0, Box::new(writer.clone()));
+    term.set_config(theme_config(SrgbaTuple(0., 0., 0., 1.)));
+    term.print("\x1b[?2031$p\x1b[?996n");
+    wait_for_writer_output(&writer, b"\x1b[?2031;2$y\x1b[?997;1n");
+    writer.clear();
+    term.set_config(theme_config(SrgbaTuple(1., 1., 1., 1.)));
+    term.print("\x1b[?996n");
+    wait_for_writer_output(&writer, b"\x1b[?997;2n");
+}
+
+#[test]
+fn color_scheme_subscription_notifies_after_reload_with_fresh_colors() {
+    let writer = SharedWriter::default();
+    let mut term = TestTerm::new_with_writer(4, 40, 0, Box::new(writer.clone()));
+    // A live provider can change before set_config is called. Compare against
+    // the subscribed snapshot, rather than reading old colors from that provider.
+    let config = theme_config(SrgbaTuple(0., 0., 0., 1.));
+    term.set_config(config.clone());
+    term.print("\x1b[?2031h\x1b[?2031$p");
+    wait_for_writer_output(&writer, b"\x1b[?2031;1$y");
+    writer.clear();
+    config.0.lock().unwrap().background = SrgbaTuple(1., 1., 1., 1.);
+    term.set_config(config.clone());
+    term.print("\x1b]11;?\x1b\\");
+    wait_for_writer_output(&writer, b"\x1b[?997;2n\x1b]11;rgb:ffff/ffff/ffff\x1b\\");
+    writer.clear();
+    term.set_config(config);
+    term.print("\x1b[?2031$p");
+    wait_for_writer_output(&writer, b"\x1b[?2031;1$y");
+}
+
+#[test]
+fn color_scheme_subscription_covers_palette_changes_without_a_mode_flip() {
+    let writer = SharedWriter::default();
+    let mut term = TestTerm::new_with_writer(4, 40, 0, Box::new(writer.clone()));
+    let config = theme_config(SrgbaTuple(0., 0., 0., 1.));
+    term.set_config(config.clone());
+    term.print("\x1b[?2031h");
+    config.0.lock().unwrap().colors.0[4] = SrgbaTuple(1., 0., 0., 1.);
+    term.set_config(config);
+    wait_for_writer_output(&writer, b"\x1b[?997;1n");
+}
+
+#[test]
+fn color_scheme_subscription_is_per_pane_and_can_be_cancelled_or_reset() {
+    for reset in ["\x1b[?2031l", "\x1bc", "\x1b[!p"] {
+        let writer = SharedWriter::default();
+        let other_writer = SharedWriter::default();
+        let mut term = TestTerm::new_with_writer(4, 40, 0, Box::new(writer.clone()));
+        let mut other = TestTerm::new_with_writer(4, 40, 0, Box::new(other_writer.clone()));
+        let dark = theme_config(SrgbaTuple(0., 0., 0., 1.));
+        term.set_config(dark.clone());
+        other.set_config(dark);
+        term.print("\x1b[?2031h");
+        let light = theme_config(SrgbaTuple(1., 1., 1., 1.));
+        term.set_config(light.clone());
+        other.set_config(light);
+        wait_for_writer_output(&writer, b"\x1b[?997;2n");
+        other.print("\x1b[?2031$p");
+        wait_for_writer_output(&other_writer, b"\x1b[?2031;2$y");
+        writer.clear();
+        term.print(reset);
+        term.set_config(theme_config(SrgbaTuple(0., 0., 0., 1.)));
+        term.print("\x1b[?2031$p");
+        wait_for_writer_output(&writer, b"\x1b[?2031;2$y");
+    }
+}
+
+/// A mux client attaching sends its palette into the pane's config in place.
+/// The colors the program set must survive that, unlike a config reload.
+#[test]
+fn client_palette_change_keeps_program_colors() {
+    let writer = SharedWriter::default();
+    let mut term = TestTerm::new_with_writer(4, 40, 0, Box::new(writer.clone()));
+    let config = theme_config(SrgbaTuple(0., 0., 0., 1.));
+    term.set_config(config.clone());
+    term.print("\x1b]11;#ffffff\x1b\\");
+    config.0.lock().unwrap().colors.0[4] = SrgbaTuple(1., 0., 0., 1.);
+    term.config_palette_changed();
+    term.print("\x1b]11;?\x1b\\");
+    wait_for_writer_output(&writer, b"\x1b]11;rgb:ffff/ffff/ffff\x1b\\");
+
+    // Without program colors, a subscriber still hears the change.
+    let writer = SharedWriter::default();
+    let mut term = TestTerm::new_with_writer(4, 40, 0, Box::new(writer.clone()));
+    let config = theme_config(SrgbaTuple(0., 0., 0., 1.));
+    term.set_config(config.clone());
+    term.print("\x1b[?2031h");
+    config.0.lock().unwrap().background = SrgbaTuple(1., 1., 1., 1.);
+    term.config_palette_changed();
+    wait_for_writer_output(&writer, b"\x1b[?997;2n");
+}
+
+#[test]
+fn color_scheme_subscription_does_not_echo_application_color_updates() {
+    let writer = SharedWriter::default();
+    let mut term = TestTerm::new_with_writer(4, 40, 0, Box::new(writer.clone()));
+    term.print("\x1b[?2031h\x1b]11;#ffffff\x1b\\\x1b[?2031$p");
+    wait_for_writer_output(&writer, b"\x1b[?2031;1$y");
+}
+
+#[test]
+fn streamed_wrapped_url_keeps_complete_destination_on_every_row() {
+    use wezterm_surface::hyperlink::{Rule, GENERIC_HYPERLINK_PATTERN};
+
+    let url = "https://developer.apple.com/icon-composer/";
+    let rules = vec![
+        Rule::with_highlight(r"\((\w+://[\x21-\x7e]+)\)", "$1", 1).unwrap(),
+        Rule::new(GENERIC_HYPERLINK_PATTERN, "$0").unwrap(),
+    ];
+    for width in [20, 27, 28, 40] {
+        let mut term = TestTerm::new(6, width, 0);
+        // Hover while an AI/TUI streams the URL, including before the physical
+        // row gains its wrap flag. A cached partial match must be invalidated.
+        for byte in format!("({url}) .").bytes() {
+            term.print([byte]);
+            term.screen_mut()
+                .for_each_logical_line_in_stable_range_mut(0..6, |_, lines| {
+                    Line::apply_hyperlink_rules(&rules, lines);
+                    true
+                });
+        }
+        let visible = term.screen().visible_lines();
+        for (offset, _) in url.bytes().enumerate() {
+            let absolute = offset + 1; // opening parenthesis
+            let cell = visible[absolute / width]
+                .get_cell(absolute % width)
+                .unwrap();
+            assert_eq!(cell.attrs().hyperlink().unwrap().uri(), url);
+        }
+    }
+}
 
 // ─── Cursor movement ─────────────────────────────────────────────────────────
 
@@ -187,6 +339,72 @@ fn scroll_region_limits_cursor_vertical_movement() {
     );
 }
 
+#[test]
+fn agy_style_scroll_regions_move_only_the_selected_rows() {
+    let mut term = TestTerm::new(35, 12, 0);
+    term.print("\x1b[?1049h\x1b[?2026h\x1b[?7l");
+    for row in 1..=35 {
+        term.print(format!("\x1b[{row};1Hrow-{row:02}"));
+    }
+
+    // agy expands its activity area by scrolling rows 16-34 upward eight
+    // rows, then resets the margins before drawing the next frame.
+    let seqno = term.current_seqno();
+    term.print("\x1b[16;34r\x1b[34;1H\x1b[8S\x1b[;r");
+    let after_scroll_up: Vec<_> = term
+        .screen()
+        .visible_lines()
+        .iter()
+        .map(|line| line.as_str().trim_end().to_string())
+        .collect();
+    let mut expected_after_scroll_up: Vec<_> =
+        (1..=35).map(|row| format!("row-{row:02}")).collect();
+    for row in 16..=26 {
+        expected_after_scroll_up[row - 1] = format!("row-{:02}", row + 8);
+    }
+    for row in 27..=34 {
+        expected_after_scroll_up[row - 1].clear();
+    }
+    assert_eq!(after_scroll_up, expected_after_scroll_up);
+    term.assert_dirty_lines(
+        seqno,
+        &(15..34).collect::<Vec<_>>(),
+        Some("agy-style scroll-up dirties the full selected region"),
+    );
+
+    // The later frame contracts a slightly smaller region by scrolling rows
+    // 16-32 downward. Rows outside that region must retain their prior state.
+    let seqno = term.current_seqno();
+    term.print("\x1b[16;32r\x1b[16;1H\x1b[8T\x1b[;r\x1b[?7h\x1b[?2026l");
+    let after_scroll_down: Vec<_> = term
+        .screen()
+        .visible_lines()
+        .iter()
+        .map(|line| line.as_str().trim_end().to_string())
+        .collect();
+    let mut expected_after_scroll_down: Vec<_> =
+        (1..=35).map(|row| format!("row-{row:02}")).collect();
+    for row in 16..=23 {
+        expected_after_scroll_down[row - 1].clear();
+    }
+    for row in 33..=34 {
+        expected_after_scroll_down[row - 1].clear();
+    }
+    assert_eq!(after_scroll_down, expected_after_scroll_down);
+    term.assert_dirty_lines(
+        seqno,
+        &(15..32).collect::<Vec<_>>(),
+        Some("agy-style scroll-down dirties the full selected region"),
+    );
+}
+
+#[test]
+fn empty_scroll_region_parameters_restore_full_screen() {
+    let mut term = TestTerm::new(35, 10, 0);
+    term.print("\x1b[16;32r\x1b[;r\x1b[32;1H\n");
+    term.assert_cursor_pos(0, 32, Some("empty margins restore the full screen"), None);
+}
+
 // ─── Tab stops ────────────────────────────────────────────────────────────────
 
 #[test]
@@ -208,22 +426,24 @@ fn multiple_tabs_hit_successive_stops() {
 
 #[test]
 fn logical_line_walker_does_not_join_full_width_hard_newline_rows() {
-    let mut term = TestTerm::new(4, 10, 0);
-    // Width alone cannot prove that adjacent rows share logical ownership.
-    // Explicit newlines keep them separate even when a row fills the terminal.
-    term.print("ABCDEFGHIJ\r\n  KLMNO\r\nxyz\r\n");
+    for indent in ["", "  "] {
+        let mut term = TestTerm::new(4, 10, 0);
+        // Width alone cannot prove that adjacent rows share logical ownership.
+        // Explicit newlines keep them separate even when a row fills the terminal.
+        term.print(&format!("ABCDEFGHIJ\r\n{indent}KLMNO\r\nxyz\r\n"));
 
-    let mut groups: Vec<usize> = vec![];
-    term.term
-        .screen_mut()
-        .for_each_logical_line_in_stable_range_mut(0..3, |_range, lines| {
-            groups.push(lines.len());
-            true
-        });
+        let mut groups: Vec<usize> = vec![];
+        term.term
+            .screen_mut()
+            .for_each_logical_line_in_stable_range_mut(0..3, |_range, lines| {
+                groups.push(lines.len());
+                true
+            });
 
-    assert_eq!(
-        groups,
-        vec![1, 1, 1],
-        "hard-newline rows stay independent regardless of width"
-    );
+        assert_eq!(
+            groups,
+            vec![1, 1, 1],
+            "hard-newline rows stay independent regardless of width"
+        );
+    }
 }

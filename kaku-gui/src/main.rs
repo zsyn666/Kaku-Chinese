@@ -1,5 +1,3 @@
-// Don't create a new standard console window when launched from the windows GUI.
-#![cfg_attr(not(test), windows_subsystem = "windows")]
 #![allow(clippy::cast_abs_to_unsigned)]
 #![allow(clippy::clone_on_copy)]
 #![allow(clippy::collapsible_else_if)]
@@ -98,8 +96,6 @@ mod ai_auth;
 mod ai_chat_engine;
 mod ai_client;
 mod ai_conversations;
-#[cfg(feature = "remote")]
-mod ai_remote;
 mod ai_state;
 mod ai_tools;
 mod codex_connection;
@@ -108,6 +104,7 @@ mod commands;
 mod customglyph;
 mod download;
 mod frontend;
+mod fs_probe;
 mod glyphcache;
 mod inline_ai;
 mod inputmap;
@@ -116,6 +113,8 @@ mod local_hostname;
 mod macos;
 mod overlay;
 mod quad;
+#[cfg(feature = "remote")]
+mod remote_tabs;
 mod renderstate;
 mod resize_increment_calculator;
 mod scripting;
@@ -125,6 +124,8 @@ mod session_restore;
 mod shapecache;
 mod soul;
 mod spawn;
+mod ssh_image_paste;
+mod stall_watchdog;
 mod startup_trace;
 mod stats;
 mod tabbar;
@@ -142,10 +143,7 @@ pub use selection::SelectionMode;
 pub use termwindow::{set_window_class, set_window_position, TermWindow, ICON_DATA};
 
 #[derive(Debug, Parser)]
-#[command(
-    about = "Kaku Terminal Emulator\nhttp://github.com/tw93/Kaku",
-    version = config::wezterm_version()
-)]
+#[command(about = "Kaku Terminal Emulator\nhttp://github.com/tw93/Kaku", version)]
 struct Opt {
     /// Skip loading kaku.lua
     #[arg(long, short = 'n')]
@@ -168,12 +166,6 @@ struct Opt {
         value_parser=ValueParser::new(name_equals_value),
         number_of_values = 1)]
     config_override: Vec<(String, String)>,
-
-    /// On Windows, whether to attempt to attach to the parent
-    /// process console to display logging output
-    #[arg(long = "attach-parent-console")]
-    #[allow(dead_code)]
-    attach_parent_console: bool,
 
     #[command(subcommand)]
     cmd: Option<SubCommand>,
@@ -383,7 +375,7 @@ async fn async_run_terminal_gui(
 
     #[cfg(feature = "remote")]
     {
-        ai_remote::register_if_configured();
+        remote_tabs::register();
         kaku_remote::start();
     }
 
@@ -486,6 +478,7 @@ async fn async_run_terminal_gui(
         let config = config::configuration();
         if config.restore_previous_session {
             startup_trace::mark("  auto-restore session start");
+            session_restore::start_periodic_session_snapshot();
             match session_restore::try_restore_on_startup().await {
                 Ok(true) => {
                     log::info!("auto-restored previous session from snapshot");
@@ -889,6 +882,17 @@ fn run_terminal_gui(opts: StartCommand, default_domain_name: Option<String>) -> 
     let _ = ::window::drain_spawn_queue_burst(8);
 
     maybe_show_configuration_error_window();
+    stall_watchdog::start();
+    // CLI-only commands and existing-instance handoffs return before here.
+    // Keep SIGTERM on the normal GUI exit path, without a quit prompt.
+    start_termination_listener(|| {
+        promise::spawn::spawn_into_main_thread(async move {
+            if let Some(connection) = ::window::Connection::get() {
+                connection.terminate_message_loop();
+            }
+        })
+        .detach();
+    })?;
     startup_trace::mark("gui.run_forever() entering event loop");
     gui.run_forever()
 }
@@ -910,10 +914,6 @@ fn fatal_toast_notification(title: &str, message: &str) {
     }
 
     persistent_toast_notification(title, message);
-    // We need a short delay otherwise the notification
-    // will not show
-    #[cfg(windows)]
-    std::thread::sleep(std::time::Duration::new(2, 0));
 }
 
 fn notify_on_panic() {
@@ -946,7 +946,59 @@ fn terminate_with_error(err: anyhow::Error) -> ! {
     terminate_with_error_message(&err_text)
 }
 
+fn start_termination_listener(on_terminate: impl FnOnce() + Send + 'static) -> anyhow::Result<()> {
+    let mut signals = signal_hook::iterator::Signals::new([libc::SIGTERM])?;
+    crate::thread_util::spawn_with_pool(move || {
+        let mut on_terminate = Some(on_terminate);
+        for _ in signals.forever() {
+            if let Some(callback) = on_terminate.take() {
+                callback();
+            }
+            // The update helper repeats TERM while waiting. Retain the
+            // registration until process exit so it cannot interrupt saving.
+        }
+    });
+    Ok(())
+}
+
+/// The release bundle ships one binary: `Contents/MacOS/kaku` and
+/// `Contents/MacOS/k` are symlinks to `kaku-gui`, told apart by the name they
+/// were started under. Only `kaku-gui` starts the GUI, the name every GUI
+/// launch uses (LaunchServices, `kaku start`, restart_kaku.sh); every other
+/// name runs the CLI, as the standalone CLI binary did under any name a user
+/// linked or copied it to. `crates/procinfo/src/macos.rs` mirrors this rule.
+#[derive(Debug, PartialEq)]
+enum MulticallEntry {
+    Cli,
+    Chat,
+}
+
+fn multicall_entry(argv0: &std::ffi::OsStr) -> Option<MulticallEntry> {
+    // APFS is case-insensitive by default, so a typed `Kaku` reaches the
+    // `kaku` symlink under that spelling.
+    let name = std::path::Path::new(argv0)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    if name.eq_ignore_ascii_case("kaku-gui") {
+        None
+    } else if name.eq_ignore_ascii_case("k") {
+        Some(MulticallEntry::Chat)
+    } else {
+        Some(MulticallEntry::Cli)
+    }
+}
+
 fn main() {
+    match std::env::args_os()
+        .next()
+        .and_then(|argv0| multicall_entry(&argv0))
+    {
+        Some(MulticallEntry::Cli) => return kaku::cli_main(),
+        Some(MulticallEntry::Chat) => return kaku_gui_lib::cli_chat::k_main(),
+        None => {}
+    }
+
     startup_trace::init();
     startup_trace::mark("main() entry");
 
@@ -959,8 +1011,9 @@ fn main() {
     if let Err(e) = run() {
         terminate_with_error(e);
     }
+    session_restore::clear_resume_marker_on_exit();
     if config::configuration().restore_previous_session {
-        if let Err(err) = session_restore::save_session_snapshot() {
+        if let Err(err) = session_restore::save_session_checkpoint() {
             log::warn!("failed to save session snapshot on exit: {err:#}");
         }
     }
@@ -977,19 +1030,6 @@ fn maybe_show_configuration_error_window() {
 }
 
 fn run() -> anyhow::Result<()> {
-    // Inform the system of our AppUserModelID.
-    // Without this, our toast notifications won't be correctly
-    // attributed to our application.
-    #[cfg(windows)]
-    {
-        unsafe {
-            ::windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(
-                ::windows::core::PCWSTR(wide_string("sh.kaku.Kaku").as_ptr()),
-            )
-            .unwrap();
-        }
-    }
-
     let opts = Opt::parse();
 
     if opts.config_file.is_none() && !opts.skip_config {
@@ -997,24 +1037,6 @@ fn run() -> anyhow::Result<()> {
             log::warn!("Failed to ensure user config exists: {:#}", err);
         }
     }
-
-    // This is a bit gross.
-    // In order to not to automatically open a standard windows console when
-    // we run, we use the windows_subsystem attribute at the top of this
-    // source file.  That comes at the cost of causing the help output
-    // to disappear if we are actually invoked from a console.
-    // This AttachConsole call will attach us to the console of the parent
-    // in that situation, but since we were launched as a windows subsystem
-    // application we will be running asynchronously from the shell in
-    // the command window, which means that it will appear to the user
-    // that we hung at the end, when in reality the shell is waiting for
-    // input but didn't know to re-draw the prompt.
-    #[cfg(windows)]
-    unsafe {
-        if opts.attach_parent_console {
-            winapi::um::wincon::AttachConsole(winapi::um::wincon::ATTACH_PARENT_PROCESS);
-        }
-    };
 
     startup_trace::mark("env_bootstrap::bootstrap() start");
     env_bootstrap::bootstrap();
@@ -1094,7 +1116,75 @@ fn run() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{should_spawn_in_current_window, should_try_existing_gui};
+    use super::{
+        multicall_entry, should_spawn_in_current_window, should_try_existing_gui, MulticallEntry,
+    };
+
+    #[test]
+    fn multicall_entry_follows_the_invoked_name() {
+        let entry = |argv0: &str| multicall_entry(std::ffi::OsStr::new(argv0));
+        assert_eq!(entry("kaku"), Some(MulticallEntry::Cli));
+        assert_eq!(
+            entry("/Applications/Kaku.app/Contents/MacOS/kaku"),
+            Some(MulticallEntry::Cli)
+        );
+        assert_eq!(entry("/opt/homebrew/bin/Kaku"), Some(MulticallEntry::Cli));
+        assert_eq!(entry("k"), Some(MulticallEntry::Chat));
+        assert_eq!(
+            entry("/Applications/Kaku.app/Contents/MacOS/k"),
+            Some(MulticallEntry::Chat)
+        );
+        assert_eq!(
+            entry("/Applications/Kaku.app/Contents/MacOS/kaku-gui"),
+            None
+        );
+        assert_eq!(entry("kaku-gui"), None);
+        assert_eq!(entry("/tmp/Kaku-GUI"), None);
+        // A user's own link or copy of the CLI keeps working under its name.
+        assert_eq!(entry("/usr/local/bin/wezterm"), Some(MulticallEntry::Cli));
+        assert_eq!(entry(""), Some(MulticallEntry::Cli));
+    }
+
+    #[test]
+    fn gui_termination_reaches_the_owning_checkpoint_on_the_main_thread() {
+        let source = include_str!("main.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        let gui = source
+            .split("fn run_terminal_gui(")
+            .nth(1)
+            .unwrap()
+            .split("fn fatal_toast_notification(")
+            .next()
+            .unwrap();
+        let listener = gui.find("start_termination_listener(|| {").unwrap();
+        assert!(gui.rfind("return Ok(());").unwrap() < listener);
+        let callback = &gui[listener..gui.find("gui.run_forever()\n").unwrap()];
+        assert!(callback.contains("promise::spawn::spawn_into_main_thread(async move {"));
+        assert!(callback.contains("connection.terminate_message_loop();"));
+        let main = source
+            .split("fn main() {")
+            .nth(1)
+            .unwrap()
+            .split("fn run()")
+            .next()
+            .unwrap();
+        let checkpoint = main
+            .find("session_restore::save_session_checkpoint()")
+            .unwrap();
+        assert!(main.find("if let Err(e) = run()").unwrap() < checkpoint);
+        assert!(checkpoint < main.find("Mux::shutdown();").unwrap());
+    }
+
+    #[test]
+    fn version_flag_uses_package_version_without_bootstrap() {
+        use clap::CommandFactory;
+        assert_eq!(
+            super::Opt::command().render_version(),
+            format!("kaku-gui {}\n", env!("CARGO_PKG_VERSION"))
+        );
+    }
 
     #[test]
     fn existing_gui_handoff_requires_matching_default_domain() {
