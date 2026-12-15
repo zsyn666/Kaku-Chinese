@@ -18,10 +18,38 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  plan:
+    name: Check upstream revision
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      revision: ${{ steps.plan.outputs.revision }}
+      runner: ${{ steps.plan.outputs.runner }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: plan
+        run: |
+          set -euo pipefail
+          git fetch --no-tags https://github.com/tw93/Kaku.git main
+          revision=$(git rev-parse FETCH_HEAD)
+          if git merge-base --is-ancestor "$revision" HEAD; then
+            runner=ubuntu-latest
+          else
+            runner=macos-latest
+          fi
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+          echo "runner=$runner" >> "$GITHUB_OUTPUT"
+
   sync:
+    needs: plan
     name: Merge upstream/main
     if: github.ref == 'refs/heads/main'
-    runs-on: macos-latest
+    runs-on: ${{ needs.plan.outputs.runner == 'ubuntu-latest' && 'ubuntu-latest' || (github.run_attempt > 1 && 'macos-26-intel' || 'macos-latest') }}
     outputs:
       tag: ${{ steps.push.outputs.tag }}
       commit: ${{ steps.push.outputs.commit }}
@@ -38,6 +66,7 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
       - name: Install Rust
+        if: runner.os == 'macOS'
         uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
         with:
           toolchain: 1.95.0
@@ -47,6 +76,8 @@ jobs:
 
       - name: Sync upstream
         id: merge
+        env:
+          SYNC_REVISION: ${{ needs.plan.outputs.revision }}
         run: |
           bash scripts/sync_upstream.sh
           echo "head=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"

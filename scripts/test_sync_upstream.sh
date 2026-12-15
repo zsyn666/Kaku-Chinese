@@ -57,6 +57,14 @@ bash scripts/sync_upstream.sh
 [[ ! -e .github/workflows/new.yml && -e new.rs ]]
 [[ $(git rev-parse HEAD^2) == $(git rev-parse upstream/main) ]]
 [[ -z $(git tag) ]]
+# Linux no-op runs must not accidentally merge later commits on a moving branch.
+pinned=$(git rev-parse upstream/main)
+git -C ../upstream commit -qm later --allow-empty
+before=$(git rev-parse HEAD)
+SYNC_REVISION=$pinned bash scripts/sync_upstream.sh
+[[ $(git rev-parse HEAD) == "$before" ]]
+bash scripts/sync_upstream.sh
+[[ $(git rev-parse HEAD^2) == $(git -C ../upstream rev-parse HEAD) ]]
 export EXPECTED_HEAD
 EXPECTED_HEAD=$(git rev-parse HEAD)
 MIRROR_TAG=true bash scripts/push_upstream_sync.sh

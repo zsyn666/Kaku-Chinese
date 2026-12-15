@@ -17,7 +17,8 @@ if ! git remote get-url upstream >/dev/null 2>&1; then
 fi
 
 echo "Fetching upstream/main..."
-git fetch --no-tags upstream main
+# Use the revision checked by the planner, even if upstream moves while queued.
+git fetch --no-tags upstream "${SYNC_REVISION:-main}:refs/remotes/upstream/main"
 
 if git merge-base --is-ancestor upstream/main HEAD; then
   echo "Already up to date with upstream/main, nothing to do."
@@ -141,7 +142,7 @@ PY
 resolve_cargo_lock() {
   local file="Cargo.lock"
   if is_conflicted "$file"; then
-    echo "Taking upstream Cargo.lock, then checking h2..."
+    echo "Taking upstream Cargo.lock, then checking security updates..."
     git checkout --theirs -- "$file"
     git add "$file"
   fi
@@ -174,6 +175,14 @@ refresh_cargo_lock() {
   # rust-i18n. Generate the minimal resolver update before the locked check;
   # otherwise the check would modify the worktree after the merge commit and
   # the workflow would push a commit that cannot reproduce its own build.
+  # A lockfile conflict can restore the upstream version affected by RUSTSEC-2026-0675.
+  if awk -F'"' '
+    /^name = / { package = $2 }
+    /^version = / && package == "ecdsa" && $2 == "0.17.0" { vulnerable = 1 }
+    END { exit !vulnerable }
+  ' Cargo.lock; then
+    cargo update -p ecdsa@0.17.0 --precise 0.17.1
+  fi
   cargo tree --depth 0 -p kaku -p kaku-gui
   git add Cargo.lock
 }

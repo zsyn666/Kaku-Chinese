@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: nightly-${{ github.workflow }}-${{ github.ref }}
@@ -16,14 +16,11 @@ concurrency:
 jobs:
   build:
     name: Build ${{ matrix.arch }}
-    runs-on: macos-latest
+    runs-on: ${{ github.run_attempt > 1 && 'macos-26-intel' || 'macos-latest' }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - arch: universal
-            build_arch: universal
-            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
           - arch: arm64
             build_arch: arm64
             rust_targets: aarch64-apple-darwin
@@ -55,29 +52,71 @@ jobs:
         run: |
           set -o pipefail
           ./scripts/build.sh 2>&1 | sed '/has no symbols/d'
-          ls -lh dist/*.dmg dist/*.zip 2>/dev/null || true
+          test -s "dist/Kaku-${{ matrix.arch }}.dmg"
+          test -s "dist/kaku_for_update-${{ matrix.arch }}.zip"
 
-      - name: Generate Checksums (${{ matrix.arch }})
-        run: |
-          cd dist
-          for f in Kaku*.dmg kaku*.zip; do [ -f "$f" ] && shasum -a 256 "$f" > "$f.sha256" || true; done
-          cat *.sha256 2>/dev/null || true
+      - name: Save the compiled binary for the universal package
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: bin-${{ matrix.arch }}
+          path: target/${{ matrix.rust_targets }}/release-opt/kaku-gui
+          if-no-files-found: error
+          retention-days: 1
 
-      - name: Upload artifacts (${{ matrix.arch }})
-        uses: actions/upload-artifact@v4
+      - name: Upload packages
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: dist-${{ matrix.arch }}
           path: |
             dist/*.dmg
             dist/*.zip
-            dist/*.sha256
+          if-no-files-found: error
+          retention-days: 5
+
+  universal:
+    name: Package universal
+    needs: build
+    runs-on: ${{ github.run_attempt > 1 && 'macos-latest' || 'macos-26-intel' }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: bin-*
+          path: binaries
+      - name: Combine the two nightly builds without recompiling
+        env:
+          PROFILE: release-opt
+          BUILD_ARCH: universal
+        run: |
+          set -euo pipefail
+          for arch in arm64 x64; do
+            case "$arch" in
+              arm64) target=aarch64-apple-darwin ;;
+              x64) target=x86_64-apple-darwin ;;
+            esac
+            mkdir -p "target/$target/$PROFILE"
+            cp "binaries/bin-$arch/kaku-gui" "target/$target/$PROFILE/"
+          done
+          ./scripts/build.sh --package-only
+          lipo dist/Kaku.app/Contents/MacOS/kaku-gui -verify_arch arm64 x86_64
+          codesign --verify --strict dist/Kaku.app
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: dist-universal
+          path: |
+            dist/Kaku.dmg
+            dist/kaku_for_update.zip
           if-no-files-found: error
           retention-days: 5
 
   publish:
     name: Publish Nightly Preview
     runs-on: ubuntu-latest
-    needs: [build]
+    needs: universal
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -85,7 +124,7 @@ jobs:
           fetch-depth: 0
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           pattern: dist-*
           path: dist
@@ -94,19 +133,16 @@ jobs:
       - name: Prepare Nightly Assets & Checksums
         run: |
           cd dist
-          cp -f Kaku.dmg Kaku-nightly.dmg 2>/dev/null || true
-          cp -f Kaku-arm64.dmg Kaku-nightly-arm64.dmg 2>/dev/null || true
-          cp -f Kaku-x64.dmg Kaku-nightly-x64.dmg 2>/dev/null || true
-          shasum -a 256 Kaku-nightly.dmg > Kaku-nightly.dmg.sha256 2>/dev/null || true
-          shasum -a 256 Kaku-nightly-arm64.dmg > Kaku-nightly-arm64.dmg.sha256 2>/dev/null || true
-          shasum -a 256 Kaku-nightly-x64.dmg > Kaku-nightly-x64.dmg.sha256 2>/dev/null || true
-          # Keep original zips as nightly zips (or copy)
-          cp -f kaku_for_update.zip kaku_for_update.zip 2>/dev/null || true
-          for f in kaku_for_update*.zip; do [ -f "$f" ] && shasum -a 256 "$f" > "$f.sha256" || true; done
-          cat *.sha256 > sha256sums.txt 2>/dev/null || true
-          echo "Nightly Checksums:"
-          cat sha256sums.txt
-          ls -lh
+          set -euo pipefail
+          for suffix in '' -arm64 -x64; do
+            mv "Kaku$suffix.dmg" "Kaku-nightly$suffix.dmg"
+            for file in "Kaku-nightly$suffix.dmg" "kaku_for_update$suffix.zip"; do
+              test -s "$file"
+              sha256sum "$file" > "$file.sha256"
+            done
+          done
+          cat *.sha256 > sha256sums.txt
+          sha256sum -c sha256sums.txt
 
       - name: Prepare Nightly Release Notes
         id: notes
@@ -140,7 +176,7 @@ jobs:
 
           EOF
 
-          LAST_STABLE=$(git tag -l 'v*' 'V*' --sort=-v:refname | head -n1 || true)
+          LAST_STABLE=$(git describe --tags --match '[vV][0-9]*' --abbrev=0 HEAD 2>/dev/null || true)
           if [ -n "$LAST_STABLE" ]; then
             git log "$LAST_STABLE..HEAD" --no-merges --pretty=format:"* %s (%h)" | head -n 30 >> "$NOTES_FILE" || true
           else
@@ -158,6 +194,7 @@ jobs:
           body_path: ${{ steps.notes.outputs.notes_path }}
           prerelease: true
           draft: false
+          fail_on_unmatched_files: true
           files: |
             dist/Kaku-nightly.dmg
             dist/Kaku-nightly-arm64.dmg
