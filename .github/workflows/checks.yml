@@ -88,6 +88,8 @@ jobs:
       # Contributors rebasing on a pushed format commit need to `git pull` —
       # this trade-off is intentional; see CONTRIBUTING.md.
       - name: Commit formatted changes
+        env:
+          TARGET_BRANCH: ${{ github.head_ref || github.ref_name }}
         if: >
           github.actor != 'github-actions[bot]' &&
           (github.event_name == 'push' ||
@@ -99,7 +101,7 @@ jobs:
           if ! git diff --quiet; then
             git add -A
             git commit -m "style: auto format"
-            git push origin HEAD:${{ github.head_ref || github.ref_name }}
+            git push origin "HEAD:refs/heads/$TARGET_BRANCH"
           fi
 
       - name: Check formatting
@@ -107,7 +109,7 @@ jobs:
 
   test:
     name: Unit Tests
-    runs-on: macos-latest
+    runs-on: ${{ github.run_attempt > 1 && 'macos-latest' || 'macos-26-intel' }}
     env:
       # Line tables keep file:line in panics and backtraces while cutting most
       # of the debuginfo the test binaries would otherwise compile and link.
@@ -168,7 +170,7 @@ jobs:
   # job would, so the source guards run here instead of in a separate job.
   clippy:
     name: Clippy
-    runs-on: macos-latest
+    runs-on: ${{ github.run_attempt > 1 && 'macos-latest' || 'macos-26-intel' }}
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -215,7 +217,7 @@ jobs:
   # Rust jobs never queue behind them for a macOS slot.
   scripts:
     name: Scripts and Release Checks
-    runs-on: macos-latest
+    runs-on: ${{ github.run_attempt > 1 && 'macos-latest' || 'macos-26-intel' }}
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -327,7 +329,7 @@ jobs:
           path: |
             ${{ runner.temp }}/kaku-browser
             ~/Library/Caches/ms-playwright
-          key: playwright-${{ runner.os }}-1.48.2
+          key: playwright-${{ runner.os }}-${{ runner.arch }}-1.48.2
 
       # The browser tests read only crates/kaku-remote/assets/web, so they run
       # last in this job instead of after the Rust tests, where a failure no

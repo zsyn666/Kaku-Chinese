@@ -40,7 +40,7 @@ jobs:
           if git merge-base --is-ancestor "$revision" HEAD; then
             runner=ubuntu-latest
           else
-            runner=macos-latest
+            runner=macos-26-intel
           fi
           echo "revision=$revision" >> "$GITHUB_OUTPUT"
           echo "runner=$runner" >> "$GITHUB_OUTPUT"
@@ -49,7 +49,7 @@ jobs:
     needs: plan
     name: Merge upstream/main
     if: github.ref == 'refs/heads/main'
-    runs-on: ${{ needs.plan.outputs.runner == 'ubuntu-latest' && 'ubuntu-latest' || (github.run_attempt > 1 && 'macos-26-intel' || 'macos-latest') }}
+    runs-on: ${{ needs.plan.outputs.runner == 'ubuntu-latest' && 'ubuntu-latest' || (github.run_attempt > 1 && 'macos-latest' || needs.plan.outputs.runner) }}
     outputs:
       tag: ${{ steps.push.outputs.tag }}
       commit: ${{ steps.push.outputs.commit }}

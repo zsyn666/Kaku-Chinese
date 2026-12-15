@@ -70,7 +70,7 @@ jobs:
   test:
     needs: prepare
     name: Pre-release Tests
-    runs-on: macos-latest
+    runs-on: ${{ github.run_attempt > 1 && 'macos-latest' || 'macos-26-intel' }}
     if: ${{ !inputs.skip_tests }}
     steps:
       - name: Checkout
@@ -104,7 +104,7 @@ jobs:
 
   build:
     name: Package ${{ matrix.arch }}
-    runs-on: macos-latest
+    runs-on: ${{ github.run_attempt > 1 && 'macos-latest' || 'macos-26-intel' }}
     needs: [test, compile]
     if: ${{ !cancelled() && needs.compile.result == 'success' && (needs.test.result == 'success' || (inputs.skip_tests && needs.test.result == 'skipped')) }}
     strategy:

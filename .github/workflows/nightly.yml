@@ -16,7 +16,7 @@ concurrency:
 jobs:
   build:
     name: Build ${{ matrix.arch }}
-    runs-on: ${{ github.run_attempt > 1 && 'macos-26-intel' || 'macos-latest' }}
+    runs-on: ${{ github.run_attempt > 1 && 'macos-latest' || 'macos-26-intel' }}
     strategy:
       fail-fast: false
       matrix:
@@ -50,10 +50,12 @@ jobs:
           BUILD_ARCH: ${{ matrix.build_arch }}
           OUT_DIR: dist
         run: |
-          set -o pipefail
+          set -euo pipefail
           ./scripts/build.sh 2>&1 | sed '/has no symbols/d'
-          test -s "dist/Kaku-${{ matrix.arch }}.dmg"
-          test -s "dist/kaku_for_update-${{ matrix.arch }}.zip"
+          lipo dist/Kaku.app/Contents/MacOS/kaku-gui -verify_arch "$BUILD_ARCH"
+          codesign --verify --strict dist/Kaku.app
+          hdiutil verify "dist/Kaku-${{ matrix.arch }}.dmg"
+          unzip -tq "dist/kaku_for_update-${{ matrix.arch }}.zip"
 
       - name: Save the compiled binary for the universal package
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -102,6 +104,8 @@ jobs:
           ./scripts/build.sh --package-only
           lipo dist/Kaku.app/Contents/MacOS/kaku-gui -verify_arch arm64 x86_64
           codesign --verify --strict dist/Kaku.app
+          hdiutil verify dist/Kaku.dmg
+          unzip -tq dist/kaku_for_update.zip
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: dist-universal
