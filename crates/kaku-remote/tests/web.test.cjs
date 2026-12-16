@@ -2060,8 +2060,11 @@ test('switching tabs never shows a frame of wrong letters while WebGL merges gly
     for (let i = 0; i < 36; i++) {
       const k = i % 6 + 1;
       probe.attach(tabs[k - 1]);
+      // Some GPUs allow 32 atlas pages and the first six screens fill only
+      // 25. Feed fresh glyphs until a real merge, then revisit the same screens.
+      const seed = merges ? k : i + 1;
       // No cursor: its blink would differ between the two pictures.
-      probe.handle({ type: 'frame', seq: seq++, pane_id: k, cols: 80, rows: 24, data: screenOf(k) + '\x1b[?25l' });
+      probe.handle({ type: 'frame', seq: seq++, pane_id: k, cols: 80, rows: 24, data: screenOf(seed) + '\x1b[?25l' });
       await frame(); await frame();
       // The next tab's screen waits for a pending check: drawn into the
       // redraw, it read as wrong letters in a merge frame that had none.

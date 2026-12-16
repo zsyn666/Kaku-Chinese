@@ -1,4 +1,4 @@
-name: Retry unassigned macOS jobs
+name: Retry unavailable macOS runners
 
 on:
   workflow_run:
@@ -35,15 +35,21 @@ jobs:
           [[ $(gh api "$run" --jq .run_attempt) == 1 ]] || exit 0
           jobs=$(gh api "$run/attempts/1/jobs?per_page=100" --jq '
             .jobs[] | select(.conclusion != "success" and .conclusion != "skipped") |
-            if ((.runner_name // "") == "" and (.steps | length) == 0 and
-                any(.labels[]; startswith("macos-"))) then .id else "started" end')
-          [[ -n $jobs && $jobs != *started* ]] || exit 0
-          while read -r job; do
+            if (any(.labels[]; startswith("macos-")) | not) then "stop"
+            elif ((.runner_name // "") == "" and (.steps | length) == 0) then "\(.id) unassigned"
+            elif (.name == "Build arm64" or .name == "Build x64" or .name == "Build x86_64") then "\(.id) build"
+            else "stop" end')
+          [[ -n $jobs && $jobs != *stop* ]] || exit 0
+          while read -r job kind; do
             messages=$(gh api "$repo/check-runs/$job/annotations" --jq '.[] | select(.annotation_level == "failure") | .message')
-            grep -Fq 'The job was not acquired by Runner of type hosted' <<< "$messages" || exit 0
+            if [[ $kind == build ]]; then
+              grep -Fq 'The hosted runner lost communication with the server' <<< "$messages" || exit 0
+            else
+              grep -Fq 'The job was not acquired by Runner of type hosted' <<< "$messages" || exit 0
+            fi
           done <<< "$jobs"
           if [[ $jobs == *$'\n'* ]]; then
             gh api -X POST "$run/rerun-failed-jobs"
           else
-            gh api -X POST "$repo/actions/jobs/$jobs/rerun"
+            gh api -X POST "$repo/actions/jobs/${jobs%% *}/rerun"
           fi
